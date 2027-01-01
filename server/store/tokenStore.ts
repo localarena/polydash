@@ -7905,41 +7905,79 @@ export class TokenStore {
             ownsLatestModel = true;
           } else {
             // Pre-PR persisted tokens.json without `lastModel` on a multi-model
-            // port: shared node-wide rows (`owners.size > 1`) carry timestamps
-            // contaminated by other ports, so never infer latest ownership from
-            // a shared matching row. Require an exclusively-owned matching row
-            // (`owners.size === 1`, `lastUpdatedTs <= vllmPrev.lastSeenTs`) that
-            // is strictly newer than every exclusively-owned competing row and
-            // either strictly newer than any shared competing row or equal to
-            // `vllmPrev.lastSeenTs` (proving this port touched it on its final
-            // persisted observation so another port touching a shared competing
-            // row later cannot veto a valid migration).
-            const exclusiveMatchingRows = matchingVllmRows.filter(
-              ([rk, row]) =>
-                (this.rowOwners.get(rk)?.size ?? 0) === 1 &&
-                row.lastUpdatedTs <= vllmPrev.lastSeenTs,
-            );
-            if (exclusiveMatchingRows.length > 0) {
-              const maxMatchingTs = Math.max(
-                ...exclusiveMatchingRows.map(([, r]) => r.lastUpdatedTs),
+            // port: prefer endpoint-scoped current-epoch `pendingAggregateCredits`
+            // (cleared on epochReset) before falling back to aggregate row timestamps.
+            const pendingByTarget = this.pendingAggregateCredits.get(vllmBaseKey);
+            const currentEpochPending = pendingByTarget
+              ? Array.from(pendingByTarget.entries()).filter(
+                  ([, cred]) =>
+                    cred.prompt > 0 || cred.cached > 0 || cred.output > 0,
+                )
+              : [];
+
+            if (currentEpochPending.length > 0) {
+              const concretePending = currentEpochPending.filter(
+                ([model]) => model !== UNATTRIBUTED_MODEL_NAME,
               );
-              const otherOwnedRows = ownedRows.filter(
-                ([rk, row]) =>
-                  !(
-                    rk.startsWith(`${nodeId}::vllm::`) &&
-                    candidateModels.has(row.model)
-                  ),
-              );
-              ownsLatestModel = otherOwnedRows.every(([rk, r]) => {
-                const isSharedOther = (this.rowOwners.get(rk)?.size ?? 0) > 1;
-                if (isSharedOther) {
-                  return (
-                    maxMatchingTs > r.lastUpdatedTs ||
-                    maxMatchingTs === vllmPrev.lastSeenTs
+              if (concretePending.length === 1) {
+                const [pendingModel, pendingCred] = concretePending[0];
+                ownsLatestModel =
+                  (!pendingCred.backend || pendingCred.backend === "vllm") &&
+                  candidateModels.has(pendingModel) &&
+                  matchingVllmRows.some(([, r]) => r.model === pendingModel);
+              } else if (concretePending.length > 1) {
+                const matchingPending = concretePending.filter(
+                  ([model, cred]) =>
+                    (!cred.backend || cred.backend === "vllm") &&
+                    candidateModels.has(model) &&
+                    matchingVllmRows.some(([, r]) => r.model === model),
+                );
+                const otherPending = concretePending.filter(
+                  ([model, cred]) =>
+                    !(
+                      (!cred.backend || cred.backend === "vllm") &&
+                      candidateModels.has(model)
+                    ),
+                );
+                if (matchingPending.length > 0) {
+                  const maxMatchPendingTs = Math.max(
+                    ...matchingPending.map(([, c]) => c.lastSeenTs),
+                  );
+                  ownsLatestModel = otherPending.every(
+                    ([, c]) => maxMatchPendingTs > c.lastSeenTs,
                   );
                 }
-                return maxMatchingTs > r.lastUpdatedTs;
-              });
+              }
+            } else {
+              // No current-epoch pending credits: fall back to exclusively-owned
+              // row timestamps (never infer latest ownership from a shared row).
+              const exclusiveMatchingRows = matchingVllmRows.filter(
+                ([rk, row]) =>
+                  (this.rowOwners.get(rk)?.size ?? 0) === 1 &&
+                  row.lastUpdatedTs <= vllmPrev.lastSeenTs,
+              );
+              if (exclusiveMatchingRows.length > 0) {
+                const maxMatchingTs = Math.max(
+                  ...exclusiveMatchingRows.map(([, r]) => r.lastUpdatedTs),
+                );
+                const otherOwnedRows = ownedRows.filter(
+                  ([rk, row]) =>
+                    !(
+                      rk.startsWith(`${nodeId}::vllm::`) &&
+                      candidateModels.has(row.model)
+                    ),
+                );
+                ownsLatestModel = otherOwnedRows.every(([rk, r]) => {
+                  const isSharedOther = (this.rowOwners.get(rk)?.size ?? 0) > 1;
+                  if (isSharedOther) {
+                    return (
+                      maxMatchingTs > r.lastUpdatedTs ||
+                      maxMatchingTs === vllmPrev.lastSeenTs
+                    );
+                  }
+                  return maxMatchingTs > r.lastUpdatedTs;
+                });
+              }
             }
           }
         }
@@ -8478,11 +8516,18 @@ export class TokenStore {
       }
     }
 
+    const nextLastModel =
+      attribution !== "unattributed"
+        ? attributedModel
+        : !epochReset
+          ? prev?.lastModel
+          : undefined;
+
     this.setEngineBaseline(engBaseKey, {
       prompt: p.nextBaseline,
       cached: c.nextBaseline,
       output: o.nextBaseline,
-      ...(attribution !== "unattributed" ? { lastModel: attributedModel } : {}),
+      ...(nextLastModel ? { lastModel: nextLastModel } : {}),
       ...(nextCachedMetricSource
         ? { cachedMetricSource: nextCachedMetricSource }
         : {}),

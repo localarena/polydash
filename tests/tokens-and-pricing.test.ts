@@ -8566,6 +8566,138 @@ test('TokenStore preserves baseline continuity across verified vllm->tundra recl
           { p: 130, c: 27, o: 65 },
         );
         await sp2.dispose(2000);
+
+        // 9e. Idle/no-delta poll variant of 9b (P1): 8080 model-a (200/40/100) ->
+        //     8080 qwen4 (100/20/50) -> 8080 qwen4 (100/20/50 UNCHANGED, advancing lastSeenTs) ->
+        //     9090 model-a (10/2/5). Reload pre-PR file without lastModel, observe continuing
+        //     Tundra 8080 qwen4 (120/25/60) -> MUST migrate via current-epoch pendingAggregateCredits
+        //     yielding 330/67/165 (NOT 430/87/215).
+        const fIdle = path.join(tmpDir, 'legacy-shared-reverse-idle.json');
+        const id1 = new TokenStore({ filePath: fIdle });
+        setNow(1_700_000_001_000);
+        id1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'model-a', models: ['model-a'], residentModels: ['model-a'],
+          promptTokensTotal: 200, cachedTokensTotal: 40, outputTokensTotal: 100,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_002_000);
+        id1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 100, cachedTokensTotal: 20, outputTokensTotal: 50,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_003_000);
+        // Ordinary idle/no-delta poll advances lastSeenTs without touching row.lastUpdatedTs
+        id1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 100, cachedTokensTotal: 20, outputTokensTotal: 50,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_004_000);
+        id1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:9090', nodeId: 'gpu-1', port: 9090, backend: 'vllm',
+          model: 'model-a', models: ['model-a'], residentModels: ['model-a'],
+          promptTokensTotal: 10, cachedTokensTotal: 2, outputTokensTotal: 5,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        assert.equal(await id1.dispose(2000), true);
+        stripLegacyLastModel(fIdle);
+
+        const id2 = new TokenStore({ filePath: fIdle });
+        setNow(1_700_000_005_000);
+        id2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'tundra',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 120, cachedTokensTotal: 25, outputTokensTotal: 60,
+          promptIncludesCached: true, perModelTokens: [],
+        }));
+        assert.deepEqual(
+          { p: id2.getLifetimeTotals().promptTokens, c: id2.getLifetimeTotals().cachedTokens, o: id2.getLifetimeTotals().outputTokens },
+          { p: 330, c: 67, o: 165 },
+        );
+        await id2.dispose(2000);
+
+        // 9f. Same-epoch unattributed poll preserves lastModel (Cursor 5118486337),
+        //     while an epochReset unattributed poll clears stale lastModel.
+        const fUnattrSame = path.join(tmpDir, 'unattributed-same-epoch.json');
+        const u1 = new TokenStore({ filePath: fUnattrSame });
+        setNow(1_700_000_001_000);
+        u1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 100, cachedTokensTotal: 20, outputTokensTotal: 50,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_002_000);
+        u1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4', 'other'],
+          currentlyActiveModels: ['qwen4', 'other'],
+          residentModels: ['qwen4', 'other'],
+          promptTokensTotal: 110, cachedTokensTotal: 21, outputTokensTotal: 52,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        assert.equal(await u1.dispose(2000), true);
+
+        const u2 = new TokenStore({ filePath: fUnattrSame });
+        setNow(1_700_000_003_000);
+        u2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'tundra',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 120, cachedTokensTotal: 25, outputTokensTotal: 60,
+          promptIncludesCached: true, perModelTokens: [],
+        }));
+        assert.deepEqual(
+          { p: u2.getLifetimeTotals().promptTokens, c: u2.getLifetimeTotals().cachedTokens, o: u2.getLifetimeTotals().outputTokens },
+          { p: 120, c: 25, o: 60 },
+        );
+        await u2.dispose(2000);
+
+        // Negative: epochReset during unattributed poll must NOT carry stale qwen4 lastModel
+        const fUnattrReset = path.join(tmpDir, 'unattributed-epoch-reset.json');
+        const ur1 = new TokenStore({ filePath: fUnattrReset });
+        setNow(1_700_000_001_000);
+        ur1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 100, cachedTokensTotal: 20, outputTokensTotal: 50,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_002_000);
+        ur1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'model-a', models: ['model-a', 'model-b'],
+          currentlyActiveModels: ['model-a', 'model-b'],
+          residentModels: ['model-a', 'model-b'],
+          promptTokensTotal: 20, cachedTokensTotal: 4, outputTokensTotal: 10,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        assert.equal(await ur1.dispose(2000), true);
+
+        const ur2 = new TokenStore({ filePath: fUnattrReset });
+        setNow(1_700_000_003_000);
+        ur2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'tundra',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 30, cachedTokensTotal: 6, outputTokensTotal: 15,
+          promptIncludesCached: true, perModelTokens: [],
+        }));
+        assert.deepEqual(
+          { p: ur2.getLifetimeTotals().promptTokens, c: ur2.getLifetimeTotals().cachedTokens, o: ur2.getLifetimeTotals().outputTokens },
+          { p: 150, c: 30, o: 75 },
+        );
+        await ur2.dispose(2000);
       });
     }
   } finally {

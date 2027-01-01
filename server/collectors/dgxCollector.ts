@@ -2630,7 +2630,7 @@ export class DgxCollector implements NodeCollector {
     const totalGpuBytes =
       gpuProcesses.reduce((s, p) => s + (p.gpuMemMiB ?? 0), 0) * 1024 * 1024;
     const representedPids = new Set<number>();
-    const assignedContainerIds = new Set<string>();
+    const assignedUnboundContainerIds = new Set<string>();
     const tundraEngineCount = engines.filter(
       (e) => e.backend === "tundra",
     ).length;
@@ -2642,7 +2642,9 @@ export class DgxCollector implements NodeCollector {
     for (const eng of engines) {
       // Require BOTH unique container port ownership AND backend compatibility
       // before attributing container TP head / slot metadata to `eng` (P1-10, P2-1).
-      // Never reuse an unbound (no explicit port) container across multiple endpoints.
+      // Limit reuse blocking to unbound fallback matches so a single container
+      // explicitly publishing multiple host ports (e.g. 8080 & 9080 -> 8080)
+      // enriches every explicitly owned endpoint deterministically.
       const resolvedContainer = resolveUniquePortContainer(
         runningContainers,
         eng.port,
@@ -2657,12 +2659,15 @@ export class DgxCollector implements NodeCollector {
       ).length;
       const matched =
         resolvedContainer !== null &&
-        !assignedContainerIds.has(resolvedContainer.id) &&
-        (containerHasExplicitPort || sameBackendEngineCount === 1)
+        (containerHasExplicitPort ||
+          (sameBackendEngineCount === 1 &&
+            !assignedUnboundContainerIds.has(resolvedContainer.id)))
           ? resolvedContainer
           : null;
       if (matched) {
-        assignedContainerIds.add(matched.id);
+        if (!containerHasExplicitPort) {
+          assignedUnboundContainerIds.add(matched.id);
+        }
         if (eng.backend === "kaillm") {
           applyKaiLlmGgufModelName(eng, matched.command);
         } else if (eng.backend === "tundra") {

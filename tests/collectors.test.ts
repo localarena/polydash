@@ -6911,7 +6911,198 @@ tundra:live_tok_s{model_name="qwen4"} 0
     assert.equal(twoEndpoints[0].tpSize, null);
     assert.equal(twoEndpoints[1].model, 'qwen4');
     assert.equal(twoEndpoints[1].tpSize, null);
+
+    // 5e. Container explicitly publishing BOTH 8080 and 9080 -> 8080 enriches BOTH deterministically in either order (5118404309)
+    const multiPortContainer: import('../shared/types.ts').ContainerInfo = {
+      id: 'c-multiport',
+      name: 'tundra-multi',
+      image: 'tundra:0.3.1',
+      status: 'Up 1h',
+      state: 'running',
+      ports: '0.0.0.0:8080->8080/tcp, 0.0.0.0:9080->8080/tcp',
+      command: 'tundra --serve --native /models/Qwen4-35B-A3B-FROST3.5.gguf --world-size 2',
+    };
+    const mpForward = detect(
+      node,
+      [makeBareTundra(8080), makeBareTundra(9080)],
+      [multiPortContainer],
+      [],
+      new Map(),
+      '192.0.2.44',
+    ).engines;
+    const mpReversed = detect(
+      node,
+      [makeBareTundra(9080), makeBareTundra(8080)],
+      [multiPortContainer],
+      [],
+      new Map(),
+      '192.0.2.44',
+    ).engines;
+    for (const ep of [...mpForward, ...mpReversed]) {
+      assert.equal(ep.model, 'Qwen4-35B-A3B-FROST3.5');
+      assert.equal(ep.servedModel, 'qwen4');
+      assert.equal(ep.tpSize, 2);
+      assert.equal(ep.role, 'head');
+    }
+
+    // 5f. Unbound llama-server container referencing /models/tundra/ must NOT claim or rename native Tundra qwen4
+    const llamaPathContainer: import('../shared/types.ts').ContainerInfo = {
+      id: 'c-llama-path',
+      name: 'llama-1',
+      image: 'llama.cpp:latest',
+      status: 'Up 1h',
+      state: 'running',
+      ports: '',
+      command: 'llama-server --model /models/tundra/Qwen4-Wrong.gguf',
+    };
+    assert.equal(resolveUniquePortContainer([llamaPathContainer], 8080, 'tundra'), null);
+    const nativeWithLlamaContainer = detect(
+      node,
+      [makeBareTundra(8080)],
+      [llamaPathContainer],
+      [],
+      new Map(),
+      '192.0.2.44',
+    ).engines[0];
+    assert.equal(nativeWithLlamaContainer.model, 'qwen4');
+    assert.equal(nativeWithLlamaContainer.servedModel, undefined);
   } finally {
     collector.dispose();
   }
+
+  // 6. Partial Prom (num_requests_running=1 only) preserves compatible JSON generating state/slots/48 TPS (5118404270)
+  const partialProm = parsePrometheusText('vllm:num_requests_running{model_name="qwen4"} 1\n');
+  const partialCompatible = parseTundra(
+    'gpu-1:8083',
+    'gpu-1',
+    8083,
+    'ssh-tunnel',
+    { status: 'ok', service: 'tundra', version: '0.3.1', model: 'qwen4', loaded: true },
+    { data: [{ id: 'qwen4', owned_by: 'tundra' }] },
+    partialProm,
+    {
+      product: 'Tundra',
+      live: {
+        state: 'generating',
+        running: 1,
+        tok_s: 48.0,
+        slots: [{ state: 'generating' }],
+      },
+    },
+    { service: 'tundra', model: 'qwen4', loaded: true, concurrency: { serving: 1, requested: 1 } },
+    false,
+    null,
+    Date.now(),
+  );
+  assert.equal(partialCompatible.slots.running, 1);
+  assert.equal(partialCompatible.slots.decoding, 1);
+  assert.equal(partialCompatible.slots.prefilling, 0);
+  assert.equal(partialCompatible.slots.idle, 0);
+  assert.equal(partialCompatible.decodeTps, 48);
+  assert.equal(partialCompatible.extra?.liveState, 'generating');
+
+  // 7. JSON generating (1234+123 tokens) followed by Prom reading a new request must NOT leak 1357 context/KV
+  const readingProm = parsePrometheusText(`
+vllm:num_requests_running{model_name="qwen4"} 1
+tundra:live_state{model_name="qwen4",state="reading"} 1
+`);
+  const phaseMismatch = parseTundra(
+    'gpu-1:8084',
+    'gpu-1',
+    8084,
+    'ssh-tunnel',
+    { status: 'ok', service: 'tundra', version: '0.3.1', model: 'qwen4', loaded: true, max_context: 262144 },
+    { data: [{ id: 'qwen4', owned_by: 'tundra' }] },
+    readingProm,
+    {
+      product: 'Tundra',
+      live: {
+        state: 'generating',
+        running: 1,
+        tok_s: 48.0,
+        prompt_tokens: 1234,
+        generated: 123,
+      },
+    },
+    null,
+    false,
+    null,
+    Date.now(),
+  );
+  assert.equal(phaseMismatch.slots.running, 1);
+  assert.equal(phaseMismatch.slots.prefilling, 1);
+  assert.equal(phaseMismatch.slots.decoding, 0);
+  assert.equal(phaseMismatch.decodeTps, null);
+  assert.equal(phaseMismatch.observedContextTokens, null);
+  assert.equal(phaseMismatch.kvCachePct, null);
+
+  // 8. Per-model catalog unloaded/unknown/loaded tracking (5118404282)
+  const unloadedPlusUnknown = parseTundra(
+    'gpu-1:8085',
+    'gpu-1',
+    8085,
+    'direct',
+    null,
+    {
+      data: [
+        { id: 'qwen4', owned_by: 'tundra', status: { value: 'unloaded' } },
+        { id: 'model-b', owned_by: 'tundra' },
+      ],
+    },
+    null,
+    null,
+    null,
+    false,
+    null,
+    Date.now(),
+  );
+  assert.equal(unloadedPlusUnknown.extra?.loaded, true);
+  assert.deepEqual(unloadedPlusUnknown.residentModels, ['model-b']);
+
+  const unloadedPlusLoaded = parseTundra(
+    'gpu-1:8086',
+    'gpu-1',
+    8086,
+    'direct',
+    null,
+    {
+      data: [
+        { id: 'qwen4', owned_by: 'tundra', status: { value: 'unloaded' } },
+        { id: 'image-model', owned_by: 'tundra', status: { value: 'loaded' } },
+      ],
+    },
+    null,
+    null,
+    null,
+    false,
+    null,
+    Date.now(),
+  );
+  assert.equal(unloadedPlusLoaded.extra?.loaded, true);
+  assert.deepEqual(unloadedPlusLoaded.residentModels, ['image-model']);
+
+  // 9. Short inner-substring alias 'ro' / 'ros' must NOT match inside 'FROST' (5118404295)
+  const shortAliasSnap = makeBareTundra(8087);
+  shortAliasSnap.model = 'ro';
+  shortAliasSnap.models = ['ro'];
+  shortAliasSnap.residentModels = ['ro'];
+  shortAliasSnap.extra = { family: null };
+  assert.equal(
+    applyTundraGgufModelName(shortAliasSnap, 'tundra --serve --native /models/Qwen4-35B-FROST.gguf'),
+    false,
+  );
+  assert.equal(shortAliasSnap.model, 'ro');
+  assert.equal(shortAliasSnap.servedModel, undefined);
+
+  const innerSubstrSnap = makeBareTundra(8088);
+  innerSubstrSnap.model = 'ros';
+  innerSubstrSnap.models = ['ros'];
+  innerSubstrSnap.residentModels = ['ros'];
+  innerSubstrSnap.extra = { family: null };
+  assert.equal(
+    applyTundraGgufModelName(innerSubstrSnap, 'tundra --serve --native /models/Qwen4-35B-FROST.gguf'),
+    false,
+  );
+  assert.equal(innerSubstrSnap.model, 'ros');
+  assert.equal(innerSubstrSnap.servedModel, undefined);
 });

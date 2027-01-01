@@ -8123,6 +8123,69 @@ test('TokenStore preserves baseline continuity across verified vllm->tundra recl
       );
       await s2.dispose(2000);
     }
+
+    // 5. Strict endpoint ownership (P1): pre-PR vllm model-a on gpu-1:8080 (100/20/50)
+    //    + vllm qwen4 on gpu-1:9090 (10/2/5) -> reload + new Tundra qwen4 on gpu-1:8080
+    //    at 120/25/60 must NOT inherit model-a's baseline using the row owned by :9090,
+    //    nor via an unrelated catalog entry in engine.models.
+    {
+      const filePath = path.join(tmpDir, 'cross-port-row-ownership.json');
+      const s1 = new TokenStore({ filePath });
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'model-a',
+        models: ['model-a'],
+        residentModels: ['model-a'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:9090',
+        nodeId: 'gpu-1',
+        port: 9090,
+        backend: 'vllm',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 10,
+        cachedTokensTotal: 2,
+        outputTokensTotal: 5,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.equal(await s1.dispose(2000), true);
+
+      const s2 = new TokenStore({ filePath });
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4', 'model-a'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 120,
+        cachedTokensTotal: 25,
+        outputTokensTotal: 60,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 230, c: 47, o: 115 },
+      );
+      await s2.dispose(2000);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

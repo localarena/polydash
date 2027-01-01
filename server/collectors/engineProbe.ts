@@ -1871,6 +1871,71 @@ function isTundraVisionContainer(c: ContainerInfo): boolean {
   );
 }
 
+function isTundraContainerCommand(command: string): boolean {
+  const trimmed = stripOuterQuotes(command.trim());
+  if (!trimmed) return false;
+  const tokens: string[] = [];
+  const tokenRe = /"([^"]+)"|'([^']+)'|([^\s;|&()]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(trimmed)) !== null) {
+    const tok = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (tok) tokens.push(tok);
+  }
+  if (tokens.length === 0) return false;
+
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    const flag = tokens[i].toLowerCase();
+    if (flag === "-c" || flag === "-lc") {
+      if (isTundraContainerCommand(tokens[i + 1])) return true;
+    }
+  }
+
+  const argv0 = tokens[0].toLowerCase();
+  if (/(?:^|\/)tundra-vision$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra-[a-z0-9._-]*tp-probe$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra(?:-server|-(?!vision\b)[a-z0-9._-]+)?$/.test(argv0)) {
+    return true;
+  }
+  if (/(?:^|\/)python[0-9.]*$/.test(argv0)) {
+    if (/--engine(?:\s+|=)strata(?:\s|$)/i.test(trimmed)) return false;
+    if (
+      /(?:^|\s)\S*\/tundra\/terminal\/(?:strata|tundra)\.py(?:\s|$)/i.test(
+        trimmed,
+      ) &&
+      /(?:^|\s)serve(?:\s|$)/i.test(trimmed)
+    ) {
+      return true;
+    }
+    if (
+      /(?:^|\s)serve\.server(?:\s|$)/i.test(trimmed) &&
+      (argv0.includes("/tundra/") ||
+        /--engine(?:\s+|=)tundra(?:\s|$)/i.test(trimmed))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTundraContainer(c: ContainerInfo): boolean {
+  if (isTundraVisionContainer(c)) return false;
+  const name = c.name.toLowerCase();
+  const image = c.image.toLowerCase();
+  if (
+    /(?:^|[\s/:_-])tundra-[a-z0-9._-]*tp-probe(?:$|[\s/:_-])/.test(name) ||
+    /(?:^|[\s/:_-])tundra-[a-z0-9._-]*tp-probe(?:$|[\s/:_-])/.test(image)
+  ) {
+    return false;
+  }
+  if (
+    /(?:^|[\s/:_-])tundra(?:$|[\s/:_.-])/.test(name) ||
+    /(?:^|[\s/:_-])tundra(?:$|[\s/:_.-])/.test(image)
+  ) {
+    return true;
+  }
+  return isTundraContainerCommand(c.command);
+}
+
 /**
  * Verify that a running container matches `backend` before attributing
  * container-derived TP head or slot metadata to an HTTP engine (P1-10, P2-1).
@@ -1898,7 +1963,7 @@ export function containerMatchesBackend(
     case "strata":
       return /strata/.test(haystack);
     case "tundra":
-      return !isTundraVisionContainer(c) && /tundra/.test(haystack);
+      return isTundraContainer(c);
     case "splash":
       return /(?:^|[\s/:_-])splash(?:-server)?(?:$|[\s/:_-])/.test(haystack);
     case "mtplx":
@@ -1965,7 +2030,8 @@ export function resolveUniquePortContainer(
       !containerHasExplicitOtherPort(c, port) &&
       !isTundraVisionContainer(c) &&
       (isKaiLlmContainer(c) ||
-        /tensorfold|vllm|sglang|llama|ollama|dsv41|ds41|muse|hyperflare|flare|strata|tundra|nemochonk|\bsplash\b|\bmtplx\b/i.test(
+        isTundraContainer(c) ||
+        /tensorfold|vllm|sglang|llama|ollama|dsv41|ds41|muse|hyperflare|flare|strata|nemochonk|\bsplash\b|\bmtplx\b/i.test(
           `${c.name} ${c.image} ${c.command}`,
         )),
   );
@@ -2184,6 +2250,34 @@ export function extractTundraGgufModelName(
   return null;
 }
 
+function splitModelTokens(raw: string): string[] {
+  return raw
+    .trim()
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length > 0);
+}
+
+function hasOrderedWholeTokens(haystack: string[], needle: string[]): boolean {
+  if (needle.length === 0) return false;
+  let pos = 0;
+  for (const tok of haystack) {
+    if (tok === needle[pos]) {
+      pos += 1;
+      if (pos === needle.length) return true;
+    }
+  }
+  return false;
+}
+
+function matchesPrefixAtBoundary(resolved: string, alias: string): boolean {
+  const rLower = resolved.trim().toLowerCase();
+  const aLower = alias.trim().toLowerCase();
+  if (!aLower || !rLower.startsWith(aLower)) return false;
+  if (rLower.length === aLower.length) return true;
+  return /[^a-z0-9]/.test(rLower[aLower.length]);
+}
+
 function isShortTundraAliasForResolved(
   servedModel: string,
   resolved: string,
@@ -2196,13 +2290,26 @@ function isShortTundraAliasForResolved(
   if (s.toLowerCase() === r.toLowerCase()) return false;
   if (s.length >= r.length) return false;
   const normS = s.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const normR = r.toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (normS.length > 0 && (normR.startsWith(normS) || normR.includes(normS))) {
+  if (normS.length < 3) return false;
+
+  if (matchesPrefixAtBoundary(r, s)) {
     return true;
   }
+
+  const rTokens = splitModelTokens(r);
+  const sTokens = splitModelTokens(s);
+  if (
+    sTokens.length > 0 &&
+    (sTokens.length >= 2 || sTokens[0].length >= 3) &&
+    hasOrderedWholeTokens(rTokens, sTokens)
+  ) {
+    return true;
+  }
+
   if (typeof family === "string" && family.trim().toLowerCase() === s.toLowerCase()) {
-    const normFam = family.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (normFam.length >= 3 && normR.includes(normFam)) {
+    const fam = family.trim();
+    const normFam = fam.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (normFam.length >= 3 && matchesPrefixAtBoundary(r, fam)) {
       return true;
     }
   }
@@ -6202,13 +6309,22 @@ export class EngineProbe {
       }
       return null;
     };
-    const catalogStatuses = canonicalModelEntries
-      .map(readCatalogStatus)
-      .filter((s): s is string => s !== null && s.length > 0);
+    const isCatalogStatusUnloaded = (st: string | null | undefined): boolean =>
+      st === "unloaded" || st === "not_loaded";
+    const catalogStatusById = new Map<string, string>();
+    for (const m of canonicalModelEntries) {
+      if (typeof m.id !== "string") continue;
+      const st = readCatalogStatus(m);
+      if (st) catalogStatusById.set(m.id, st);
+    }
     const catalogAllUnloaded =
-      catalogStatuses.length > 0 &&
-      catalogStatuses.every((s) => s === "unloaded" || s === "not_loaded");
-    const catalogAnyLoaded = catalogStatuses.some((s) => s === "loaded");
+      canonicalModelEntries.length > 0 &&
+      canonicalModelEntries.every((m) =>
+        isCatalogStatusUnloaded(readCatalogStatus(m)),
+      );
+    const catalogAnyLoaded = canonicalModelEntries.some(
+      (m) => readCatalogStatus(m) === "loaded",
+    );
 
     const primaryModel =
       (typeof health?.model === "string" && health.model.trim()) ||
@@ -6226,9 +6342,10 @@ export class EngineProbe {
     );
 
     // Determine live state ("unloaded" | "idle" | "reading" | "generating")
-    // Prefer Prometheus live_state when Prometheus was scraped (same tick or newer
-    // than JSON /metrics) so mixed JSON+Prometheus scrapes never combine stale
-    // generating state with a newer idle Prometheus scrape.
+    // Keep Prometheus and JSON /metrics live evidence coherent: prefer Prometheus
+    // when present, allow compatible JSON fields only when Prometheus omits them
+    // and agrees on activity/phase, and NEVER revive stale JSON active state
+    // when Prometheus reports idle/0 running or a different phase (P2).
     let promLiveState: string | null = null;
     if (prom) {
       for (const candidate of ["generating", "reading", "idle", "unloaded"]) {
@@ -6243,18 +6360,42 @@ export class EngineProbe {
     const promRunningRaw = validNonNegCount(
       prom?.getValue("vllm:num_requests_running", undefined, "sum") ?? null,
     );
+    const promTokSRaw = prom?.getValue(`${metricPrefix}:live_tok_s`) ?? null;
+    const promPrefillTokSRaw =
+      prom?.getValue(`${metricPrefix}:live_prefill_tok_s_mean`) ?? null;
     const hasPromLive = Boolean(
       prom &&
         (promLiveState !== null ||
           promRunningRaw !== null ||
-          prom.getValue(`${metricPrefix}:live_tok_s`) !== null),
+          promTokSRaw !== null),
     );
     const hasJsonLive = Boolean(metricsLive);
+    const jsonIsActiveState =
+      jsonLiveState === "reading" || jsonLiveState === "generating";
+    const jsonLiveCompatible =
+      hasJsonLive &&
+      (!hasPromLive ||
+        (promRunningRaw !== 0 &&
+          promLiveState !== "idle" &&
+          promLiveState !== "unloaded" &&
+          (promLiveState === null ||
+            jsonLiveState === null ||
+            promLiveState === jsonLiveState) &&
+          !(
+            promRunningRaw !== null &&
+            promRunningRaw > 0 &&
+            (jsonLiveState === "idle" || jsonLiveState === "unloaded")
+          )));
+
     let liveState: string | null = hasPromLive
       ? (promLiveState ??
-          (promRunningRaw === 0 && jsonLiveState !== "unloaded"
-            ? "idle"
-            : null))
+          (promRunningRaw === 0
+            ? jsonLiveState === "unloaded"
+              ? "unloaded"
+              : "idle"
+            : jsonLiveCompatible
+              ? jsonLiveState
+              : null))
       : jsonLiveState;
 
     const explicitBackendLoaded =
@@ -6401,14 +6542,13 @@ export class EngineProbe {
     );
 
     // Live throughput gauges (reported in real-time while streaming, before finished totals increment).
-    // Keep Prometheus and JSON live snapshots coherent: when Prometheus live data is present,
-    // never fall back to an earlier JSON live gauge.
-    const liveDecodeRaw = hasPromLive
-      ? (prom?.getValue(`${metricPrefix}:live_tok_s`) ?? null)
-      : numOrNull(metricsLive?.tok_s);
-    const livePrefillRaw = hasPromLive
-      ? (prom?.getValue(`${metricPrefix}:live_prefill_tok_s_mean`) ?? null)
-      : numOrNull(metricsLive?.prefill_tok_s_mean);
+    // Prefer Prometheus gauges when present; fall back to JSON gauges ONLY when
+    // JSON live state is compatible with the Prometheus snapshot.
+    const liveDecodeRaw =
+      promTokSRaw ?? (jsonLiveCompatible ? numOrNull(metricsLive?.tok_s) : null);
+    const livePrefillRaw =
+      promPrefillTokSRaw ??
+      (jsonLiveCompatible ? numOrNull(metricsLive?.prefill_tok_s_mean) : null);
     const liveDecode =
       liveDecodeRaw !== null && liveDecodeRaw <= MAX_PLAUSIBLE_DECODE_TPS
         ? round1(Math.max(0, liveDecodeRaw))
@@ -6439,7 +6579,7 @@ export class EngineProbe {
     const hasLiveMetrics = hasPromLive || hasJsonLive;
     const hasActivityEvidence = hasLiveMetrics || statusInFlight !== null;
     const liveSlotsArr =
-      !hasPromLive && Array.isArray(metricsLive?.slots)
+      jsonLiveCompatible && Array.isArray(metricsLive?.slots)
         ? (metricsLive!.slots as Record<string, unknown>[])
         : null;
 
@@ -6492,15 +6632,26 @@ export class EngineProbe {
 
     if (hasPromLive) {
       prefilling =
-        promSlotReading ?? (liveState === "reading" ? 1 : 0);
+        promSlotReading ??
+        jsonSlotsReading ??
+        (liveState === "reading" ? 1 : liveState !== null ? 0 : null);
       decoding =
-        promSlotGenerating ?? (liveState === "generating" ? 1 : 0);
+        promSlotGenerating ??
+        jsonSlotsGenerating ??
+        (liveState === "generating" ? 1 : liveState !== null ? 0 : null);
       running =
         promRunningRaw ??
         (liveState === "reading" || liveState === "generating" ? 1 : 0);
-      waiting = validNonNegCount(
+      const promWaiting = validNonNegCount(
         prom?.getValue("vllm:num_requests_waiting", undefined, "sum") ?? null,
       );
+      const jsonQueued = jsonLiveCompatible ? numOrNull(metricsLive?.queued) : null;
+      const jsonWaiting = jsonLiveCompatible ? numOrNull(metricsLive?.waiting) : null;
+      waiting =
+        promWaiting ??
+        (jsonQueued !== null || jsonWaiting !== null
+          ? Math.max(0, Math.floor((jsonQueued ?? 0) + (jsonWaiting ?? 0)))
+          : null);
     } else if (hasJsonLive) {
       prefilling =
         jsonSlotsReading ?? (liveState === "reading" ? 1 : 0);
@@ -6586,24 +6737,24 @@ export class EngineProbe {
     const idle =
       parallelSlots !== null && running !== null
         ? Math.max(0, parallelSlots - running)
-        : (hasPromLive ? promSlotIdle : jsonSlotsIdle) ?? null;
+        : (promSlotIdle ?? jsonSlotsIdle ?? null);
 
-    // KV cache usage % (vllm:kv_cache_usage_perc is emitted in 0..1 fraction by Strata/Tundra)
+    // KV cache usage % (vllm:kv_cache_usage_perc is emitted in 0..1 fraction by Strata/Tundra).
+    // Only reuse JSON live prompt/generated counts when JSON live state is compatible
+    // with Prometheus (same active phase — never mix JSON generating counts into a
+    // newer Prometheus reading request).
     let kvCachePct: number | null = null;
     const kvRaw = prom?.getValue("vllm:kv_cache_usage_perc") ?? null;
-    const jsonLiveCoherent = !hasPromLive || liveState === "reading" || liveState === "generating";
+    const jsonContextCoherent =
+      jsonLiveCompatible &&
+      jsonIsActiveState &&
+      (promLiveState === null || promLiveState === jsonLiveState);
     const strataLivePromptTok =
-      !explicitlyIdle &&
-      jsonLiveCoherent &&
-      metricsLive &&
-      (liveState === "reading" || liveState === "generating")
+      !explicitlyIdle && jsonContextCoherent && metricsLive
         ? numOrNull(metricsLive.prompt_tokens)
         : null;
     const strataLiveGenTok =
-      !explicitlyIdle &&
-      jsonLiveCoherent &&
-      metricsLive &&
-      (liveState === "reading" || liveState === "generating")
+      !explicitlyIdle && jsonContextCoherent && metricsLive
         ? numOrNull(metricsLive.generated)
         : null;
     // Require explicit observed prompt_tokens > 0 (never turn missing prompt_tokens into 0!)
@@ -6620,9 +6771,8 @@ export class EngineProbe {
     } else if (
       contextLength !== null &&
       contextLength > 0 &&
-      jsonLiveCoherent &&
-      metricsLive &&
-      (liveState === "reading" || liveState === "generating")
+      jsonContextCoherent &&
+      metricsLive
     ) {
       const usedTok =
         (numOrNull(metricsLive.prompt_tokens) ?? 0) +
@@ -6757,7 +6907,18 @@ export class EngineProbe {
         (decodeTps ?? 0) > 0.1 ||
         (prefillTps ?? 0) > 1);
     const activeModels = isActiveNow && primaryModel ? [primaryModel] : [];
-    const residentModels = isLoaded ? models : [];
+    const residentModels = !isLoaded
+      ? []
+      : models.filter((id) => {
+          const st = catalogStatusById.get(id);
+          if (
+            isCatalogStatusUnloaded(st) &&
+            !(explicitBackendLoaded && id === primaryModel)
+          ) {
+            return false;
+          }
+          return true;
+        });
 
     const family =
       typeof health?.family === "string" && health.family.trim()

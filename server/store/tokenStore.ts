@@ -7904,22 +7904,43 @@ export class TokenStore {
           } else if (ownedRows.length === 1) {
             ownsLatestModel = true;
           } else {
-            // Pre-PR persisted tokens.json without `lastModel`: require the
-            // matching vllm row to be strictly newer than every other row ever
-            // owned by this port (rejects stale or equal-timestamp ambiguity).
-            const maxMatchingTs = Math.max(
-              ...matchingVllmRows.map(([, r]) => r.lastUpdatedTs),
-            );
-            const otherOwnedRows = ownedRows.filter(
+            // Pre-PR persisted tokens.json without `lastModel` on a multi-model
+            // port: shared node-wide rows (`owners.size > 1`) carry timestamps
+            // contaminated by other ports, so never infer latest ownership from
+            // a shared matching row. Require an exclusively-owned matching row
+            // (`owners.size === 1`, `lastUpdatedTs <= vllmPrev.lastSeenTs`) that
+            // is strictly newer than every exclusively-owned competing row and
+            // either strictly newer than any shared competing row or equal to
+            // `vllmPrev.lastSeenTs` (proving this port touched it on its final
+            // persisted observation so another port touching a shared competing
+            // row later cannot veto a valid migration).
+            const exclusiveMatchingRows = matchingVllmRows.filter(
               ([rk, row]) =>
-                !(
-                  rk.startsWith(`${nodeId}::vllm::`) &&
-                  candidateModels.has(row.model)
-                ),
+                (this.rowOwners.get(rk)?.size ?? 0) === 1 &&
+                row.lastUpdatedTs <= vllmPrev.lastSeenTs,
             );
-            ownsLatestModel = otherOwnedRows.every(
-              ([, r]) => maxMatchingTs > r.lastUpdatedTs,
-            );
+            if (exclusiveMatchingRows.length > 0) {
+              const maxMatchingTs = Math.max(
+                ...exclusiveMatchingRows.map(([, r]) => r.lastUpdatedTs),
+              );
+              const otherOwnedRows = ownedRows.filter(
+                ([rk, row]) =>
+                  !(
+                    rk.startsWith(`${nodeId}::vllm::`) &&
+                    candidateModels.has(row.model)
+                  ),
+              );
+              ownsLatestModel = otherOwnedRows.every(([rk, r]) => {
+                const isSharedOther = (this.rowOwners.get(rk)?.size ?? 0) > 1;
+                if (isSharedOther) {
+                  return (
+                    maxMatchingTs > r.lastUpdatedTs ||
+                    maxMatchingTs === vllmPrev.lastSeenTs
+                  );
+                }
+                return maxMatchingTs > r.lastUpdatedTs;
+              });
+            }
           }
         }
 

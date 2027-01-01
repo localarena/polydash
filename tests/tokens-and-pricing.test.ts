@@ -8357,6 +8357,217 @@ test('TokenStore preserves baseline continuity across verified vllm->tundra recl
       );
       await s2.dispose(2000);
     }
+
+    // 9. Legacy fallback shared-row timestamp guard (P1):
+    //    (a) Forward reproducer: 8080 qwen4 (t=1, 200/40/100) -> 8080 model-a (t=2, 100/20/50)
+    //        -> 9090 qwen4 (t=3, 10/2/5). Lifetime 310/62/155. Reload legacy file without
+    //        lastModel, observe NEW Tundra qwen4 on 8080 at 120/25/60 -> MUST be 430/87/215
+    //        (shared qwen4 row timestamp from 9090 must NOT inherit model-a's baseline on 8080).
+    //    (b) Reverse case: 8080 model-a (t=1, 200/40/100) -> 8080 qwen4 (t=2, 100/20/50)
+    //        -> 9090 model-a (t=3, 10/2/5). Lifetime 310/62/155. Reload legacy file without
+    //        lastModel, observe upgraded Tundra qwen4 on 8080 at 120/25/60 -> MUST migrate
+    //        cleanly (+20/+5/+10 => 330/67/165) because exclusive qwen4 matches 8080 lastSeenTs
+    //        and shared model-a touched later on 9090 must NOT veto it.
+    //    (c) Reverse negative case: 8080 qwen4 (t=1) -> 8080 model-a (t=2) -> 9090 model-a (t=3).
+    //        Reload legacy file without lastModel, observe Tundra qwen4 on 8080 at 120/25/60 ->
+    //        MUST NOT inherit model-a (430/87/215).
+    //    (d) Unambiguous single-port handoff: 8080 qwen4 (t=1, 100/20/50) + 9090 qwen4 (t=2, 10/2/5).
+    //        Reload legacy file without lastModel, observe upgraded Tundra qwen4 on 8080 at 120/25/60 ->
+    //        MUST migrate cleanly (+20/+5/+10 => 130/27/65).
+    {
+      const runWithFakeNow = async <T>(fn: (setNow: (t: number) => void) => Promise<T>): Promise<T> => {
+        const origNow = Date.now;
+        let fakeNow = 1_700_000_001_000;
+        Date.now = () => fakeNow;
+        try {
+          return await fn((t) => { fakeNow = t; });
+        } finally {
+          Date.now = origNow;
+        }
+      };
+
+      const stripLegacyLastModel = (filePath: string): void => {
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        for (const base of Object.values(raw.engineBaselines ?? {}) as Array<Record<string, unknown>>) {
+          delete base.lastModel;
+        }
+        fs.writeFileSync(filePath, JSON.stringify(raw, null, 2));
+      };
+
+      await runWithFakeNow(async (setNow) => {
+        // 9a. Forward reproducer
+        const fForward = path.join(tmpDir, 'legacy-shared-forward.json');
+        const s1 = new TokenStore({ filePath: fForward });
+        setNow(1_700_000_001_000);
+        s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 200, cachedTokensTotal: 40, outputTokensTotal: 100,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_002_000);
+        s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'model-a', models: ['model-a'], residentModels: ['model-a'],
+          promptTokensTotal: 100, cachedTokensTotal: 20, outputTokensTotal: 50,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_003_000);
+        s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:9090', nodeId: 'gpu-1', port: 9090, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 10, cachedTokensTotal: 2, outputTokensTotal: 5,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        assert.deepEqual(
+          { p: s1.getLifetimeTotals().promptTokens, c: s1.getLifetimeTotals().cachedTokens, o: s1.getLifetimeTotals().outputTokens },
+          { p: 310, c: 62, o: 155 },
+        );
+        assert.equal(await s1.dispose(2000), true);
+        stripLegacyLastModel(fForward);
+
+        const s2 = new TokenStore({ filePath: fForward });
+        setNow(1_700_000_004_000);
+        s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'tundra',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 120, cachedTokensTotal: 25, outputTokensTotal: 60,
+          promptIncludesCached: true, perModelTokens: [],
+        }));
+        assert.deepEqual(
+          { p: s2.getLifetimeTotals().promptTokens, c: s2.getLifetimeTotals().cachedTokens, o: s2.getLifetimeTotals().outputTokens },
+          { p: 430, c: 87, o: 215 },
+        );
+        await s2.dispose(2000);
+
+        // 9b. Reverse case (shared nonmatching model-a touched later on 9090 must NOT veto valid 8080 qwen4 migration)
+        const fReverse = path.join(tmpDir, 'legacy-shared-reverse.json');
+        const r1 = new TokenStore({ filePath: fReverse });
+        setNow(1_700_000_001_000);
+        r1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'model-a', models: ['model-a'], residentModels: ['model-a'],
+          promptTokensTotal: 200, cachedTokensTotal: 40, outputTokensTotal: 100,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_002_000);
+        r1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 100, cachedTokensTotal: 20, outputTokensTotal: 50,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_003_000);
+        r1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:9090', nodeId: 'gpu-1', port: 9090, backend: 'vllm',
+          model: 'model-a', models: ['model-a'], residentModels: ['model-a'],
+          promptTokensTotal: 10, cachedTokensTotal: 2, outputTokensTotal: 5,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        assert.equal(await r1.dispose(2000), true);
+        stripLegacyLastModel(fReverse);
+
+        const r2 = new TokenStore({ filePath: fReverse });
+        setNow(1_700_000_004_000);
+        r2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'tundra',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 120, cachedTokensTotal: 25, outputTokensTotal: 60,
+          promptIncludesCached: true, perModelTokens: [],
+        }));
+        assert.deepEqual(
+          { p: r2.getLifetimeTotals().promptTokens, c: r2.getLifetimeTotals().cachedTokens, o: r2.getLifetimeTotals().outputTokens },
+          { p: 330, c: 67, o: 165 },
+        );
+        await r2.dispose(2000);
+
+        // 9c. Reverse negative case (8080 switched qwen4 -> model-a, then 9090 touched model-a -> must NOT inherit)
+        const fRevNeg = path.join(tmpDir, 'legacy-shared-reverse-neg.json');
+        const rn1 = new TokenStore({ filePath: fRevNeg });
+        setNow(1_700_000_001_000);
+        rn1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 200, cachedTokensTotal: 40, outputTokensTotal: 100,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_002_000);
+        rn1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'model-a', models: ['model-a'], residentModels: ['model-a'],
+          promptTokensTotal: 100, cachedTokensTotal: 20, outputTokensTotal: 50,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_003_000);
+        rn1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:9090', nodeId: 'gpu-1', port: 9090, backend: 'vllm',
+          model: 'model-a', models: ['model-a'], residentModels: ['model-a'],
+          promptTokensTotal: 10, cachedTokensTotal: 2, outputTokensTotal: 5,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        assert.equal(await rn1.dispose(2000), true);
+        stripLegacyLastModel(fRevNeg);
+
+        const rn2 = new TokenStore({ filePath: fRevNeg });
+        setNow(1_700_000_004_000);
+        rn2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'tundra',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 120, cachedTokensTotal: 25, outputTokensTotal: 60,
+          promptIncludesCached: true, perModelTokens: [],
+        }));
+        assert.deepEqual(
+          { p: rn2.getLifetimeTotals().promptTokens, c: rn2.getLifetimeTotals().cachedTokens, o: rn2.getLifetimeTotals().outputTokens },
+          { p: 430, c: 87, o: 215 },
+        );
+        await rn2.dispose(2000);
+
+        // 9d. Unambiguous single-model port handoff preserved even when row is shared across 8080 & 9090
+        const fSingle = path.join(tmpDir, 'legacy-shared-single-model.json');
+        const sp1 = new TokenStore({ filePath: fSingle });
+        setNow(1_700_000_001_000);
+        sp1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 100, cachedTokensTotal: 20, outputTokensTotal: 50,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        setNow(1_700_000_002_000);
+        sp1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:9090', nodeId: 'gpu-1', port: 9090, backend: 'vllm',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 10, cachedTokensTotal: 2, outputTokensTotal: 5,
+          promptIncludesCached: true, perModelTokens: [],
+          extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+        }));
+        assert.equal(await sp1.dispose(2000), true);
+        stripLegacyLastModel(fSingle);
+
+        const sp2 = new TokenStore({ filePath: fSingle });
+        setNow(1_700_000_003_000);
+        sp2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+          id: 'gpu-1:8080', nodeId: 'gpu-1', port: 8080, backend: 'tundra',
+          model: 'qwen4', models: ['qwen4'], residentModels: ['qwen4'],
+          promptTokensTotal: 120, cachedTokensTotal: 25, outputTokensTotal: 60,
+          promptIncludesCached: true, perModelTokens: [],
+        }));
+        assert.deepEqual(
+          { p: sp2.getLifetimeTotals().promptTokens, c: sp2.getLifetimeTotals().cachedTokens, o: sp2.getLifetimeTotals().outputTokens },
+          { p: 130, c: 27, o: 65 },
+        );
+        await sp2.dispose(2000);
+      });
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

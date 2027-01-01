@@ -176,6 +176,7 @@ export function EngineBadge({
     flare: { bg: 'var(--status-warning-soft)', color: 'var(--status-warning)' },
     nemochonk: { bg: 'var(--status-cyan-soft)', color: 'var(--status-cyan)' },
     strata: { bg: 'var(--status-cyan-soft)', color: 'var(--status-cyan)' },
+    tundra: { bg: 'var(--status-cyan-soft)', color: 'var(--status-cyan)' },
     splash: { bg: 'var(--status-info-soft)', color: 'var(--status-info)' },
     mtplx: { bg: 'var(--status-violet-soft)', color: 'var(--status-violet)' },
     kaillm: { bg: 'var(--status-success-soft)', color: 'var(--status-success)' },

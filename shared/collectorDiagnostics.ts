@@ -149,6 +149,7 @@ const ENGINE_BACKEND_LABELS: Record<Exclude<EngineBackend, "unknown">, string> =
   hyperflare: "Hyperflare",
   nemochonk: "NemoChonk",
   strata: "Strata",
+  tundra: "Tundra",
   splash: "Splash",
   mtplx: "MTPLX",
   kaillm: "kaiLLM",

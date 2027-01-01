@@ -225,6 +225,8 @@ export function engineLabel(backend: string): string {
       return 'NemoChonk';
     case 'strata':
       return 'Strata';
+    case 'tundra':
+      return 'Tundra';
     case 'splash':
       return 'Splash';
     case 'mtplx':

@@ -41,6 +41,7 @@ function pickPrimaryEngine(engines: EngineSnapshot[]): EngineSnapshot | undefine
     'hyperflare',
     'nemochonk',
     'strata',
+    'tundra',
     'splash',
     'mtplx',
     'kaillm',

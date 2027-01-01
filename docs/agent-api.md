@@ -127,7 +127,7 @@ curl -s 'http://127.0.0.1:5555/api/agent/endpoints?reachableOnly=true' \
   | jq '.endpoints[] | {nodeId, backend, model, endpoint, decodeTps, activeRequests, slotsAvailable}'
 ```
 
-Filter by model substring (case-insensitive — matches display `model`, `models`, AND routable `servedModel` / `servedModels`) or backend (22 supported backends: `ds41-fast`, `tensorfold`, `hyperflare`, `nemochonk`, `strata`, `splash`, `mtplx`, `nativ`, `lucebox`, `mlx-serve`, `omlx`, `sushi`, `anemll-forge`, `kaillm`, `vllm`, `sglang`, `llama.cpp`, `ollama`, `litellm`, `comfyui`, `localcode`, and `openai-compat`; legacy alias `flare` maps to `hyperflare`):
+Filter by model substring (case-insensitive — matches display `model`, `models`, AND routable `servedModel` / `servedModels`) or backend (23 supported backends: `ds41-fast`, `tensorfold`, `hyperflare`, `nemochonk`, `strata`, `tundra`, `splash`, `mtplx`, `nativ`, `lucebox`, `mlx-serve`, `omlx`, `sushi`, `anemll-forge`, `kaillm`, `vllm`, `sglang`, `llama.cpp`, `ollama`, `litellm`, `comfyui`, `localcode`, and `openai-compat`; legacy alias `flare` maps to `hyperflare`):
 
 ```bash
 curl -s 'http://127.0.0.1:5555/api/agent/endpoints?model=qwen&reachableOnly=true' | jq .

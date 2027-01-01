@@ -76,6 +76,7 @@ const VALID_ENGINE_BACKENDS = new Set<EngineBackend>([
   "hyperflare",
   "nemochonk",
   "strata",
+  "tundra",
   "splash",
   "mtplx",
   "kaillm",

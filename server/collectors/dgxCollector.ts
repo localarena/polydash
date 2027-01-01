@@ -25,6 +25,7 @@ import type {
 import type { NodeCollector } from "./collectorInterface.ts";
 import {
   applyKaiLlmGgufModelName,
+  applyTundraGgufModelName,
   containerOwnsPort,
   EngineProbe,
   isKaiLlmProcess,
@@ -420,6 +421,38 @@ export function parseListeningPorts(text: string): ListeningPort[] {
     listeningPorts.push({ port, bind, process: processName, pid });
   }
   return listeningPorts;
+}
+
+/**
+ * Identify Tundra HTTP server command lines (native `tundra` / `tundra-server`
+ * binaries or the Python `tundra/terminal/strata.py serve` / `-m serve.server --engine tundra`
+ * launcher) without matching vision sidecars (`tundra-vision`), probes, or shell wrappers.
+ */
+export function isTundraServerCmdline(cmdline: string): boolean {
+  const trimmed = cmdline.trim();
+  if (!trimmed) return false;
+  const argv0 = trimmed.split(/\s+/, 1)[0] ?? "";
+  if (/(?:^|\/)?(?:awk|sh|zsh|bash)$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra-vision$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra-server$/.test(argv0)) return true;
+  if (/(?:^|\/)tundra$/.test(argv0)) {
+    return /(?:^|\s)(?:--serve|serve)(?:\s|$)/.test(trimmed);
+  }
+  if (!/(?:^|\/)[Pp]ython[0-9.]*$/.test(argv0)) return false;
+  if (
+    /(?:^|\s)\S*\/tundra\/terminal\/(?:strata|tundra)\.py(?:\s|$)/.test(
+      trimmed,
+    ) &&
+    /(?:^|\s)serve(?:\s|$)/.test(trimmed)
+  ) {
+    return true;
+  }
+  if (!/(?:^|\s)serve\.server(?:\s|$)/.test(trimmed)) return false;
+  return (
+    argv0.includes("/tundra/") ||
+    trimmed.includes("/tundra/") ||
+    /--engine(?:\s+|=)tundra(?:\s|$)/.test(trimmed)
+  );
 }
 
 /**
@@ -1544,7 +1577,9 @@ export class DgxCollector implements NodeCollector {
     for (const lp of listeningPorts) {
       if (lp.pid !== null) {
         const cmdline = portCmdlineByPid.get(lp.pid);
-        if (cmdline && isStrataServerCmdline(cmdline)) {
+        if (cmdline && isTundraServerCmdline(cmdline)) {
+          lp.process = "tundra";
+        } else if (cmdline && isStrataServerCmdline(cmdline)) {
           lp.process = "strata";
         }
       }
@@ -2523,6 +2558,8 @@ export class DgxCollector implements NodeCollector {
         return isKaiLlmProcess(procName) || isKaiLlmProcess(cmdline);
       case "strata":
         return /strata/.test(haystack);
+      case "tundra":
+        return /tundra/.test(haystack);
       case "nemochonk":
         return /nemochonk/.test(haystack);
       case "lucebox":
@@ -2566,6 +2603,15 @@ export class DgxCollector implements NodeCollector {
     const totalGpuBytes =
       gpuProcesses.reduce((s, p) => s + (p.gpuMemMiB ?? 0), 0) * 1024 * 1024;
     const representedPids = new Set<number>();
+    const tundraEngineCount = engines.filter(
+      (e) => e.backend === "tundra",
+    ).length;
+    const tundraGpuProcs = gpuProcesses.filter((p) => {
+      const n = p.name.toLowerCase();
+      if (n.includes("tundra-vision")) return false;
+      const cmd = (procMetaByPid.get(p.pid)?.cmdline ?? "").toLowerCase();
+      return n.includes("tundra") || cmd.includes("/tundra/");
+    });
 
     // 1. Check if any HTTP engine belongs to a TP head container OR native host GPU process
     for (const eng of engines) {
@@ -2579,6 +2625,8 @@ export class DgxCollector implements NodeCollector {
       if (matched) {
         if (eng.backend === "kaillm") {
           applyKaiLlmGgufModelName(eng, matched.command);
+        } else if (eng.backend === "tundra") {
+          applyTundraGgufModelName(eng, matched.command);
         }
         const containerTp = this.parseHostProcessTpArgs(matched.command);
         if (eng.backend === "kaillm" && containerTp.maxSlots !== null) {
@@ -2697,6 +2745,16 @@ export class DgxCollector implements NodeCollector {
                     !representedPids.has(p.pid) &&
                     p.name.toLowerCase().includes("strata"),
                 )
+              : eng.backend === "tundra"
+                ? gpuProcesses.find((p) => {
+                    if (representedPids.has(p.pid)) return false;
+                    const n = p.name.toLowerCase();
+                    if (n.includes("tundra-vision")) return false;
+                    const cmd = (
+                      procMetaByPid.get(p.pid)?.cmdline ?? ""
+                    ).toLowerCase();
+                    return n.includes("tundra") || cmd.includes("/tundra/");
+                  })
               : eng.backend === "nemochonk"
                 ? gpuProcesses.find((p) => {
                     if (representedPids.has(p.pid)) return false;
@@ -2718,6 +2776,16 @@ export class DgxCollector implements NodeCollector {
         representedPids.add(matchedProc.pid);
         const procMeta = procMetaByPid.get(matchedProc.pid);
         const cmdline = procMeta?.cmdline || "";
+
+        if (
+          eng.backend === "tundra" &&
+          !matched &&
+          !hasAmbiguousPortContainers &&
+          (Boolean(matchedByListenPid) ||
+            (tundraEngineCount === 1 && tundraGpuProcs.length === 1))
+        ) {
+          applyTundraGgufModelName(eng, cmdline);
+        }
 
         if (eng.deviceMemBytes === null && matchedProc.gpuMemMiB !== null) {
           eng.deviceMemBytes = Math.round(matchedProc.gpuMemMiB * 1024 * 1024);

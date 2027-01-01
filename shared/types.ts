@@ -295,6 +295,7 @@ export type EngineBackend =
   | "hyperflare"
   | "nemochonk"
   | "strata"
+  | "tundra"
   | "splash"
   | "mtplx"
   | "kaillm"

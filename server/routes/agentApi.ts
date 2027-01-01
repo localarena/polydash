@@ -2197,7 +2197,7 @@ function buildOpenApiSpec(
               in: "query",
               schema: { type: "string" },
               description:
-                "Filter by backend name (comma-separated across 22 backends: ds41-fast, tensorfold, hyperflare, nemochonk, strata, splash, mtplx, nativ, mlx-serve, omlx, sushi, anemll-forge, kaillm, vllm, sglang, llama.cpp, ollama, litellm, comfyui, localcode, lucebox, openai-compat; legacy alias 'flare' maps to 'hyperflare').",
+                "Filter by backend name (comma-separated across 23 backends: ds41-fast, tensorfold, hyperflare, nemochonk, strata, tundra, splash, mtplx, nativ, mlx-serve, omlx, sushi, anemll-forge, kaillm, vllm, sglang, llama.cpp, ollama, litellm, comfyui, localcode, lucebox, openai-compat; legacy alias 'flare' maps to 'hyperflare').",
             },
             {
               name: "node",
@@ -3693,7 +3693,7 @@ Returns live inference endpoints across the lab.
 
 **Query parameters (all optional):**
 - \`model\`: case-insensitive substring match against \`model\`, \`servedModel\`, \`servedModels[]\`, \`activeModels[]\`, \`currentlyActiveModels[]\`, and \`residentModels[]\` (so engines like \`kaillm\` match both the GGUF display name and the routable \`servedModel\` API ID such as \`"kaillm"\`)
-- \`backend\`: comma-separated backend filter across 22 supported backends (\`ds41-fast\`, \`tensorfold\`, \`hyperflare\`, \`nemochonk\`, \`strata\`, \`splash\`, \`mtplx\`, \`nativ\`, \`mlx-serve\`, \`omlx\`, \`sushi\`, \`anemll-forge\`, \`kaillm\`, \`vllm\`, \`sglang\`, \`llama.cpp\`, \`ollama\`, \`litellm\`, \`comfyui\`, \`localcode\`, \`lucebox\`, \`openai-compat\`; legacy alias \`flare\` maps to \`hyperflare\`)
+- \`backend\`: comma-separated backend filter across 23 supported backends (\`ds41-fast\`, \`tensorfold\`, \`hyperflare\`, \`nemochonk\`, \`strata\`, \`tundra\`, \`splash\`, \`mtplx\`, \`nativ\`, \`mlx-serve\`, \`omlx\`, \`sushi\`, \`anemll-forge\`, \`kaillm\`, \`vllm\`, \`sglang\`, \`llama.cpp\`, \`ollama\`, \`litellm\`, \`comfyui\`, \`localcode\`, \`lucebox\`, \`openai-compat\`; legacy alias \`flare\` maps to \`hyperflare\`)
 - \`node\`: match by node \`id\`, \`name\` (with/without \`.local\`), or \`sshHost\`
 - \`reachableOnly\`: \`true\` | \`false\` (default \`false\`) — returns only engines with \`status === "online"\` (excluding \`offline\`, \`degraded\`, and \`warming\` engines) on fresh online parent nodes with positive direct HTTP reachability (\`directHttpReachable: true\`), a validated non-loopback, non-wildcard HTTP(S) endpoint URL, and non-loopback bind
 - \`activeOnly\`: \`true\` | \`false\` (default \`false\`) — requires fresh online parent node, non-offline engine, and active requests, live TPS, or \`currentlyActiveModels\`

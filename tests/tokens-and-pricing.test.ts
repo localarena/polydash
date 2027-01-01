@@ -8186,6 +8186,177 @@ test('TokenStore preserves baseline continuity across verified vllm->tundra recl
       );
       await s2.dispose(2000);
     }
+
+    // 6. Genuine vLLM replacement with incompatible cachedMetricSource ('prompt_tokens_cached_total')
+    //    must NOT inherit baseline when replaced by Tundra ('prefix_cache_hits_total'), whereas
+    //    valid pre-PR Tundra ('prefix_cache_hits_total') still migrates cleanly without double counting.
+    {
+      const filePath = path.join(tmpDir, 'incompatible-cached-source.json');
+      const s1 = new TokenStore({ filePath });
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+        extra: { cachedMetricSource: 'prompt_tokens_cached_total' },
+      }));
+      assert.equal(await s1.dispose(2000), true);
+
+      const s2 = new TokenStore({ filePath });
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 120,
+        cachedTokensTotal: 25,
+        outputTokensTotal: 60,
+        promptIncludesCached: true,
+        perModelTokens: [],
+        extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 220, c: 45, o: 110 },
+      );
+      await s2.dispose(2000);
+    }
+
+    // 7. Valid pre-PR Tundra (misclassified as vllm with cachedMetricSource='prefix_cache_hits_total')
+    //    migrates cleanly with zero double counting.
+    {
+      const filePath = path.join(tmpDir, 'valid-prefix-cache-migration.json');
+      const s1 = new TokenStore({ filePath });
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+        extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+      }));
+      assert.equal(await s1.dispose(2000), true);
+
+      const s2 = new TokenStore({ filePath });
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 120,
+        cachedTokensTotal: 25,
+        outputTokensTotal: 60,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 120, c: 25, o: 60 },
+      );
+      await s2.dispose(2000);
+    }
+
+    // 8. Same-port stale historical ownership: vllm serves qwen4 then switches to model-a
+    //    (leaving both rows owned by gpu-1:8080), then reloads with Tundra qwen4 ->
+    //    must NOT inherit model-a's baseline (tested both with and without persisted lastModel).
+    for (const stripLastModel of [false, true]) {
+      const filePath = path.join(tmpDir, `same-port-stale-owner-${stripLastModel}.json`);
+      const s1 = new TokenStore({ filePath });
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 40,
+        cachedTokensTotal: 5,
+        outputTokensTotal: 10,
+        promptIncludesCached: true,
+        perModelTokens: [],
+        extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+      }));
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'model-a',
+        models: ['model-a'],
+        residentModels: ['model-a'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+        extra: { cachedMetricSource: 'prefix_cache_hits_total' },
+      }));
+      assert.equal(await s1.dispose(2000), true);
+
+      if (stripLastModel) {
+        // Simulate pre-PR persisted tokens.json lacking `lastModel`
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        for (const base of Object.values(raw.engineBaselines ?? {}) as Array<Record<string, unknown>>) {
+          delete base.lastModel;
+        }
+        fs.writeFileSync(filePath, JSON.stringify(raw, null, 2));
+      }
+
+      const s2 = new TokenStore({ filePath });
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 120,
+        cachedTokensTotal: 25,
+        outputTokensTotal: 60,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 220, c: 45, o: 110 },
+      );
+      await s2.dispose(2000);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -48,6 +48,7 @@ interface CounterBaseline {
   prompt: number | null;
   cached: number | null;
   output: number | null;
+  lastModel?: string;
   cachedMetricSource?: string | null;
   counterSource?: string | null;
   counterSources?: EngineTokenCounterSources;
@@ -525,6 +526,7 @@ function cloneCounterBaseline(b: CounterBaseline): CounterBaseline {
     prompt: b.prompt,
     cached: b.cached,
     output: b.output,
+    ...(b.lastModel ? { lastModel: b.lastModel } : {}),
     ...(b.cachedMetricSource ? { cachedMetricSource: b.cachedMetricSource } : {}),
     ...(b.counterSource ? { counterSource: b.counterSource } : {}),
     ...(b.counterSources ? { counterSources: { ...b.counterSources } } : {}),
@@ -1579,6 +1581,7 @@ export class TokenStore {
       prev.prompt !== next.prompt ||
       prev.cached !== next.cached ||
       prev.output !== next.output ||
+      (prev.lastModel ?? null) !== (next.lastModel ?? null) ||
       (prev.cachedMetricSource ?? null) !== (next.cachedMetricSource ?? null) ||
       (prev.counterSource ?? null) !== (next.counterSource ?? null) ||
       JSON.stringify(prev.counterSources ?? null) !==
@@ -1830,6 +1833,10 @@ export class TokenStore {
           if (!b || typeof b !== "object") continue;
           const norm = normalizeBaselineKey(k);
           if (norm.migrated) this.markDirty();
+          const lastModel =
+            typeof b.lastModel === "string" && b.lastModel.trim().length > 0
+              ? b.lastModel.trim()
+              : undefined;
           const cachedMetricSource =
             typeof b.cachedMetricSource === "string" &&
             b.cachedMetricSource.trim().length > 0
@@ -1847,6 +1854,7 @@ export class TokenStore {
             prompt: sanitizeCounter(b.prompt),
             cached: sanitizeCounter(b.cached),
             output: sanitizeCounter(b.output),
+            ...(lastModel ? { lastModel } : {}),
             ...(cachedMetricSource ? { cachedMetricSource } : {}),
             ...(counterSource ? { counterSource } : {}),
             ...(counterSources ? { counterSources } : {}),
@@ -7846,15 +7854,27 @@ export class TokenStore {
 
     // Verified one-time baseline handoff when an existing running Tundra server
     // previously misclassified as `vllm` on the exact same (nodeId, engineId) is
-    // upgraded to `backend: "tundra"`. Requires BOTH strict endpoint ownership
-    // (`isRowOwnedBy(vllmRowKey, vllmBaseKey)`) for the attributed/served model
-    // AND monotonic counter continuity so unrelated engines on other ports or
-    // real restarts are never merged (P1).
+    // upgraded to `backend: "tundra"`. Requires:
+    //  1. Compatible metric source/epoch (rejects genuine vLLM's
+    //     `prompt_tokens_cached_total`, non-Prometheus counterSource, or perfHistory)
+    //  2. Strict latest-model ownership on `vllmBaseKey` (never inherits a stale
+    //     or ambiguous historical model when another model ran more recently on
+    //     the same port)
+    //  3. Overlapping monotonic non-decreasing counters (P1).
     if (!prev && engine.backend === "tundra") {
       const rawId = engine.id || `${nodeId}:${engine.port ?? engine.backend}`;
       const vllmBaseKey = `${nodeId}::${rawId}::${VLLM_FAMILY_KEY}`;
       const vllmPrev = this.engineBaselines.get(vllmBaseKey);
       if (vllmPrev) {
+        const prevCachedSrc = vllmPrev.cachedMetricSource ?? null;
+        const compatibleSource =
+          (prevCachedSrc === null ||
+            prevCachedSrc === "prefix_cache_hits_total") &&
+          (vllmPrev.counterSource === undefined ||
+            vllmPrev.counterSource === null ||
+            vllmPrev.counterSource === "prometheus") &&
+          !vllmPrev.perfHistory;
+
         const candidateModels = new Set<string>([attributedModel]);
         if (
           engine.servedModel &&
@@ -7863,13 +7883,46 @@ export class TokenStore {
         ) {
           candidateModels.add(engine.servedModel);
         }
-        const hasOwnedVllmRow = Array.from(candidateModels).some((m) => {
-          const vllmRowKey = `${nodeId}::vllm::${m}`;
-          return (
-            this.rows.has(vllmRowKey) &&
-            this.isRowOwnedBy(vllmRowKey, vllmBaseKey)
-          );
-        });
+
+        const ownedRows = Array.from(this.rows.entries()).filter(
+          ([rk]) =>
+            rk.startsWith(`${nodeId}::`) &&
+            this.isRowOwnedBy(rk, vllmBaseKey),
+        );
+        const matchingVllmRows = ownedRows.filter(
+          ([rk, row]) =>
+            rk.startsWith(`${nodeId}::vllm::`) &&
+            candidateModels.has(row.model),
+        );
+
+        let ownsLatestModel = false;
+        if (matchingVllmRows.length > 0) {
+          if (vllmPrev.lastModel) {
+            ownsLatestModel =
+              candidateModels.has(vllmPrev.lastModel) &&
+              matchingVllmRows.some(([, r]) => r.model === vllmPrev.lastModel);
+          } else if (ownedRows.length === 1) {
+            ownsLatestModel = true;
+          } else {
+            // Pre-PR persisted tokens.json without `lastModel`: require the
+            // matching vllm row to be strictly newer than every other row ever
+            // owned by this port (rejects stale or equal-timestamp ambiguity).
+            const maxMatchingTs = Math.max(
+              ...matchingVllmRows.map(([, r]) => r.lastUpdatedTs),
+            );
+            const otherOwnedRows = ownedRows.filter(
+              ([rk, row]) =>
+                !(
+                  rk.startsWith(`${nodeId}::vllm::`) &&
+                  candidateModels.has(row.model)
+                ),
+            );
+            ownsLatestModel = otherOwnedRows.every(
+              ([, r]) => maxMatchingTs > r.lastUpdatedTs,
+            );
+          }
+        }
+
         const checks: Array<[number | null, number | null]> = [
           [curP, vllmPrev.prompt],
           [curC, vllmPrev.cached],
@@ -7881,7 +7934,7 @@ export class TokenStore {
         const isMonotonic = checks.every(
           ([cur, prior]) => cur === null || prior === null || cur >= prior,
         );
-        if (hasOwnedVllmRow && hasOverlap && isMonotonic) {
+        if (compatibleSource && ownsLatestModel && hasOverlap && isMonotonic) {
           const inherited = cloneCounterBaseline(vllmPrev);
           if (
             inherited.cached === null &&
@@ -8408,6 +8461,7 @@ export class TokenStore {
       prompt: p.nextBaseline,
       cached: c.nextBaseline,
       output: o.nextBaseline,
+      ...(attribution !== "unattributed" ? { lastModel: attributedModel } : {}),
       ...(nextCachedMetricSource
         ? { cachedMetricSource: nextCachedMetricSource }
         : {}),

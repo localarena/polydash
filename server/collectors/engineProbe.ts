@@ -6372,10 +6372,34 @@ export class EngineProbe {
     const hasJsonLive = Boolean(metricsLive);
     const jsonIsActiveState =
       jsonLiveState === "reading" || jsonLiveState === "generating";
+    const jsonRunningRaw = validNonNegCount(numOrNull(metricsLive?.running));
+    const rawJsonSlotsArr = Array.isArray(metricsLive?.slots)
+      ? (metricsLive!.slots as Record<string, unknown>[])
+      : null;
+    const rawJsonActiveSlots = rawJsonSlotsArr
+      ? rawJsonSlotsArr.filter(
+          (s) =>
+            isPlainObject(s) &&
+            (s.state === "reading" ||
+              s.state === "generating" ||
+              s.state === "decoding"),
+        ).length
+      : null;
+    const jsonInferredRunning =
+      jsonRunningRaw ??
+      (rawJsonActiveSlots !== null && rawJsonActiveSlots > 0
+        ? rawJsonActiveSlots
+        : null);
+    const promJsonRunningConflict =
+      promRunningRaw !== null &&
+      ((jsonInferredRunning !== null &&
+        jsonInferredRunning !== promRunningRaw) ||
+        (rawJsonActiveSlots !== null && rawJsonActiveSlots > promRunningRaw));
     const jsonLiveCompatible =
       hasJsonLive &&
       (!hasPromLive ||
-        (promRunningRaw !== 0 &&
+        (!promJsonRunningConflict &&
+          promRunningRaw !== 0 &&
           promLiveState !== "idle" &&
           promLiveState !== "unloaded" &&
           (promLiveState === null ||
@@ -6698,6 +6722,18 @@ export class EngineProbe {
         } else if (liveState === "generating") {
           decoding = (decoding ?? 0) + soloActive;
         }
+      } else if (slotActive > running) {
+        // Hard coherence guard: active phase slot counts must never exceed running
+        if (liveState === "reading") {
+          prefilling = running;
+          decoding = 0;
+        } else if (liveState === "generating") {
+          decoding = running;
+          prefilling = 0;
+        } else {
+          prefilling = null;
+          decoding = null;
+        }
       }
     }
 
@@ -6907,18 +6943,23 @@ export class EngineProbe {
         (decodeTps ?? 0) > 0.1 ||
         (prefillTps ?? 0) > 1);
     const activeModels = isActiveNow && primaryModel ? [primaryModel] : [];
-    const residentModels = !isLoaded
-      ? []
-      : models.filter((id) => {
-          const st = catalogStatusById.get(id);
-          if (
-            isCatalogStatusUnloaded(st) &&
-            !(explicitBackendLoaded && id === primaryModel)
-          ) {
-            return false;
-          }
-          return true;
-        });
+    const residentModels = models.filter((id) => {
+      const st = catalogStatusById.get(id);
+      if (st === "loaded") {
+        // Preserve independently loaded secondary models (e.g. Tundra image
+        // generation service) even while the primary chat LLM is unloaded.
+        if (!isLoaded && id === primaryModel) return false;
+        return true;
+      }
+      if (!isLoaded) return false;
+      if (
+        isCatalogStatusUnloaded(st) &&
+        !(explicitBackendLoaded && id === primaryModel)
+      ) {
+        return false;
+      }
+      return true;
+    });
 
     const family =
       typeof health?.family === "string" && health.family.trim()

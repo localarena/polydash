@@ -7105,4 +7105,82 @@ tundra:live_state{model_name="qwen4",state="reading"} 1
   );
   assert.equal(innerSubstrSnap.model, 'ros');
   assert.equal(innerSubstrSnap.servedModel, undefined);
+
+  // 10. Concurrency mismatch between JSON generating (running=2, 2 generating slots, 1234+123)
+  //     and newer Prom generating (running=1) must NOT yield decoding=2 or observedContextTokens=1357
+  const promRunning1 = parsePrometheusText(`
+vllm:num_requests_running{model_name="qwen4"} 1
+tundra:live_state{model_name="qwen4",state="generating"} 1
+`);
+  const concurrencyMismatch = parseTundra(
+    'gpu-1:8089',
+    'gpu-1',
+    8089,
+    'ssh-tunnel',
+    { status: 'ok', service: 'tundra', version: '0.3.1', model: 'qwen4', loaded: true, max_context: 262144 },
+    { data: [{ id: 'qwen4', owned_by: 'tundra' }] },
+    promRunning1,
+    {
+      product: 'Tundra',
+      live: {
+        state: 'generating',
+        running: 2,
+        parallel: 2,
+        tok_s: 48.0,
+        prompt_tokens: 1234,
+        generated: 123,
+        slots: [{ state: 'generating' }, { state: 'generating' }],
+      },
+    },
+    null,
+    false,
+    null,
+    Date.now(),
+  );
+  assert.equal(concurrencyMismatch.slots.total, 2);
+  assert.equal(concurrencyMismatch.slots.running, 1);
+  assert.equal(concurrencyMismatch.slots.decoding, 1);
+  assert.equal(concurrencyMismatch.slots.prefilling, 0);
+  assert.equal(concurrencyMismatch.slots.idle, 1);
+  assert.equal(concurrencyMismatch.decodeTps, null);
+  assert.equal(concurrencyMismatch.observedContextTokens, null);
+  assert.equal(concurrencyMismatch.kvCachePct, null);
+
+  // 11. Primary chat LLM unloaded (/health loaded=false + Prom live_state=unloaded) while independent
+  //     image-generation model is explicitly status.value="loaded" in /v1/models -> preserves residentModels=['image-model']
+  const unloadedPrimaryProm = parsePrometheusText(`
+vllm:num_requests_running{model_name="qwen4"} 0
+tundra:live_state{model_name="qwen4",state="unloaded"} 1
+`);
+  const unloadedWithImageModel = parseTundra(
+    'gpu-1:8090',
+    'gpu-1',
+    8090,
+    'direct',
+    {
+      status: 'ok',
+      service: 'tundra',
+      version: '0.3.1',
+      model: 'qwen4',
+      loaded: false,
+      image_generation: true,
+    },
+    {
+      data: [
+        { id: 'qwen4', owned_by: 'tundra', status: { value: 'unloaded' } },
+        { id: 'image-model', owned_by: 'tundra', status: { value: 'loaded' } },
+      ],
+    },
+    unloadedPrimaryProm,
+    null,
+    null,
+    false,
+    null,
+    Date.now(),
+  );
+  assert.equal(unloadedWithImageModel.extra?.loaded, false);
+  assert.equal(unloadedWithImageModel.extra?.liveState, 'unloaded');
+  assert.deepEqual(unloadedWithImageModel.currentlyActiveModels, []);
+  assert.deepEqual(unloadedWithImageModel.residentModels, ['image-model']);
+  assert.equal(unloadedWithImageModel.decodeTps, 0);
 });

@@ -7875,3 +7875,255 @@ test('LuceBox luceqwen4-35b-fast and qwen4-35b variants match qwen4-35b-a3b (def
   // Larger Qwen4 MoE models must not match qwen4-35b-a3b
   assert.equal(matchModelPricingProfile('Qwen4-235B-A22B').id, 'qwen-large-moe');
 });
+
+test('TokenStore preserves baseline continuity across verified vllm->tundra reclassification without merging unrelated engines (P1)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polydash-tok-tundra-reclass-'));
+  try {
+    // 1. Reload with same (gpu-1:8080, qwen4) and same counters (100/20/50) -> zero double count,
+    //    followed by real increment (+30/+5/+20) and real restart reset (+15/+3/+8).
+    {
+      const filePath = path.join(tmpDir, 'reclass-same-model.json');
+      const s1 = new TokenStore({ filePath });
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s1.getLifetimeTotals().promptTokens,
+          c: s1.getLifetimeTotals().cachedTokens,
+          o: s1.getLifetimeTotals().outputTokens,
+        },
+        { p: 100, c: 20, o: 50 },
+      );
+      assert.equal(await s1.dispose(2000), true);
+
+      const s2 = new TokenStore({ filePath });
+      // Same counters after upgrade to tundra -> must NOT double-count to 200/40/100
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 100, c: 20, o: 50 },
+      );
+
+      // Real increment (+30/+5/+20)
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 130,
+        cachedTokensTotal: 25,
+        outputTokensTotal: 70,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 130, c: 25, o: 70 },
+      );
+
+      // Real counter reset after Tundra restart (+15/+3/+8)
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 15,
+        cachedTokensTotal: 3,
+        outputTokensTotal: 8,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 145, c: 28, o: 78 },
+      );
+      await s2.dispose(2000);
+    }
+
+    // 2. Upgraded GGUF display name ('Qwen4-35B-A3B-FROST3.5') with preserved servedModel='qwen4'
+    //    still matches prior vllm row for 'qwen4' and avoids double-counting.
+    {
+      const filePath = path.join(tmpDir, 'reclass-served-model.json');
+      const s1 = new TokenStore({ filePath });
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.equal(await s1.dispose(2000), true);
+
+      const s2 = new TokenStore({ filePath });
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'Qwen4-35B-A3B-FROST3.5',
+        models: ['Qwen4-35B-A3B-FROST3.5'],
+        servedModel: 'qwen4',
+        servedModels: ['qwen4'],
+        residentModels: ['Qwen4-35B-A3B-FROST3.5'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 100, c: 20, o: 50 },
+      );
+      await s2.dispose(2000);
+    }
+
+    // 3. Unrelated vLLM engine (different model) on the same port must NOT merge with Tundra
+    {
+      const filePath = path.join(tmpDir, 'unrelated-engine-no-merge.json');
+      const s1 = new TokenStore({ filePath });
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'Qwen/Qwen3-32B',
+        models: ['Qwen/Qwen3-32B'],
+        residentModels: ['Qwen/Qwen3-32B'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.equal(await s1.dispose(2000), true);
+
+      const s2 = new TokenStore({ filePath });
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 120,
+        cachedTokensTotal: 25,
+        outputTokensTotal: 60,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 220, c: 45, o: 110 },
+      );
+      await s2.dispose(2000);
+    }
+
+    // 4. Real restart during upgrade (lower counters on first Tundra poll) counts new tokens
+    {
+      const filePath = path.join(tmpDir, 'real-restart-during-upgrade.json');
+      const s1 = new TokenStore({ filePath });
+      s1.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'vllm',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 100,
+        cachedTokensTotal: 20,
+        outputTokensTotal: 50,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.equal(await s1.dispose(2000), true);
+
+      const s2 = new TokenStore({ filePath });
+      s2.observeEngine('gpu-1', 'Linux GPU 1', makeEngine({
+        id: 'gpu-1:8080',
+        nodeId: 'gpu-1',
+        port: 8080,
+        backend: 'tundra',
+        model: 'qwen4',
+        models: ['qwen4'],
+        residentModels: ['qwen4'],
+        promptTokensTotal: 15,
+        cachedTokensTotal: 3,
+        outputTokensTotal: 8,
+        promptIncludesCached: true,
+        perModelTokens: [],
+      }));
+      assert.deepEqual(
+        {
+          p: s2.getLifetimeTotals().promptTokens,
+          c: s2.getLifetimeTotals().cachedTokens,
+          o: s2.getLifetimeTotals().outputTokens,
+        },
+        { p: 115, c: 23, o: 58 },
+      );
+      await s2.dispose(2000);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

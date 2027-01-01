@@ -3434,7 +3434,7 @@ function buildLlmsTxt(baseUrl: string, readAuthRequired: boolean): string {
 
   return `# polydash
 
-> Read-only Agent & Placement API for the local GPU, Apple Silicon, and LuceBox appliance compute lab (DGX Spark RoCEv2 ring, Apple Silicon Macs, Linux GPUs, and LuceBox appliances). Query machine availability, unified memory and storage headroom, Docker daemon readiness, connected RDMA peer groups, and live LLM inference endpoints across 22 backends.
+> Read-only Agent & Placement API for the local GPU, Apple Silicon, and LuceBox appliance compute lab (DGX Spark RoCEv2 ring, Apple Silicon Macs, Linux GPUs, and LuceBox appliances). Query machine availability, unified memory and storage headroom, Docker daemon readiness, connected RDMA peer groups, and live LLM inference endpoints across 23 backends.
 
 ${authLine}
 
@@ -3852,7 +3852,7 @@ curl -s${authFlag} -X POST '${baseUrl}/api/agent/placement' -H 'Content-Type: ap
 curl -s${authFlag} -X POST '${baseUrl}/api/agent/placement' -H 'Content-Type: application/json' \\
   -d '{"minNodes":2,"requireRdma":true,"requireFree":true}'
 
-# Live network-reachable inference endpoints across 22 backends (including lucebox)
+# Live network-reachable inference endpoints across 23 backends (including lucebox)
 curl -s${authFlag} '${baseUrl}/api/agent/endpoints?reachableOnly=true' | jq '.endpoints[] | {nodeId, backend, model, endpoint, slotsAvailable}'
 \`\`\`
 
@@ -3896,7 +3896,7 @@ export function createAgentDiscoveryRouter(
     res.json({
       name: "polydash",
       description:
-        "Read-only live cluster telemetry, workload placement solver, Docker readiness, RDMA topology, and LLM inference endpoint catalog across 22 backends (DGX Spark, Linux GPU, Apple Silicon, and LuceBox appliances).",
+        "Read-only live cluster telemetry, workload placement solver, Docker readiness, RDMA topology, and LLM inference endpoint catalog across 23 backends (DGX Spark, Linux GPU, Apple Silicon, and LuceBox appliances).",
       version: snap.version,
       baseUrl,
       readOnly: true,

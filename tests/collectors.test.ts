@@ -6523,3 +6523,395 @@ test('extractTundraGgufModelName and applyTundraGgufModelName upgrade short alia
     collector.dispose();
   }
 });
+
+test('PR #2 review regressions: Tundra process/container ownership, auxiliary GGUF exclusion, coherent activity/unload, and HTTP fingerprint precedence', async () => {
+  // 1. Auxiliary GGUF exclusion (--cvec SteeringVector.gguf must never become model name)
+  assert.equal(
+    extractTundraGgufModelName('tundra serve --config qwen4.json --cvec /models/SteeringVector.gguf'),
+    null,
+  );
+  assert.equal(
+    extractTundraGgufModelName(
+      'tundra --serve --native /models/Qwen4-35B-A3B-FROST3.5-00001-of-00002.gguf --cvec /models/SteeringVector.gguf',
+    ),
+    'Qwen4-35B-A3B-FROST3.5',
+  );
+
+  // 2. Incidental /tundra/ config path must not hijack Strata in isTundraServerCmdline
+  assert.equal(
+    isTundraServerCmdline(
+      '/usr/bin/python3 -m serve.server --engine strata --config /home/ops/tundra/config.json',
+    ),
+    false,
+  );
+  assert.equal(
+    isTundraServerCmdline(
+      'llama-server --port 9999 --model /models/tundra/Unrelated-Llama.gguf',
+    ),
+    false,
+  );
+
+  // 3. Parse regressions: missing /metrics + /v1/status in_flight=1, mixed JSON-generating + Prom-idle,
+  //    and /v1/models-only status.value="unloaded"
+  const probe = new EngineProbe();
+  type ParseTundraFn = (
+    engineId: string,
+    nodeId: string,
+    port: number,
+    via: import('../shared/types.ts').EngineVia,
+    health: Record<string, unknown> | null,
+    modelsJson: Record<string, unknown> | null,
+    prom: ReturnType<typeof parsePrometheusText> | null,
+    metricsJson: Record<string, unknown> | null,
+    statusJson: Record<string, unknown> | null,
+    authBlocked: boolean,
+    containerName: string | null,
+    now: number,
+  ) => import('../shared/types.ts').EngineSnapshot;
+  const parseTundra = (probe as unknown as { parseTundra: ParseTundraFn }).parseTundra.bind(probe);
+
+  // 3a. Missing /metrics + /v1/status activity.in_flight=1 & concurrency.serving=1 -> active, idle=0, unknown phase/TPS=null
+  const statusOnlyActive = parseTundra(
+    'gpu-1:8080',
+    'gpu-1',
+    8080,
+    'direct',
+    { status: 'ok', service: 'tundra', version: '0.3.1', model: 'qwen4', loaded: true },
+    { data: [{ id: 'qwen4', owned_by: 'tundra' }] },
+    null,
+    null,
+    {
+      service: 'tundra',
+      product_version: '0.3.1',
+      model: 'qwen4',
+      loaded: true,
+      concurrency: { serving: 1, requested: 1 },
+      activity: { requests: 5, in_flight: 1 },
+    },
+    false,
+    null,
+    Date.now(),
+  );
+  assert.equal(statusOnlyActive.slots.running, 1);
+  assert.equal(statusOnlyActive.slots.idle, 0);
+  assert.equal(statusOnlyActive.slots.waiting, 0);
+  assert.equal(statusOnlyActive.slots.prefilling, null);
+  assert.equal(statusOnlyActive.slots.decoding, null);
+  assert.equal(statusOnlyActive.decodeTps, null);
+  assert.equal(statusOnlyActive.prefillTps, null);
+  assert.equal(statusOnlyActive.activeRequests, 1);
+  assert.deepEqual(statusOnlyActive.currentlyActiveModels, ['qwen4']);
+
+  // 3b. Earlier JSON generating at 48 TPS followed by newer Prometheus idle -> coherent idle (never decoding=1 & idle=1)
+  const idleProm = parsePrometheusText(`
+vllm:num_requests_running{model_name="qwen4"} 0
+vllm:num_requests_waiting{model_name="qwen4"} 0
+tundra:live_state{model_name="qwen4",state="idle"} 1
+tundra:live_tok_s{model_name="qwen4"} 0
+`);
+  const mixedIdle = parseTundra(
+    'gpu-1:8081',
+    'gpu-1',
+    8081,
+    'ssh-tunnel',
+    { status: 'ok', service: 'tundra', version: '0.3.1', model: 'qwen4', loaded: true },
+    { data: [{ id: 'qwen4', owned_by: 'tundra' }] },
+    idleProm,
+    {
+      product: 'Tundra',
+      live: {
+        state: 'generating',
+        running: 1,
+        tok_s: 48.0,
+        slots: [{ state: 'generating' }],
+      },
+    },
+    { service: 'tundra', model: 'qwen4', loaded: true, concurrency: { serving: 1, requested: 1 } },
+    false,
+    null,
+    Date.now(),
+  );
+  assert.equal(mixedIdle.slots.running, 0);
+  assert.equal(mixedIdle.slots.decoding, 0);
+  assert.equal(mixedIdle.slots.prefilling, 0);
+  assert.equal(mixedIdle.slots.idle, 1);
+  assert.equal(mixedIdle.decodeTps, 0);
+  assert.equal(mixedIdle.prefillTps, 0);
+  assert.deepEqual(mixedIdle.currentlyActiveModels, []);
+
+  // 3c. /v1/models-only with status.value="unloaded" must report residentModels=[] and loaded=false
+  const catalogUnloaded = parseTundra(
+    'gpu-1:8082',
+    'gpu-1',
+    8082,
+    'direct',
+    null,
+    { data: [{ id: 'qwen4', owned_by: 'tundra', status: { value: 'unloaded' } }] },
+    null,
+    null,
+    null,
+    false,
+    null,
+    Date.now(),
+  );
+  assert.deepEqual(catalogUnloaded.residentModels, []);
+  assert.deepEqual(catalogUnloaded.currentlyActiveModels, []);
+  assert.equal(catalogUnloaded.extra?.loaded, false);
+  assert.equal(catalogUnloaded.extra?.liveState, 'unloaded');
+
+  // 4. probePort fingerprinting precedence & Luce /props suppression
+  const node: import('../shared/types.ts').NodeConfig = {
+    id: 'gpu-1',
+    name: 'Linux GPU 1',
+    platform: 'linux-gpu',
+    host: '192.0.2.44',
+    connection: 'ssh',
+    enabled: true,
+    order: 0,
+  };
+  const runProbeWithLog = async (
+    routes: Record<string, { status: number; body: string; server?: string; contentType?: string }>,
+    processHint: string | null,
+    containers: import('../shared/types.ts').ContainerInfo[] = [],
+  ) => {
+    const requestedPaths: string[] = [];
+    const p = new EngineProbe();
+    (
+      p as unknown as {
+        fetchEndpoint: (
+          n: import('../shared/types.ts').NodeConfig,
+          h: string | null,
+          t: { port: number; processHint: string | null; loopbackOnly: boolean; pids: number[] },
+          urlPath: string,
+        ) => Promise<{
+          res: { status: number; body: string; server?: string; contentType?: string } | null;
+          via: import('../shared/types.ts').EngineVia;
+          directHostProbed: string | null;
+        }>;
+      }
+    ).fetchEndpoint = async (_n, _h, _t, urlPath) => {
+      requestedPaths.push(urlPath);
+      return { res: routes[urlPath] ?? null, via: 'direct', directHostProbed: '192.0.2.44' };
+    };
+    const out = await (
+      p as unknown as {
+        probePort: (
+          n: import('../shared/types.ts').NodeConfig,
+          h: string | null,
+          t: { port: number; processHint: string | null; loopbackOnly: boolean; pids: number[] },
+          c: import('../shared/types.ts').ContainerInfo[],
+          d: number,
+        ) => Promise<{ engine: import('../shared/types.ts').EngineSnapshot } | null>;
+      }
+    ).probePort(
+      node,
+      '192.0.2.44',
+      { port: 8080, processHint, loopbackOnly: false, pids: [100] },
+      containers,
+      Date.now() + 5000,
+    );
+    return { engine: out?.engine ?? null, requestedPaths };
+  };
+
+  // 4a. Weak processHint='tundra' must NOT override explicit Strata HTTP identity
+  const strataWithWeakTundraHint = await runProbeWithLog(
+    {
+      '/health': { status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'ok', service: 'strata', model: 'inkling', loaded: true }) },
+      '/v1/models': { status: 200, contentType: 'application/json', body: JSON.stringify({ data: [{ id: 'inkling', owned_by: 'strata' }] }) },
+      '/metrics': { status: 200, contentType: 'text/plain', body: 'vllm:num_requests_running{model_name="inkling"} 0\nstrata:live_state{model_name="inkling",state="idle"} 1\n' },
+      '/v1/status': { status: 200, contentType: 'application/json', body: JSON.stringify({ service: 'strata', model: 'inkling', loaded: true }) },
+    },
+    'tundra',
+  );
+  assert.equal(strataWithWeakTundraHint.engine?.backend, 'strata');
+
+  // 4b. Tundra container running --config nemochonk.json must NOT be misclassified as nemochonk when Tundra HTTP identity is strong
+  const tundraWithNemochonkConfig = await runProbeWithLog(
+    {
+      '/health': { status: 200, server: 'tundra', contentType: 'application/json', body: JSON.stringify({ status: 'ok', service: 'tundra', version: '0.3.1', model: 'qwen4', loaded: true }) },
+      '/v1/models': { status: 200, server: 'tundra', contentType: 'application/json', body: JSON.stringify({ data: [{ id: 'qwen4', owned_by: 'tundra' }] }) },
+      '/metrics': { status: 200, server: 'tundra', contentType: 'text/plain', body: 'vllm:num_requests_running{model_name="qwen4"} 0\ntundra:live_state{model_name="qwen4",state="idle"} 1\n' },
+      '/v1/status': { status: 200, server: 'tundra', contentType: 'application/json', body: JSON.stringify({ service: 'tundra', product_version: '0.3.1', model: 'qwen4', loaded: true }) },
+    },
+    'python3',
+    [{
+      id: 'c-tundra-1',
+      name: 'tundra-srv',
+      image: 'tundra:0.3.1',
+      status: 'Up 1h',
+      state: 'running',
+      ports: '0.0.0.0:8080->8080/tcp',
+      command: 'tundra serve --config nemochonk.json',
+    }],
+  );
+  assert.equal(tundraWithNemochonkConfig.engine?.backend, 'tundra');
+
+  // 4c. JSON /metrics product="Tundra" alone suppresses Luce /props probing
+  const jsonProductOnly = await runProbeWithLog(
+    {
+      '/health': { status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'ok' }) },
+      '/v1/models': { status: 200, contentType: 'application/json', body: JSON.stringify({ data: [{ id: 'qwen4' }] }) },
+      '/metrics': {
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ product: 'Tundra', product_version: '0.3.1', engine: { model: 'qwen4' }, live: { state: 'idle' } }),
+      },
+      '/v1/status': { status: 200, contentType: 'application/json', body: JSON.stringify({ service: 'tundra', model: 'qwen4', loaded: true }) },
+    },
+    'python3',
+  );
+  assert.equal(jsonProductOnly.engine?.backend, 'tundra');
+  assert.equal(jsonProductOnly.requestedPaths.includes('/props'), false);
+
+  // 5. DgxCollector ownership regressions: order-invariance on ambiguous Tundra GPU procs,
+  //    unrelated llama-server --model /models/tundra/... rejection, tundra-vision container exclusion,
+  //    and no reuse of one unbound container across multiple endpoints.
+  const makeBareTundra = (port: number): import('../shared/types.ts').EngineSnapshot => ({
+    id: `gpu-1:${port}`,
+    nodeId: 'gpu-1',
+    port,
+    via: 'direct',
+    backend: 'tundra',
+    version: '0.3.1',
+    role: 'standalone',
+    peerNodeId: null,
+    clusterGroup: null,
+    tpSize: null,
+    status: 'online',
+    model: 'qwen4',
+    models: ['qwen4'],
+    activeModels: [],
+    currentlyActiveModels: [],
+    residentModels: ['qwen4'],
+    promptIncludesCached: true,
+    contextLength: 262144,
+    modalities: ['text'],
+    vision: null,
+    drafter: null,
+    parallelSlots: null,
+    slots: { total: null, running: 0, waiting: 0, prefilling: 0, decoding: 0, idle: null },
+    decodeTps: 0,
+    prefillTps: 0,
+    cachedPrefillTps: null,
+    kvCachePct: 0,
+    kvCacheUsedBytes: null,
+    kvCacheTotalBytes: null,
+    kvPagesTotal: null,
+    kvPagesFree: null,
+    kvPagesCached: null,
+    prefixCacheHitPct: null,
+    mtpDraftedTotal: null,
+    mtpAcceptedTotal: null,
+    mtpAcceptPct: null,
+    ttftMedianSec: null,
+    ttftP95Sec: null,
+    tpotMedianSec: null,
+    promptTokensTotal: null,
+    cachedTokensTotal: null,
+    outputTokensTotal: null,
+    activeRequests: 0,
+    deviceMemBytes: null,
+    deviceMemPeakBytes: null,
+    uptimeSec: null,
+    containerName: null,
+    extra: { family: 'qwen4' },
+  });
+
+  const collector = new DgxCollector(node, probe);
+  try {
+    const detect = (
+      collector as unknown as {
+        detectFollowerAndSidecars: (
+          c: typeof node,
+          engines: import('../shared/types.ts').EngineSnapshot[],
+          containers: import('../shared/types.ts').ContainerInfo[],
+          gpuProcs: import('../shared/types.ts').GpuProcess[],
+          meta: Map<number, { etimesSec: number | null; cmdline: string }>,
+          host: string | null,
+        ) => { engines: import('../shared/types.ts').EngineSnapshot[] };
+      }
+    ).detectFollowerAndSidecars.bind(collector);
+
+    // 5a. Reversing two ambiguous Tundra GPU processes yields identical null VRAM/uptime/vision/slots/TP/model
+    const pA = { pid: 1001, name: '/opt/tundra/tundra', gpuMemMiB: 12000 };
+    const pB = { pid: 1002, name: '/opt/tundra/tundra', gpuMemMiB: 20000 };
+    const metaAB = new Map([
+      [1001, { etimesSec: 111, cmdline: '/opt/tundra/tundra --serve --native /models/Qwen4-35B-A3B-FROST3.5.gguf --vision --world-size 2' }],
+      [1002, { etimesSec: 999, cmdline: '/opt/tundra/tundra --serve --native /models/Qwen4-35B-A3B-FROST4.gguf --max-slots 8' }],
+    ]);
+    const forward = detect(node, [makeBareTundra(8080)], [], [pA, pB], metaAB, '192.0.2.44').engines[0];
+    const reversed = detect(node, [makeBareTundra(8080)], [], [pB, pA], metaAB, '192.0.2.44').engines[0];
+    assert.equal(forward.deviceMemBytes, null);
+    assert.equal(forward.uptimeSec, null);
+    assert.equal(forward.vision, null);
+    assert.equal(forward.parallelSlots, null);
+    assert.equal(forward.tpSize, null);
+    assert.equal(forward.model, 'qwen4');
+    assert.deepEqual(forward, reversed);
+
+    // 5b. Unrelated llama-server with /models/tundra/ path must NOT enrich or rename Tundra
+    const llamaMeta = new Map([
+      [2001, { etimesSec: 500, cmdline: 'llama-server --port 9999 --model /models/tundra/Unrelated-Llama.gguf --vision --world-size 2' }],
+    ]);
+    const unrelatedOut = detect(
+      node,
+      [makeBareTundra(8080)],
+      [],
+      [{ pid: 2001, name: 'llama-server', gpuMemMiB: 18000 }],
+      llamaMeta,
+      '192.0.2.44',
+    ).engines[0];
+    assert.equal(unrelatedOut.model, 'qwen4');
+    assert.equal(unrelatedOut.deviceMemBytes, null);
+    assert.equal(unrelatedOut.uptimeSec, null);
+    assert.equal(unrelatedOut.vision, null);
+    assert.equal(unrelatedOut.tpSize, null);
+
+    // 5c. tundra-vision sidecar container must NOT match Tundra container binding (allowing host GGUF upgrade)
+    const visionContainer: import('../shared/types.ts').ContainerInfo = {
+      id: 'c-vis',
+      name: 'tundra-vision',
+      image: 'local/tundra-vision:0.3.1',
+      status: 'Up 1h',
+      state: 'running',
+      ports: '',
+      command: '/opt/tundra/tundra-vision --mmproj /models/mmproj-F16.gguf',
+    };
+    assert.equal(resolveUniquePortContainer([visionContainer], 8080, 'tundra'), null);
+    const withVisionSidecar = detect(
+      node,
+      [makeBareTundra(8080)],
+      [visionContainer],
+      [{ pid: 3001, name: '/opt/tundra/tundra', gpuMemMiB: 20882 }],
+      new Map([[3001, { etimesSec: 300, cmdline: '/opt/tundra/tundra --serve --native /models/Qwen4-35B-A3B-FROST3.5-00001-of-00002.gguf' }]]),
+      '192.0.2.44',
+    ).engines[0];
+    assert.equal(withVisionSidecar.model, 'Qwen4-35B-A3B-FROST3.5');
+    assert.equal(withVisionSidecar.servedModel, 'qwen4');
+
+    // 5d. One unbound Tundra container (no port mapping/flag) must NOT be assigned to multiple endpoints
+    const unboundContainer: import('../shared/types.ts').ContainerInfo = {
+      id: 'c-unbound',
+      name: 'tundra-node',
+      image: 'tundra:0.3.1',
+      status: 'Up 1h',
+      state: 'running',
+      ports: '',
+      command: 'tundra --serve --native /models/Qwen4-35B-A3B-FROST3.5.gguf --world-size 2',
+    };
+    const twoEndpoints = detect(
+      node,
+      [makeBareTundra(8080), makeBareTundra(8081)],
+      [unboundContainer],
+      [],
+      new Map(),
+      '192.0.2.44',
+    ).engines;
+    assert.equal(twoEndpoints[0].model, 'qwen4');
+    assert.equal(twoEndpoints[0].tpSize, null);
+    assert.equal(twoEndpoints[1].model, 'qwen4');
+    assert.equal(twoEndpoints[1].tpSize, null);
+  } finally {
+    collector.dispose();
+  }
+});

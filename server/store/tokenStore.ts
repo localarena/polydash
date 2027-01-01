@@ -7844,6 +7844,57 @@ export class TokenStore {
     const rowKey = `${nodeId}::${engine.backend}::${attributedModel}`;
     let prev = this.engineBaselines.get(engBaseKey);
 
+    // Verified one-time baseline handoff when an existing running Tundra server
+    // previously misclassified as `vllm` on the exact same (nodeId, engineId) is
+    // upgraded to `backend: "tundra"`. Requires BOTH a matching `vllm` row for
+    // one of Tundra's model / servedModel identifiers AND monotonic counter
+    // continuity so unrelated engines or real restarts are never merged (P1).
+    if (!prev && engine.backend === "tundra") {
+      const rawId = engine.id || `${nodeId}:${engine.port ?? engine.backend}`;
+      const vllmBaseKey = `${nodeId}::${rawId}::${VLLM_FAMILY_KEY}`;
+      const vllmPrev = this.engineBaselines.get(vllmBaseKey);
+      if (vllmPrev) {
+        const candidateModels = new Set<string>([attributedModel]);
+        if (engine.model) candidateModels.add(engine.model);
+        if (engine.servedModel) candidateModels.add(engine.servedModel);
+        for (const m of engine.servedModels ?? []) {
+          if (m) candidateModels.add(m);
+        }
+        for (const m of engine.models ?? []) {
+          if (m) candidateModels.add(m);
+        }
+        const hasMatchingVllmRow = Array.from(candidateModels).some((m) =>
+          this.rows.has(`${nodeId}::vllm::${m}`),
+        );
+        const checks: Array<[number | null, number | null]> = [
+          [curP, vllmPrev.prompt],
+          [curC, vllmPrev.cached],
+          [curO, vllmPrev.output],
+        ];
+        const hasOverlap = checks.some(
+          ([cur, prior]) => cur !== null && prior !== null,
+        );
+        const isMonotonic = checks.every(
+          ([cur, prior]) => cur === null || prior === null || cur >= prior,
+        );
+        if (hasMatchingVllmRow && hasOverlap && isMonotonic) {
+          const inherited = cloneCounterBaseline(vllmPrev);
+          if (
+            inherited.cached === null &&
+            curC !== null &&
+            inherited.prompt !== null &&
+            curP !== null &&
+            curP === inherited.prompt
+          ) {
+            inherited.cached = curC;
+          }
+          prev = inherited;
+          this.engineBaselines.delete(vllmBaseKey);
+          this.markDirty();
+        }
+      }
+    }
+
     // Guard against full-counter recount spikes after 5k baseline eviction
     if (
       !prev &&

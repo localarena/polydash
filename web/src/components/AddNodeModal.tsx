@@ -24,6 +24,7 @@ import { useClusterData } from '@/lib/useClusterData';
 
 const DEFAULT_LUCEBOX_API_PORT = 8081;
 const DEFAULT_LUCEBOX_WEB_UI_PORT = 7744;
+const DEFAULT_HTTP_ENDPOINT_API_PORT = 8080;
 
 function parseOptionalPort(raw: string, fallback: number): number | null {
   const trimmed = raw.trim();
@@ -129,6 +130,7 @@ export function AddNodeModal({
   const isReadOnlySession =
     authStatus?.authenticated === true && authStatus.role === 'read';
   const isLucebox = platform === 'lucebox';
+  const isHttpEndpoint = platform === 'http-endpoint';
   const isHttpMode = isLucebox && connection === 'http';
   const isLuceboxSsh = isLucebox && connection === 'ssh';
 
@@ -228,14 +230,26 @@ export function AddNodeModal({
           ? activeEditingNode.connection === 'ssh'
             ? 'ssh'
             : 'http'
-          : activeEditingNode.connection === 'http'
-            ? 'ssh'
-            : activeEditingNode.connection,
+          : activeEditingNode.platform === 'http-endpoint'
+            ? 'http'
+            : activeEditingNode.connection === 'http'
+              ? 'ssh'
+              : activeEditingNode.connection,
       );
       setSshUser(activeEditingNode.sshUser ?? '');
       setSshPort(activeEditingNode.sshPort ? String(activeEditingNode.sshPort) : '');
-      setApiPort(String(activeEditingNode.apiPort ?? DEFAULT_LUCEBOX_API_PORT));
-      setWebUiPort(String(activeEditingNode.webUiPort ?? DEFAULT_LUCEBOX_WEB_UI_PORT));
+      setApiPort(
+        activeEditingNode.platform === 'http-endpoint'
+          ? String(activeEditingNode.apiPort ?? DEFAULT_HTTP_ENDPOINT_API_PORT)
+          : String(activeEditingNode.apiPort ?? DEFAULT_LUCEBOX_API_PORT),
+      );
+      setWebUiPort(
+        activeEditingNode.platform === 'http-endpoint'
+          ? activeEditingNode.webUiPort !== undefined
+            ? String(activeEditingNode.webUiPort)
+            : ''
+          : String(activeEditingNode.webUiPort ?? DEFAULT_LUCEBOX_WEB_UI_PORT),
+      );
       setApiKey('');
       setClearApiKey(false);
     } else if (!configLoadRequired) {
@@ -290,8 +304,20 @@ export function AddNodeModal({
       } else if (platform !== 'lucebox') {
         setConnection('http');
       }
-      if (!apiPort.trim()) setApiPort(String(DEFAULT_LUCEBOX_API_PORT));
+      if (!apiPort.trim() || platform === 'http-endpoint') {
+        setApiPort(String(DEFAULT_LUCEBOX_API_PORT));
+      }
       if (!webUiPort.trim()) setWebUiPort(String(DEFAULT_LUCEBOX_WEB_UI_PORT));
+    } else if (next === 'http-endpoint') {
+      setConnection('http');
+      if (!apiPort.trim() || platform === 'lucebox') {
+        setApiPort(String(DEFAULT_HTTP_ENDPOINT_API_PORT));
+      }
+      if (platform === 'lucebox' && webUiPort.trim() === String(DEFAULT_LUCEBOX_WEB_UI_PORT)) {
+        setWebUiPort('');
+      }
+      setApiKey('');
+      setClearApiKey(false);
     } else {
       if (connection === 'http') {
         setConnection('ssh');
@@ -309,6 +335,10 @@ export function AddNodeModal({
         setApiKey('');
         setClearApiKey(false);
       }
+      return;
+    }
+    if (platform === 'http-endpoint') {
+      setConnection('http');
       return;
     }
     if (next === 'http') {
@@ -349,9 +379,11 @@ export function AddNodeModal({
         ? connection === 'ssh'
           ? 'ssh'
           : 'http'
-        : connection === 'http'
-          ? 'ssh'
-          : connection;
+        : platform === 'http-endpoint'
+          ? 'http'
+          : connection === 'http'
+            ? 'ssh'
+            : connection;
 
     let parsedApiPort: number | undefined;
     let parsedWebUiPort: number | undefined;
@@ -387,6 +419,19 @@ export function AddNodeModal({
         }
         parsedSshPort = pSsh;
       }
+    } else if (platform === 'http-endpoint') {
+      const pApi = parseOptionalPort(apiPort, DEFAULT_HTTP_ENDPOINT_API_PORT);
+      if (pApi === null) {
+        setError('API Port must be an integer between 1 and 65535.');
+        return;
+      }
+      parsedApiPort = pApi;
+      const pUi = parseOptionalPortOrUndefined(webUiPort);
+      if (pUi === null) {
+        setError('Web UI Port must be an integer between 1 and 65535.');
+        return;
+      }
+      parsedWebUiPort = pUi;
     }
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -427,6 +472,13 @@ export function AddNodeModal({
         } else if (isEditing && activeEditingNode?.sshPort !== undefined) {
           payload.sshPort = null;
         }
+      }
+    } else if (platform === 'http-endpoint') {
+      payload.apiPort = parsedApiPort;
+      if (parsedWebUiPort !== undefined) {
+        payload.webUiPort = parsedWebUiPort;
+      } else if (isEditing && activeEditingNode?.webUiPort !== undefined) {
+        payload.webUiPort = null;
       }
     }
 
@@ -687,7 +739,13 @@ export function AddNodeModal({
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={platform === 'lucebox' ? 'LuceBox 1' : 'Studio 1'}
+                placeholder={
+                  platform === 'lucebox'
+                    ? 'LuceBox 1'
+                    : platform === 'http-endpoint'
+                      ? 'Phone 1'
+                      : 'Studio 1'
+                }
                 className="w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
                 style={{
                   backgroundColor: 'var(--bg-inset)',
@@ -706,7 +764,13 @@ export function AddNodeModal({
                 value={id}
                 onChange={(e) => setId(e.target.value)}
                 disabled={isEditing}
-                placeholder={platform === 'lucebox' ? 'lucebox-1' : 'studio-1'}
+                placeholder={
+                  platform === 'lucebox'
+                    ? 'lucebox-1'
+                    : platform === 'http-endpoint'
+                      ? 'phone-1'
+                      : 'studio-1'
+                }
                 className="mono-num w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none disabled:opacity-60"
                 style={{
                   backgroundColor: 'var(--bg-inset)',
@@ -719,7 +783,7 @@ export function AddNodeModal({
 
           <label className="block space-y-1">
             <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-              {isHttpMode ? 'Host / IP Address' : 'SSH Alias / Hostname / IP'}
+              {isHttpMode || isHttpEndpoint ? 'Host / IP Address' : 'SSH Alias / Hostname / IP'}
             </span>
             <input
               type="text"
@@ -728,7 +792,9 @@ export function AddNodeModal({
               placeholder={
                 isHttpMode
                   ? '192.0.2.50 or lucebox-1.local'
-                  : 'studio-1, 192.0.2.21, or localhost'
+                  : isHttpEndpoint
+                    ? '192.0.2.60 or phone-1.local'
+                    : 'studio-1, 192.0.2.21, or localhost'
               }
               className="mono-num w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
               style={{
@@ -758,6 +824,7 @@ export function AddNodeModal({
                 <option value="dgx-spark">DGX Spark (GB10)</option>
                 <option value="linux-gpu">Linux GPU Host</option>
                 <option value="lucebox">LuceBox Appliance</option>
+                <option value="http-endpoint">HTTP Endpoint (No SSH)</option>
               </select>
             </label>
 
@@ -771,9 +838,11 @@ export function AddNodeModal({
                     ? connection === 'ssh'
                       ? 'ssh'
                       : 'http'
-                    : connection === 'http'
-                      ? 'ssh'
-                      : connection
+                    : platform === 'http-endpoint'
+                      ? 'http'
+                      : connection === 'http'
+                        ? 'ssh'
+                        : connection
                 }
                 onChange={(e) => handleConnectionChange(e.target.value as NodeConnectionMode)}
                 className="w-full rounded-lg border px-2 py-1.5 text-xs outline-none"
@@ -783,16 +852,24 @@ export function AddNodeModal({
                   color: 'var(--text-primary)',
                 }}
               >
-                <option value="ssh">
+                <option value="ssh" disabled={platform === 'http-endpoint'}>
                   {platform === 'lucebox'
                     ? 'SSH Multiplexed (Full AMD HW)'
                     : 'SSH Multiplexed'}
                 </option>
-                <option value="local" disabled={platform === 'lucebox'}>
+                <option
+                  value="local"
+                  disabled={platform === 'lucebox' || platform === 'http-endpoint'}
+                >
                   Local Machine
                 </option>
-                <option value="http" disabled={platform !== 'lucebox'}>
-                  HTTP API (LuceBox only)
+                <option
+                  value="http"
+                  disabled={platform !== 'lucebox' && platform !== 'http-endpoint'}
+                >
+                  {platform === 'http-endpoint'
+                    ? 'HTTP API (No SSH)'
+                    : 'HTTP API (LuceBox / HTTP Endpoint)'}
                 </option>
               </select>
             </label>
@@ -995,6 +1072,63 @@ export function AddNodeModal({
                   <span>Clear stored API key on save</span>
                 </label>
               )}
+            </div>
+          )}
+
+          {isHttpEndpoint && (
+            <div
+              className="space-y-2.5 rounded-lg border p-2.5"
+              style={{
+                backgroundColor: 'var(--bg-inset)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    API Port
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={apiPort}
+                    onChange={(e) => setApiPort(e.target.value)}
+                    placeholder="8080"
+                    className="mono-num w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    Web UI Port (optional)
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={webUiPort}
+                    onChange={(e) => setWebUiPort(e.target.value)}
+                    placeholder="None"
+                    className="mono-num w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </label>
+              </div>
+              <div className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                Zero-SSH direct HTTP polling for OpenAI-compatible, TensorFold, or Prometheus-enabled
+                servers (no credentials stored or forwarded). Hardware metrics remain{' '}
+                <code className="mono-num">null</code>.
+              </div>
             </div>
           )}
 

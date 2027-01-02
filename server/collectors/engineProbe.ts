@@ -2427,6 +2427,11 @@ function isSafeProbeUrlPath(urlPath: string): boolean {
   );
 }
 
+export interface EngineProbeOptions {
+  directHttpGetFn?: typeof directHttpGet;
+  signal?: AbortSignal;
+}
+
 export class EngineProbe {
   private prevCounters = new Map<string, CounterSnapshot>();
   private vllmCachedSources = new Map<string, VllmCachedSourceRecord>();
@@ -2897,6 +2902,7 @@ export class EngineProbe {
     listeningPorts: ListeningPort[],
     containers: ContainerInfo[],
     reachableHost?: string | null,
+    options?: EngineProbeOptions,
   ): Promise<EngineSnapshot[]> {
     const now = Date.now();
     this.pruneCaches(now);
@@ -2923,16 +2929,17 @@ export class EngineProbe {
 
     const settled = await Promise.allSettled(
       targets.map(async (target) => {
-        if (Date.now() >= deadlineMs) return null;
+        if (Date.now() >= deadlineMs || options?.signal?.aborted) return null;
         return hostSem.run(() =>
           this.globalSemaphore.run(async () => {
-            if (Date.now() >= deadlineMs) return null;
+            if (Date.now() >= deadlineMs || options?.signal?.aborted) return null;
             const probed = await this.probePort(
               node,
               probeDirectHost,
               target,
               containers,
               deadlineMs,
+              options,
             );
             if (!probed) return null;
             const { engine, directNonLoopbackHosts } = probed;
@@ -3065,13 +3072,14 @@ export class EngineProbe {
     target: ProbeTarget,
     urlPath: string,
     deadlineMs: number,
+    options?: EngineProbeOptions,
   ): Promise<{
     res: HttpProbeResponse | null;
     via: EngineVia;
     directHostProbed: string | null;
   }> {
     const remainingMs = deadlineMs - Date.now();
-    if (remainingMs < 300) {
+    if (remainingMs < 300 || options?.signal?.aborted) {
       return { res: null, via: "direct", directHostProbed: null };
     }
     if (!isValidPort(target.port) || !isSafeProbeUrlPath(urlPath)) {
@@ -3080,6 +3088,8 @@ export class EngineProbe {
 
     const reqTimeoutMs = Math.min(1800, remainingMs);
     const isLocalNode = Boolean(node.isLocal || node.connection === "local");
+    const isHttpOnlyNode = node.connection === "http";
+    const httpGet = options?.directHttpGetFn ?? directHttpGet;
     const preferredLoopback = target.loopbackHost ?? "127.0.0.1";
 
     const now = Date.now();
@@ -3096,6 +3106,12 @@ export class EngineProbe {
     const isHalfOpenReady =
       breaker.openUntil > 0 && now >= breaker.openUntil && !breaker.halfOpenInFlight;
     const normalizedDirectHost = safeNormalizeHost(directHost);
+    if (
+      normalizedDirectHost !== null &&
+      classifyDestinationHost(normalizedDirectHost).isWildcard
+    ) {
+      return { res: null, via: "direct", directHostProbed: null };
+    }
     const canDirectNonLoopback =
       !target.loopbackOnly &&
       normalizedDirectHost !== null &&
@@ -3103,7 +3119,14 @@ export class EngineProbe {
       !isBreakerOpen &&
       (breaker.openUntil === 0 || isHalfOpenReady);
 
-    if (canDirectNonLoopback) {
+    const canDirectHttpOnlyLoopback =
+      isHttpOnlyNode &&
+      normalizedDirectHost !== null &&
+      isLoopbackBind(normalizedDirectHost) &&
+      !isBreakerOpen &&
+      (breaker.openUntil === 0 || isHalfOpenReady);
+
+    if (canDirectNonLoopback || canDirectHttpOnlyLoopback) {
       if (isHalfOpenReady) {
         breaker.halfOpenInFlight = true;
         this.directBreaker.set(key, breaker);
@@ -3112,11 +3135,14 @@ export class EngineProbe {
         const directTimeoutMs = isLocalNode
           ? Math.min(800, reqTimeoutMs)
           : reqTimeoutMs;
-        const res = await directHttpGet(
+        // Security: generic EngineProbe requests NEVER forward credentials (headers: undefined).
+        const res = await httpGet(
           normalizedDirectHost,
           target.port,
           urlPath,
           directTimeoutMs,
+          undefined,
+          options?.signal,
         );
         if (res) {
           breaker.failures = 0;
@@ -3148,28 +3174,37 @@ export class EngineProbe {
       }
     }
 
+    // Security: HTTP-only nodes MUST NEVER fall back to SSH.
+    if (isHttpOnlyNode) {
+      return { res: null, via: "direct", directHostProbed: null };
+    }
+
     if (isLocalNode) {
       const remLoopback = deadlineMs - Date.now();
       if (remLoopback < 300) {
         return { res: null, via: "direct", directHostProbed: null };
       }
       let probedHost = preferredLoopback;
-      let res = await directHttpGet(
+      let res = await httpGet(
         preferredLoopback,
         target.port,
         urlPath,
         Math.min(1800, remLoopback),
+        undefined,
+        options?.signal,
       );
       if (!res && preferredLoopback === "::1") {
         // Dual-stack wildcard `::` may listen on IPv4 loopback when IPv6 fails
         const remAfter = deadlineMs - Date.now();
         if (!target.loopbackOnly && remAfter >= 300) {
           probedHost = "127.0.0.1";
-          res = await directHttpGet(
+          res = await httpGet(
             "127.0.0.1",
             target.port,
             urlPath,
             Math.min(1200, remAfter),
+            undefined,
+            options?.signal,
           );
         }
       }
@@ -3272,10 +3307,13 @@ export class EngineProbe {
     target: ProbeTarget,
     containers: ContainerInfo[],
     deadlineMs: number,
+    options?: EngineProbeOptions,
   ): Promise<{
     engine: EngineSnapshot;
     directNonLoopbackHosts: Set<string>;
   } | null> {
+    const fetchEp = (urlPath: string) =>
+      this.fetchEndpoint(node, directHost, target, urlPath, deadlineMs, options);
     const now = Date.now();
     const engineId = `${node.id}:${target.port}`;
     const matchedContainer = resolveUniquePortContainer(containers, target.port);
@@ -3302,8 +3340,8 @@ export class EngineProbe {
     // Fast path 1: ComfyUI (:8188) — skip /health, /v1/models, /metrics
     if (target.port === 8188) {
       const [statsOut, queueOut] = await Promise.all([
-        this.fetchEndpoint(node, directHost, target, "/system_stats", deadlineMs),
-        this.fetchEndpoint(node, directHost, target, "/queue", deadlineMs),
+        fetchEp("/system_stats"),
+        fetchEp("/queue"),
       ]);
       recordDirectHost(statsOut);
       recordDirectHost(queueOut);
@@ -3331,8 +3369,8 @@ export class EngineProbe {
       (target.processHint ?? "").toLowerCase().includes("litellm")
     ) {
       const [readyOut, modelsOut4k] = await Promise.all([
-        this.fetchEndpoint(node, directHost, target, "/health/readiness", deadlineMs),
-        this.fetchEndpoint(node, directHost, target, "/v1/models", deadlineMs),
+        fetchEp("/health/readiness"),
+        fetchEp("/v1/models"),
       ]);
       recordDirectHost(readyOut);
       recordDirectHost(modelsOut4k);
@@ -3362,13 +3400,7 @@ export class EngineProbe {
 
     // Fast path 3: LocalCode (:11435) — only exposes /v1/models (no /health or /metrics)
     if ((target.processHint ?? "").toLowerCase().includes("localcode")) {
-      const modelsOutLc = await this.fetchEndpoint(
-        node,
-        directHost,
-        target,
-        "/v1/models",
-        deadlineMs,
-      );
+      const modelsOutLc = await fetchEp("/v1/models");
       recordDirectHost(modelsOutLc);
       const modelsJsonLc = safeJsonObject(modelsOutLc.res);
       if (modelsJsonLc && Array.isArray(modelsJsonLc.data)) {
@@ -3401,9 +3433,9 @@ export class EngineProbe {
 
     // Parallel probe of standard endpoints
     const [healthOut, modelsOut, metricsOut] = await Promise.all([
-      this.fetchEndpoint(node, directHost, target, "/health", deadlineMs),
-      this.fetchEndpoint(node, directHost, target, "/v1/models", deadlineMs),
-      this.fetchEndpoint(node, directHost, target, "/metrics", deadlineMs),
+      fetchEp("/health"),
+      fetchEp("/v1/models"),
+      fetchEp("/metrics"),
     ]);
     recordDirectHost(healthOut);
     recordDirectHost(modelsOut);
@@ -3480,7 +3512,7 @@ export class EngineProbe {
     let looksLikeNativ =
       !looksLikeMtplx && (nativProcess || isNativOverlay(nativMetrics));
     if (!looksLikeMtplx && !looksLikeNativ && isMlxVlmMetrics(nativMetrics)) {
-      const schema = await this.fetchEndpoint(node, directHost, target, "/openapi.json", deadlineMs);
+      const schema = await fetchEp("/openapi.json");
       looksLikeNativ = isNativSchema(safeJsonObject(schema.res));
     }
     if (looksLikeNativ) {
@@ -3613,40 +3645,16 @@ export class EngineProbe {
                 modelsJson!.data.length > 0)))));
 
     if (shouldProbeLuceServer) {
-      const propsOut = await this.fetchEndpoint(
-        node,
-        directHost,
-        target,
-        "/props",
-        deadlineMs,
-      );
+      const propsOut = await fetchEp("/props");
       recordDirectHost(propsOut);
       if (propsOut.res) anyHttpReachable = true;
       if (isHttp2xx(propsOut.res)) anyHttp2xx = true;
       const lucePropsJson = safeJsonObject(propsOut.res);
       if (isLuceServerProps(lucePropsJson)) {
         const [statusOut, thermalOut, residencyOut] = await Promise.all([
-          this.fetchEndpoint(
-            node,
-            directHost,
-            target,
-            "/status/json",
-            deadlineMs,
-          ),
-          this.fetchEndpoint(
-            node,
-            directHost,
-            target,
-            "/v1/lucebox/thermal",
-            deadlineMs,
-          ),
-          this.fetchEndpoint(
-            node,
-            directHost,
-            target,
-            "/v1/residency",
-            deadlineMs,
-          ),
+          fetchEp("/status/json"),
+          fetchEp("/v1/lucebox/thermal"),
+          fetchEp("/v1/residency"),
         ]);
         recordDirectHost(statusOut);
         recordDirectHost(thermalOut);
@@ -4006,13 +4014,7 @@ export class EngineProbe {
         modelsOut.res?.status === 401 ||
         modelsOut.res?.status === 403;
       if (!mtplxAuthBlocked) {
-        const snapOut = await this.fetchEndpoint(
-          node,
-          directHost,
-          target,
-          "/v1/mtplx/snapshot",
-          deadlineMs,
-        );
+        const snapOut = await fetchEp("/v1/mtplx/snapshot");
         recordDirectHost(snapOut);
         if (snapOut.res) anyHttpReachable = true;
         if (isHttp2xx(snapOut.res)) anyHttp2xx = true;
@@ -4029,13 +4031,7 @@ export class EngineProbe {
         modelsOut.res?.status === 401 ||
         modelsOut.res?.status === 403;
       if (!splashAuthBlocked) {
-        const statusOut = await this.fetchEndpoint(
-          node,
-          directHost,
-          target,
-          "/status",
-          deadlineMs,
-        );
+        const statusOut = await fetchEp("/status");
         recordDirectHost(statusOut);
         if (statusOut.res) anyHttpReachable = true;
         if (isHttp2xx(statusOut.res)) anyHttp2xx = true;
@@ -4053,21 +4049,9 @@ export class EngineProbe {
         modelsOut.res?.status === 403;
       if (!authBlocked) {
         const [statusOut, promOut] = await Promise.all([
-          this.fetchEndpoint(
-            node,
-            directHost,
-            target,
-            "/v1/status",
-            deadlineMs,
-          ),
+          fetchEp("/v1/status"),
           prom === null
-            ? this.fetchEndpoint(
-                node,
-                directHost,
-                target,
-                "/metrics?format=prometheus",
-                deadlineMs,
-              )
+            ? fetchEp("/metrics?format=prometheus")
             : Promise.resolve({ res: null, via, directHostProbed: null }),
         ]);
         recordDirectHost(statusOut);
@@ -4087,21 +4071,9 @@ export class EngineProbe {
         metricsOut.res?.status === 401 || modelsOut.res?.status === 401;
       if (!authBlocked) {
         const [statusOut, promOut] = await Promise.all([
-          this.fetchEndpoint(
-            node,
-            directHost,
-            target,
-            "/v1/status",
-            deadlineMs,
-          ),
+          fetchEp("/v1/status"),
           prom === null
-            ? this.fetchEndpoint(
-                node,
-                directHost,
-                target,
-                "/metrics?format=prometheus",
-                deadlineMs,
-              )
+            ? fetchEp("/metrics?format=prometheus")
             : Promise.resolve({ res: null, via, directHostProbed: null }),
         ]);
         recordDirectHost(statusOut);
@@ -4120,14 +4092,8 @@ export class EngineProbe {
       const [metricsJsonOut, propsOut] = await Promise.all([
         metricsDisabled
           ? Promise.resolve({ res: null, via, directHostProbed: null })
-          : this.fetchEndpoint(
-              node,
-              directHost,
-              target,
-              "/metrics.json",
-              deadlineMs,
-            ),
-        this.fetchEndpoint(node, directHost, target, "/props", deadlineMs),
+          : fetchEp("/metrics.json"),
+        fetchEp("/props"),
       ]);
       recordDirectHost(metricsJsonOut);
       recordDirectHost(propsOut);
@@ -4139,14 +4105,8 @@ export class EngineProbe {
       sushiPropsJson = safeJsonObject(propsOut.res);
     } else if (looksLikeOmlx) {
       const [statusOut, modelsStatusOut] = await Promise.all([
-        this.fetchEndpoint(node, directHost, target, "/api/status", deadlineMs),
-        this.fetchEndpoint(
-          node,
-          directHost,
-          target,
-          "/v1/models/status",
-          deadlineMs,
-        ),
+        fetchEp("/api/status"),
+        fetchEp("/v1/models/status"),
       ]);
       recordDirectHost(statusOut);
       recordDirectHost(modelsStatusOut);
@@ -4159,16 +4119,10 @@ export class EngineProbe {
     } else if (looksLikeMlxServe) {
       const metricsDisabled = metricsOut.res?.status === 503;
       const [verOut, metricsJsonOut] = await Promise.all([
-        this.fetchEndpoint(node, directHost, target, "/api/version", deadlineMs),
+        fetchEp("/api/version"),
         metricsDisabled
           ? Promise.resolve({ res: null, via, directHostProbed: null })
-          : this.fetchEndpoint(
-              node,
-              directHost,
-              target,
-              "/metrics.json",
-              deadlineMs,
-            ),
+          : fetchEp("/metrics.json"),
       ]);
       recordDirectHost(verOut);
       recordDirectHost(metricsJsonOut);
@@ -4179,13 +4133,7 @@ export class EngineProbe {
       apiVersionJson = safeJsonObject(verOut.res);
       mlxMetricsJson = safeJsonObject(metricsJsonOut.res);
       if (!mlxMetricsJson) {
-        const psOut = await this.fetchEndpoint(
-          node,
-          directHost,
-          target,
-          "/api/ps",
-          deadlineMs,
-        );
+        const psOut = await fetchEp("/api/ps");
         recordDirectHost(psOut);
         if (psOut.res) anyHttpReachable = true;
         if (isHttp2xx(psOut.res)) anyHttp2xx = true;
@@ -4205,8 +4153,8 @@ export class EngineProbe {
     ) {
       if (target.port === 11434 || procLower.includes("ollama")) {
         const [psOut, tagsOut] = await Promise.all([
-          this.fetchEndpoint(node, directHost, target, "/api/ps", deadlineMs),
-          this.fetchEndpoint(node, directHost, target, "/api/tags", deadlineMs),
+          fetchEp("/api/ps"),
+          fetchEp("/api/tags"),
         ]);
         recordDirectHost(psOut);
         recordDirectHost(tagsOut);
@@ -4225,13 +4173,7 @@ export class EngineProbe {
           looksLikeHyperflare = true;
         }
       } else if (looksLikeLlamaCpp || procLower.includes("llama")) {
-        const slotsOut = await this.fetchEndpoint(
-          node,
-          directHost,
-          target,
-          "/slots",
-          deadlineMs,
-        );
+        const slotsOut = await fetchEp("/slots");
         recordDirectHost(slotsOut);
         if (slotsOut.res) anyHttpReachable = true;
         if (isHttp2xx(slotsOut.res)) anyHttp2xx = true;
@@ -4273,10 +4215,94 @@ export class EngineProbe {
         metricsOut.res?.status,
         mtplxSnapshotStatus,
       ].some((s) => s === 401 || s === 403);
+    const buildHttpEndpointAuthSnapshot = (
+      statusCode: 401 | 403,
+    ): EngineSnapshot => ({
+      id: engineId,
+      nodeId: node.id,
+      port: target.port,
+      endpoint: null,
+      bindAddress: null,
+      via: "direct",
+      backend: "openai-compat",
+      version: null,
+      role: "standalone",
+      peerNodeId: null,
+      clusterGroup: null,
+      tpSize: null,
+      status: "degraded",
+      httpReachable: false,
+      directHttpReachable: false,
+      model: null,
+      models: [],
+      activeModels: [],
+      currentlyActiveModels: [],
+      residentModels: [],
+      contextLength: null,
+      modalities: ["text"],
+      vision: null,
+      drafter: null,
+      parallelSlots: null,
+      slots: {
+        total: null,
+        running: null,
+        waiting: null,
+        prefilling: null,
+        decoding: null,
+        idle: null,
+      },
+      decodeTps: null,
+      prefillTps: null,
+      cachedPrefillTps: null,
+      kvCachePct: null,
+      kvCacheUsedBytes: null,
+      kvCacheTotalBytes: null,
+      kvPagesTotal: null,
+      kvPagesFree: null,
+      kvPagesCached: null,
+      prefixCacheHitPct: null,
+      mtpDraftedTotal: null,
+      mtpAcceptedTotal: null,
+      mtpAcceptPct: null,
+      ttftMedianSec: null,
+      ttftP95Sec: null,
+      tpotMedianSec: null,
+      promptTokensTotal: null,
+      cachedTokensTotal: null,
+      outputTokensTotal: null,
+      activeRequests: null,
+      deviceMemBytes: null,
+      deviceMemPeakBytes: null,
+      uptimeSec: null,
+      containerName,
+      extra: {
+        httpReachable: false,
+        authRequired: true,
+        authStatusCode: statusCode,
+        authStatus: statusCode === 403 ? "forbidden" : "unauthorized",
+        httpStatus: statusCode,
+      },
+    });
+
+    const httpEndpointAuthStatus: 401 | 403 | null =
+      modelsOut.res?.status === 401 || modelsOut.res?.status === 403
+        ? modelsOut.res.status
+        : healthOut.res?.status === 401 || healthOut.res?.status === 403
+          ? healthOut.res.status
+          : metricsOut.res?.status === 401 || metricsOut.res?.status === 403
+            ? metricsOut.res.status
+            : null;
+
     if (
       !anyHttpReachable ||
       (!anyHttp2xx && !hasParsedPayload && !mtplxAuthGated)
     ) {
+      if (node.platform === "http-endpoint" && httpEndpointAuthStatus !== null) {
+        return {
+          engine: buildHttpEndpointAuthSnapshot(httpEndpointAuthStatus),
+          directNonLoopbackHosts,
+        };
+      }
       const hintedBackend: EngineBackend | null = looksLikeMtplx
         ? "mtplx"
         : looksLikeSplash
@@ -4333,6 +4359,11 @@ export class EngineProbe {
     // If none of our probes yielded valid inference data, skip this port
     const hasOpenAiModels =
       Array.isArray(modelsJson?.data) && modelsJson!.data.length > 0;
+    const hasOpenAiCatalogList =
+      node.platform === "http-endpoint" &&
+      isPlainObject(modelsJson) &&
+      Array.isArray(modelsJson.data) &&
+      String(modelsJson.object ?? "").toLowerCase() === "list";
     const hasOllama =
       Array.isArray(apiPsJson?.models) || Array.isArray(apiTagsJson?.models);
     if (
@@ -4354,9 +4385,19 @@ export class EngineProbe {
       !looksLikeSglang &&
       !looksLikeLlamaCpp &&
       !hasOpenAiModels &&
+      !hasOpenAiCatalogList &&
       !hasOllama &&
       !slotsJson
     ) {
+      if (
+        node.platform === "http-endpoint" &&
+        (modelsOut.res?.status === 401 || modelsOut.res?.status === 403)
+      ) {
+        return {
+          engine: buildHttpEndpointAuthSnapshot(modelsOut.res.status),
+          directNonLoopbackHosts,
+        };
+      }
       return null;
     }
 
@@ -4669,7 +4710,23 @@ export class EngineProbe {
       this.tensorFoldAuthoritativeCounters.delete(engineId);
     }
     snapshot.httpReachable = true;
-    snapshot.extra = { ...(snapshot.extra ?? {}), httpReachable: true };
+    const metricsAuthStatus =
+      node.platform === "http-endpoint" &&
+      (metricsOut.res?.status === 401 || metricsOut.res?.status === 403)
+        ? metricsOut.res.status
+        : null;
+    snapshot.extra = {
+      ...(snapshot.extra ?? {}),
+      httpReachable: true,
+      ...(metricsAuthStatus !== null
+        ? {
+            authRequired: true,
+            authStatusCode: metricsAuthStatus,
+            authStatus:
+              metricsAuthStatus === 403 ? "forbidden" : "unauthorized",
+          }
+        : {}),
+    };
     return { engine: snapshot, directNonLoopbackHosts };
   }
 

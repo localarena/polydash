@@ -33,6 +33,7 @@ const VALID_PLATFORMS = new Set<PlatformType>([
   "apple-silicon",
   "linux-gpu",
   "lucebox",
+  "http-endpoint",
 ]);
 
 const VALID_CONNECTIONS = new Set<NodeConnectionMode>(["ssh", "local", "http"]);
@@ -446,7 +447,7 @@ export function validateNodeConfig(
   const platform = (raw.platform ?? "dgx-spark") as PlatformType;
   if (typeof platform !== "string" || !VALID_PLATFORMS.has(platform)) {
     throw new ConfigValidationError(
-      `Unsupported platform '${String(platform)}' (expected dgx-spark, apple-silicon, linux-gpu, or lucebox)`,
+      `Unsupported platform '${String(platform)}' (expected dgx-spark, apple-silicon, linux-gpu, lucebox, or http-endpoint)`,
     );
   }
 
@@ -475,7 +476,7 @@ export function validateNodeConfig(
     raw.connection ??
     (raw.isLocal === true
       ? "local"
-      : platform === "lucebox"
+      : platform === "lucebox" || platform === "http-endpoint"
         ? "http"
         : "ssh");
   if (
@@ -498,9 +499,23 @@ export function validateNodeConfig(
       `Platform 'lucebox' does not support connection 'local' (expected 'http' or 'ssh')`,
     );
   }
-  if (connection === "http" && platform !== "lucebox") {
+  if (platform === "http-endpoint" && raw.isLocal === true) {
     throw new ConfigValidationError(
-      `Connection 'http' is only supported for platform 'lucebox' (got platform '${platform}')`,
+      "Platform 'http-endpoint' cannot use isLocal=true (supports connection 'http' only)",
+    );
+  }
+  if (platform === "http-endpoint" && connection !== "http") {
+    throw new ConfigValidationError(
+      `Platform 'http-endpoint' only supports connection 'http' (got '${connection}')`,
+    );
+  }
+  if (
+    connection === "http" &&
+    platform !== "lucebox" &&
+    platform !== "http-endpoint"
+  ) {
+    throw new ConfigValidationError(
+      `Connection 'http' is only supported for platforms 'lucebox' and 'http-endpoint' (got platform '${platform}')`,
     );
   }
 
@@ -1477,7 +1492,10 @@ export class ConfigStore {
       if (patch.isLocal === true) {
         merged.connection = "local";
       } else if (current.connection === "local") {
-        merged.connection = merged.platform === "lucebox" ? "http" : "ssh";
+        merged.connection =
+          merged.platform === "lucebox" || merged.platform === "http-endpoint"
+            ? "http"
+            : "ssh";
       }
     }
 

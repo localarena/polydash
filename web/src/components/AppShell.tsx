@@ -51,6 +51,7 @@ const PLATFORM_GROUPS: { platform: PlatformType; title: string }[] = [
   { platform: 'apple-silicon', title: 'Apple Silicon' },
   { platform: 'linux-gpu', title: 'Linux GPU' },
   { platform: 'lucebox', title: 'LuceBox' },
+  { platform: 'http-endpoint', title: 'HTTP Endpoints' },
 ];
 
 function nodeSidebarSublabel(

@@ -36,6 +36,7 @@ import { ConfigValidationError, type ConfigStore } from "../config.ts";
 import type { NodeCollector } from "../collectors/collectorInterface.ts";
 import { DgxCollector } from "../collectors/dgxCollector.ts";
 import { EngineProbe } from "../collectors/engineProbe.ts";
+import { HttpInferenceCollector } from "../collectors/httpInferenceCollector.ts";
 import {
   DEFAULT_LUCEBOX_API_PORT,
   DEFAULT_LUCEBOX_WEBUI_PORT,
@@ -515,15 +516,22 @@ export class ClusterManager {
   }
 
   private createCollector(node: NodeConfig): NodeCollector {
+    if (node.platform === "http-endpoint" && node.connection === "http") {
+      return new HttpInferenceCollector(node, this.engineProbe);
+    }
     if (node.platform === "lucebox" && node.connection === "http") {
       return new LuceboxCollector(node);
     }
     if (node.platform === "lucebox" && node.connection === "ssh") {
       return new DgxCollector(node, this.engineProbe);
     }
-    if (node.platform === "lucebox" || node.connection === "http") {
+    if (
+      node.platform === "lucebox" ||
+      node.platform === "http-endpoint" ||
+      node.connection === "http"
+    ) {
       throw new ConfigValidationError(
-        `Invalid platform/connection pair for node '${node.id}': platform '${node.platform}' cannot use connection '${node.connection}' (lucebox supports http or ssh, and http requires lucebox)`,
+        `Invalid platform/connection pair for node '${node.id}': platform '${node.platform}' cannot use connection '${node.connection}' (lucebox supports http or ssh, http-endpoint supports http only, and http requires lucebox or http-endpoint)`,
       );
     }
     if (node.platform === "apple-silicon") {

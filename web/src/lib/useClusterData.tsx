@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import {
   getNodeStaleThresholdMs,
+  NODE_HISTORY_CURSOR_HEADER,
   NODE_STALE_MS,
   type AuthRole,
   type AuthSessionResponse,
@@ -909,9 +910,16 @@ interface NodeHistoryState {
   error: string | null;
 }
 
+/** One range as last loaded, with the server's cursor for fetching only what follows. */
+interface HeldHistory {
+  points: HistoryPoint[];
+  cursor: string | null;
+}
+
 /**
- * Loads full server-persisted history (2h or 24h) for a specific node and
- * seamlessly appends live incoming points from NodeSnapshot.recentHistory.
+ * Loads full server-persisted history (2h or 24h) for a specific node, fetches only
+ * what is new on each refresh, and seamlessly appends live incoming points
+ * from NodeSnapshot.recentHistory.
  * Strictly keyed by (nodeId, range) with AbortController cancellation so
  * stale responses or cached points from another node can never leak across switches.
  */
@@ -928,6 +936,20 @@ export function useNodeHistory(
     loading: true,
     error: null,
   });
+  const heldRef = useRef(new Map<'2h' | '24h', HeldHistory>());
+  const liveCount = livePoints?.length ?? 0;
+  const liveCountRef = useRef(liveCount);
+
+  useEffect(() => {
+    const held = heldRef.current;
+    return () => held.clear();
+  }, [nodeId, authRequired, authGeneration]);
+
+  // The live series shrinks when the server starts a node's history over (removed or retargeted).
+  useEffect(() => {
+    if (liveCount < liveCountRef.current) heldRef.current.clear();
+    liveCountRef.current = liveCount;
+  }, [liveCount]);
 
   useEffect(() => {
     if (authRequired) return;
@@ -935,11 +957,12 @@ export function useNodeHistory(
     let active = true;
     let currentController: AbortController | null = null;
 
-    // Immediately reset state for the new (nodeId, range)
+    // Immediately switch state to the new (nodeId, range), showing what is already held
+    const shown = heldRef.current.get(range);
     setState({
       key,
-      points: [],
-      loading: true,
+      points: shown?.points ?? [],
+      loading: !shown,
       error: null,
     });
 
@@ -949,10 +972,13 @@ export function useNodeHistory(
       }
       const controller = new AbortController();
       currentController = controller;
+      const held = heldRef.current.get(range);
 
       try {
         const res = await fetch(
-          `/api/nodes/${encodeURIComponent(nodeId)}/history?range=${range}`,
+          `/api/nodes/${encodeURIComponent(nodeId)}/history?range=${range}${
+            held?.cursor ? `&since=${held.cursor}` : ''
+          }`,
           {
             cache: 'no-store',
             credentials: 'same-origin',
@@ -970,7 +996,16 @@ export function useNodeHistory(
         if (!active || controller.signal.aborted) return;
         if (json.nodeId && json.nodeId !== nodeId) return;
         if (json.range && json.range !== range) return;
-        const nextPoints = Array.isArray(json.points) ? json.points : [];
+        const received = Array.isArray(json.points) ? json.points : [];
+        // The cursor is the second newest held point; the newest one is always sent again.
+        const nextPoints =
+          held && json.keep
+            ? [...held.points.slice(-1 - json.keep, -1), ...received]
+            : received;
+        heldRef.current.set(range, {
+          points: nextPoints,
+          cursor: res.headers.get(NODE_HISTORY_CURSOR_HEADER),
+        });
         setState({
           key,
           points: nextPoints,

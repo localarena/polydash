@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -70,6 +71,35 @@ function sanitizeFleetTpsScalar(
     return v;
   }
   return 0;
+}
+
+const historyCursors = new WeakMap<HistoryPoint, string>();
+
+/**
+ * Limits a node's history to what a client holding it up to cursor `since` lacks.
+ *
+ * A cursor stands for one stored point object, the second newest, because the
+ * newest may still be replaced. Older points are never edited and only leave from
+ * the front, so finding that object proves everything before it is unchanged.
+ * Trimming, node removal, retargeting or a restart drops the object, and the
+ * client gets the full range.
+ */
+export function historySince(
+  points: HistoryPoint[],
+  since: unknown,
+): { cursor?: string; keep?: number; points: HistoryPoint[] } {
+  const settled = points.at(-2);
+  if (!settled) return { points };
+  let cursor = historyCursors.get(settled);
+  if (!cursor) {
+    cursor = randomUUID();
+    historyCursors.set(settled, cursor);
+  }
+  const keep =
+    typeof since === "string"
+      ? points.findLastIndex((p) => historyCursors.get(p) === since) + 1
+      : 0;
+  return keep > 0 ? { cursor, keep, points: points.slice(keep) } : { cursor, points };
 }
 
 interface PersistedHistory {

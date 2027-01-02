@@ -1045,9 +1045,17 @@ export type WsMessage =
   | { type: "ping"; ts: number }
   | { type: "pong"; ts: number };
 
+/** Response header naming where a later `?since=` history request can resume. */
+export const NODE_HISTORY_CURSOR_HEADER = "X-History-Cursor";
+
 export interface NodeHistoryResponse {
   nodeId: string;
   range: "2h" | "24h";
+  /**
+   * Only when `since` was recognized: how many points, counted back from that
+   * cursor, are still current. `points` then holds everything after the cursor.
+   */
+  keep?: number;
   points: HistoryPoint[];
 }
 

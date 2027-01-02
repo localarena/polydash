@@ -14,6 +14,7 @@ import type {
   NodeHistoryResponse,
   WsMessage,
 } from "../shared/types.ts";
+import { NODE_HISTORY_CURSOR_HEADER } from "../shared/types.ts";
 import {
   isValidEnergyPeriodPreset,
   isValidEnergyVendorFilter,
@@ -38,6 +39,7 @@ import {
   createAgentDiscoveryRouter,
 } from "./routes/agentApi.ts";
 import { ClusterManager } from "./store/clusterManager.ts";
+import { historySince } from "./store/historyStore.ts";
 import { WsSnapshotBroadcaster } from "./wsStream.ts";
 
 function parseEnvBool(val: string | undefined): boolean {
@@ -938,11 +940,12 @@ app.post("/api/pricing/refresh", async (req, res) => {
 app.get("/api/nodes/:id/history", (req, res) => {
   const nodeId = req.params.id;
   const rangeParam = req.query.range === "24h" ? "24h" : "2h";
-  const payload: NodeHistoryResponse = {
-    nodeId,
-    range: rangeParam,
-    points: clusterManager.getNodeHistory(nodeId, rangeParam),
-  };
+  const { cursor, ...history } = historySince(
+    clusterManager.getNodeHistory(nodeId, rangeParam),
+    req.query.since,
+  );
+  if (cursor) res.setHeader(NODE_HISTORY_CURSOR_HEADER, cursor);
+  const payload: NodeHistoryResponse = { nodeId, range: rangeParam, ...history };
   res.json(payload);
 });
 

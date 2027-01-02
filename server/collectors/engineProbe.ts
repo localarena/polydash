@@ -38,9 +38,50 @@ const IGNORED_PORTS = new Set<number>([
   5555, 7000, 8377, 8642, 9099, 9100, 9119, 11000, 18950, 49605,
 ]);
 
+function isLiteLlmContainerCommand(command: string): boolean {
+  const trimmed = stripOuterQuotes(command.trim());
+  if (!trimmed) return false;
+  const tokens: string[] = [];
+  const tokenRe = /"([^"]+)"|'([^']+)'|([^\s;|&()]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(trimmed)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3] ?? "");
+  }
+  if (tokens.length === 0) return false;
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    const flag = tokens[i].toLowerCase();
+    if (flag === "-c" || flag === "-lc") {
+      if (isLiteLlmContainerCommand(tokens[i + 1])) return true;
+    }
+  }
+  const argv0 = tokens[0].toLowerCase();
+  if (/(?:^|\/)litellm(?:-proxy)?$/.test(argv0)) return true;
+  if (/(?:^|\/)python[0-9.]*$/.test(argv0)) {
+    for (let i = 1; i + 1 < tokens.length; i++) {
+      if (tokens[i] === "-m" && /^litellm(?:\.|$)/i.test(tokens[i + 1])) {
+        return true;
+      }
+    }
+  }
+  if (/(?:^|\/)(?:uvicorn|gunicorn)$/.test(argv0)) {
+    for (let i = 1; i < tokens.length; i++) {
+      if (
+        !tokens[i].startsWith("-") &&
+        /^litellm(?:\.|:|$)/i.test(tokens[i])
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isLiteLlmContainer(c: ContainerInfo): boolean {
-  const haystack = `${c.name ?? ""} ${c.image ?? ""} ${c.command ?? ""}`;
-  return /(?:^|[\s/:_-])litellm(?:$|[\s/:_-])/i.test(haystack);
+  const imageRepo = c.image.toLowerCase().split("@")[0].split(":")[0];
+  if (/(?:^|\/)litellm(?:-proxy|-database)?$/.test(imageRepo)) {
+    return true;
+  }
+  return isLiteLlmContainerCommand(c.command);
 }
 
 function isLiteLlmReadinessPayload(
@@ -48,14 +89,23 @@ function isLiteLlmReadinessPayload(
 ): boolean {
   if (!json) return false;
   if ("litellm_version" in json) return true;
-  if (
-    typeof json.db === "string" &&
-    ("cache" in json ||
+  if (typeof json.db === "string") {
+    if (
+      "cache" in json ||
       "success_callbacks" in json ||
       "proxy_uptime_ms" in json ||
-      json.db === "Not connected")
-  ) {
-    return true;
+      json.db === "Not connected"
+    ) {
+      return true;
+    }
+    if (
+      typeof json.status === "string" &&
+      /^(?:healthy|connected|unhealthy|not connected)$/i.test(
+        json.status.trim(),
+      )
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -3628,7 +3678,11 @@ export class EngineProbe {
     const now = Date.now();
     const engineId = `${node.id}:${target.port}`;
     const matchedContainer = resolveUniquePortContainer(containers, target.port);
-    if (matchedContainer && isLiteLlmContainer(matchedContainer)) {
+    const hasVerifiedPortOwner =
+      matchedContainer !== null &&
+      (containerPublishesTcpPort(matchedContainer, target.port) ||
+        containerOwnsPort(matchedContainer, target.port));
+    if (hasVerifiedPortOwner && isLiteLlmContainer(matchedContainer)) {
       return null;
     }
     const containerName = matchedContainer?.name ?? null;
@@ -3691,16 +3745,30 @@ export class EngineProbe {
     // Exclusion-only guard for suspected LiteLLM proxy targets (:4000 or litellm hint):
     // probe /health/readiness first (never /health, which in LiteLLM triggers live
     // billable upstream model completion checks) and skip if LiteLLM-specific evidence
-    // is present. Legitimate inference servers explicitly configured on :4000 fall through.
+    // is present on any status code (including 503). If readiness is inconclusive
+    // (timeout, 401/403, or non-JSON 5xx), still suppress /health so an auth-gated
+    // or slow LiteLLM proxy never receives billable /health probes.
+    let skipHealthProbe = false;
     if (
       target.port === 4000 ||
       (target.processHint ?? "").toLowerCase().includes("litellm")
     ) {
       const readyOut = await fetchEp("/health/readiness");
       if (isStale()) return null;
-      const readyJson = safeJsonObject(readyOut.res);
+      const readyJson = parseAnyStatusJsonObject(readyOut.res);
       if (isLiteLlmReadinessPayload(readyJson)) {
         return null;
+      }
+      const readyStatus = readyOut.res?.status ?? null;
+      const readinessRuledOutLiteLlm =
+        readyStatus === 404 ||
+        readyStatus === 405 ||
+        (readyStatus !== null &&
+          readyStatus >= 200 &&
+          readyStatus < 300 &&
+          readyJson !== null);
+      if (!readinessRuledOutLiteLlm) {
+        skipHealthProbe = true;
       }
     }
 
@@ -3756,7 +3824,13 @@ export class EngineProbe {
 
     // Parallel probe of standard endpoints
     const [healthOut, modelsOut, metricsOut] = await Promise.all([
-      fetchEp("/health"),
+      skipHealthProbe
+        ? Promise.resolve({
+            res: null,
+            via: "direct" as EngineVia,
+            directHostProbed: null,
+          })
+        : fetchEp("/health"),
       fetchEp("/v1/models"),
       fetchEp("/metrics"),
     ]);

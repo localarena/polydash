@@ -7784,51 +7784,95 @@ test('LiteLLM proxy is excluded from auto-discovery, explicit/dual-stack/Docker/
   );
   assert.deepEqual(probedUrls, []);
 
-  // 5. P1: Explicit HTTP-only LiteLLM target on :4000 checks ONLY /health/readiness
-  //    and skips BEFORE /health or /v1/models (never triggers billable LiteLLM /health completions)
-  const litePaths: string[] = [];
-  const liteHttpCollector = new HttpInferenceCollector(
+  // 5. P1: Explicit HTTP-only LiteLLM targets on :4000 (including Bearer-authenticated)
+  //    exclude minimal {"status":"healthy","db":"connected"}, 503 with litellm_version,
+  //    and skip /health on inconclusive 403/timeout responses (never trigger billable /health)
+  for (const scenario of [
     {
-      id: 'proxy-4000',
-      name: 'Proxy 4000',
-      platform: 'http-endpoint',
-      host: '192.0.2.40',
-      connection: 'http',
-      apiPort: 4000,
-      enabled: true,
-      order: 1,
-    },
-    new EngineProbe(),
-    {
-      httpGet: async (_h, _p, urlPath) => {
-        litePaths.push(urlPath);
-        if (urlPath === '/health/readiness') {
-          return {
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({
-              status: 'connected',
-              db: 'Not connected',
-              cache: null,
-              litellm_version: '1.55.0',
-            }),
-          };
-        }
-        return {
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ object: 'list', data: [{ id: 'gpt-4o', object: 'model' }] }),
-        };
+      name: 'minimal-200',
+      readyRes: {
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'healthy', db: 'connected' }),
       },
+      expectEngines: 0,
+      expectPaths: ['/health/readiness'],
     },
-  );
-  const liteSnap = await liteHttpCollector.poll();
-  assert.deepEqual(liteSnap.engines, []);
-  assert.deepEqual(litePaths, ['/health/readiness']);
-  liteHttpCollector.dispose();
+    {
+      name: 'unhealthy-503-with-version',
+      readyRes: {
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'unhealthy', litellm_version: '1.55.0' }),
+      },
+      expectEngines: 0,
+      expectPaths: ['/health/readiness'],
+    },
+    {
+      name: 'readiness-403-inconclusive',
+      readyRes: {
+        status: 403,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'forbidden' }),
+      },
+      modelsRes: {
+        status: 403,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'forbidden' }),
+      },
+      expectNoHealth: true,
+    },
+    {
+      name: 'readiness-timeout-inconclusive',
+      readyRes: null,
+      modelsRes: null,
+      expectEngines: 0,
+      expectNoHealth: true,
+    },
+  ]) {
+    const seenPaths: string[] = [];
+    const seenAuthHeaders: (string | undefined)[] = [];
+    const collector = new HttpInferenceCollector(
+      {
+        id: `proxy-4000-${scenario.name}`,
+        name: `Proxy ${scenario.name}`,
+        platform: 'http-endpoint',
+        host: '192.0.2.40',
+        connection: 'http',
+        apiPort: 4000,
+        apiKey: 'sk-test-origin-scoped',
+        enabled: true,
+        order: 1,
+      },
+      new EngineProbe(),
+      {
+        httpGet: async (_h, _p, urlPath, _timeoutMs, headers) => {
+          seenPaths.push(urlPath);
+          seenAuthHeaders.push(headers?.Authorization);
+          if (urlPath === '/health/readiness') {
+            return scenario.readyRes;
+          }
+          if (urlPath === '/v1/models' && 'modelsRes' in scenario) {
+            return scenario.modelsRes ?? null;
+          }
+          return null;
+        },
+      },
+    );
+    const snap = await collector.poll();
+    assert.equal(seenPaths.includes('/health'), false, `${scenario.name} must NEVER call /health`);
+    if (scenario.expectPaths) {
+      assert.deepEqual(seenPaths, scenario.expectPaths, scenario.name);
+    }
+    if (scenario.expectEngines !== undefined) {
+      assert.equal(snap.engines.length, scenario.expectEngines, scenario.name);
+    }
+    assert.equal(seenAuthHeaders[0], 'Bearer sk-test-origin-scoped');
+    collector.dispose();
+  }
 
-  // 6. Negative control: legitimate OpenAI-compatible inference server explicitly configured on :4000
-  //    (no LiteLLM readiness fingerprint) still discovers cleanly as openai-compat
+  // 6. Negative controls:
+  // (a) Legitimate OpenAI-compatible inference server explicitly configured on :4000
   const legitPaths: string[] = [];
   const legitHttpCollector = new HttpInferenceCollector(
     {
@@ -7875,6 +7919,29 @@ test('LiteLLM proxy is excluded from auto-discovery, explicit/dual-stack/Docker/
   assert.equal(legitSnap.engines[0].backend, 'openai-compat');
   assert.equal(legitSnap.engines[0].model, 'local-inference-model');
   assert.ok(legitPaths.includes('/health/readiness'));
+  assert.ok(legitPaths.includes('/health'));
   assert.ok(legitPaths.includes('/v1/models'));
   legitHttpCollector.dispose();
+
+  // (b) P2 negative control: legitimate vLLM container with "--served-model-name litellm-backend"
+  //     or container named "vllm-for-litellm" MUST NOT be excluded as a LiteLLM proxy
+  const vllmLookalike = await probe.probeNodeEngines(
+    baseNode,
+    '192.0.2.21',
+    [{ port: 8000, bind: '0.0.0.0', process: 'docker-proxy', pid: 4010 }],
+    [
+      {
+        id: 'c-vllm-lookalike',
+        name: 'vllm-for-litellm',
+        image: 'vllm/vllm-openai:latest',
+        state: 'running',
+        status: 'Up 1 hour',
+        command: 'vllm serve /models/example --served-model-name litellm-backend --port 8000',
+        ports: '0.0.0.0:8000->8000/tcp',
+      },
+    ],
+    '192.0.2.21',
+  );
+  assert.equal(vllmLookalike.length, 1);
+  assert.equal(vllmLookalike[0].model, 'proxied-model');
 });

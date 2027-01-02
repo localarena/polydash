@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -36,8 +36,14 @@ import {
   isNum,
 } from '@/lib/format';
 import { Link } from '@/lib/router';
+import {
+  buildStorageApiUrl,
+  createInitialStorageFetchState,
+  startStoragePollingSession,
+  type StorageFetchState,
+} from '@/lib/storageFetchController';
 import { useClusterData } from '@/lib/useClusterData';
-import { getGpuVendorLabel, type GpuVendorFilter } from '@/lib/vendorFilter';
+import { getGpuVendorLabel } from '@/lib/vendorFilter';
 
 const STORAGE_REFRESH_INTERVAL_MS = 10_000;
 
@@ -54,18 +60,6 @@ type StorageSortKey =
   | 'mostFree'
   | 'name'
   | 'diskIo';
-
-function buildStorageApiUrl(vendor: GpuVendorFilter): string {
-  if (vendor === 'all') return '/api/storage';
-  return `/api/storage?vendor=${encodeURIComponent(vendor)}`;
-}
-
-function isAbortError(err: unknown): boolean {
-  return (
-    (err instanceof DOMException && err.name === 'AbortError') ||
-    (err instanceof Error && err.name === 'AbortError')
-  );
-}
 
 function getNodeMaxLocalUsedPct(node: NodeStorageOverview): number | null {
   let maxPct: number | null = null;
@@ -254,26 +248,14 @@ export function StoragePage({ initialOverview = null }: StoragePageProps) {
     [initialOverview],
   );
 
-  const [fetchState, setFetchState] = useState<{
-    url: string | null;
-    data: StorageOverviewResponse | null;
-    loading: boolean;
-    refreshing: boolean;
-    error: string | null;
-  }>(() => ({
-    url: initialOverviewUrl,
-    data: initialOverview,
-    loading: initialOverview === null,
-    refreshing: false,
-    error: null,
-  }));
+  const [fetchState, setFetchState] = useState<StorageFetchState>(() =>
+    createInitialStorageFetchState(initialOverview),
+  );
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<StorageStatusFilter>('all');
   const [sortBy, setSortBy] = useState<StorageSortKey>('usedPct');
   const [manualRefreshSeq, setManualRefreshSeq] = useState<number>(0);
-
-  const abortRef = useRef<AbortController | null>(null);
 
   // Track coarse fleet membership transitions (e.g. cold boot or node added/removed/online)
   // so `/storage` refreshes smoothly without firing on every 2.5s WebSocket tick.
@@ -292,81 +274,15 @@ export function StoragePage({ initialOverview = null }: StoragePageProps) {
       return;
     }
 
-    let active = true;
-    const url = requestUrl;
-
-    const load = async (background: boolean) => {
-      if (abortRef.current) {
-        abortRef.current.abort();
-      }
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      setFetchState((prev) => {
-        const sameUrl = prev.url === url;
-        return {
-          url: sameUrl ? prev.url : null,
-          data: sameUrl ? prev.data : null,
-          loading: !sameUrl || prev.data === null,
-          refreshing: sameUrl && prev.data !== null,
-          error: background && sameUrl ? prev.error : null,
-        };
-      });
-
-      try {
-        const res = await fetch(url, {
-          cache: 'no-store',
-          credentials: 'same-origin',
-          signal: controller.signal,
-        });
-        if (res.status === 401) {
-          if (active) handleUnauthorized();
-          return;
-        }
-        if (!res.ok) {
-          const errBody = (await res.json().catch(() => ({}))) as {
-            error?: string;
-          };
-          throw new Error(errBody.error || `HTTP ${res.status}`);
-        }
-        const json = (await res.json()) as StorageOverviewResponse;
-        if (!active || controller.signal.aborted) return;
-        setFetchState({
-          url,
-          data: json,
-          loading: false,
-          refreshing: false,
-          error: null,
-        });
-      } catch (err) {
-        if (!active || controller.signal.aborted || isAbortError(err)) return;
-        const msg =
-          err instanceof Error ? err.message : 'Failed to load storage overview';
-        setFetchState((prev) => ({
-          ...prev,
-          loading: false,
-          refreshing: false,
-          error: msg,
-        }));
-      } finally {
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-        }
-      }
-    };
-
-    void load(false);
-    const interval = window.setInterval(() => {
-      void load(true);
-    }, STORAGE_REFRESH_INTERVAL_MS);
+    const session = startStoragePollingSession({
+      url: requestUrl,
+      intervalMs: STORAGE_REFRESH_INTERVAL_MS,
+      onStateChange: setFetchState,
+      onUnauthorized: handleUnauthorized,
+    });
 
     return () => {
-      active = false;
-      window.clearInterval(interval);
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-      }
+      session.dispose();
     };
   }, [
     requestUrl,
@@ -1288,9 +1204,9 @@ function ServerLocalStorageCard({
             </div>
           )}
 
-          {node.localVolumes.map((vol) => (
+          {node.localVolumes.map((vol, idx) => (
             <LocalMountRow
-              key={`${vol.mount}:${vol.fsId ?? vol.device}`}
+              key={vol.volumeId ?? `${vol.mount}:${vol.fsId ?? vol.device}:${idx}`}
               vol={vol}
               isPrimary={
                 node.localVolumes.length > 1 && node.primaryMount === vol.mount
@@ -1465,9 +1381,9 @@ function NetworkShareCard({ share }: { share: DetectedNetworkShareSummary }) {
           Mounting Nodes
         </div>
         <div className="space-y-1">
-          {share.mounts.map((m) => (
+          {share.mounts.map((m, idx) => (
             <div
-              key={`${m.nodeId}:${m.mount}`}
+              key={`${m.nodeId}:${m.mount}:${m.device}:${idx}`}
               className="mono-num flex flex-wrap items-center justify-between gap-2 text-[10.5px]"
             >
               <div className="flex min-w-0 items-center gap-1.5">

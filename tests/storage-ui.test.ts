@@ -11,6 +11,15 @@ import type {
   NodeSnapshot,
   StorageOverviewResponse,
 } from "../shared/types.ts";
+import {
+  buildStorageApiUrl,
+  createInitialStorageFetchState,
+  createStorageFetchController,
+  startStoragePollingSession,
+  type StorageFetchInit,
+  type StorageFetchResponse,
+  type StorageFetchState,
+} from "../web/src/lib/storageFetchController.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -504,4 +513,299 @@ test("AppShell has /storage nav item with zero background /api/storage polling, 
   assert.match(nodeDetailSrc, /vol\.scope === ['"]network['"]/);
   assert.match(nodeDetailSrc, /All Storage →/);
   assert.match(nodeDetailSrc, /to="\/storage"/);
+});
+
+// ---------------------------------------------------------------------------
+// Client-side fetch/polling lifecycle tests (abort, 401 guard, vendor switch,
+// out-of-order delayed responses, unmount cleanup, StrictMode double-mount)
+// ---------------------------------------------------------------------------
+
+interface DeferredResponse {
+  url: string;
+  init: StorageFetchInit;
+  resolve: (res: StorageFetchResponse) => void;
+  reject: (err: unknown) => void;
+}
+
+function makeDeferredFetcher(): {
+  calls: DeferredResponse[];
+  fetcher: (url: string, init: StorageFetchInit) => Promise<StorageFetchResponse>;
+} {
+  const calls: DeferredResponse[] = [];
+  const fetcher = (url: string, init: StorageFetchInit) =>
+    new Promise<StorageFetchResponse>((resolve, reject) => {
+      calls.push({ url, init, resolve, reject });
+    });
+  return { calls, fetcher };
+}
+
+function makeMinimalOverview(
+  vendor: StorageOverviewResponse["vendor"],
+  generatedAt: number,
+  nodeId = "spark-1",
+): StorageOverviewResponse {
+  return {
+    generatedAt,
+    vendor,
+    totals: {
+      localTotalBytes: 2 * 1024 ** 4,
+      localUsedBytes: 1 * 1024 ** 4,
+      localAvailBytes: 1 * 1024 ** 4,
+      localUsedPct: 50,
+      totalNodes: 1,
+      coveredNodes: 1,
+      unsupportedNodes: 0,
+      unavailableNodes: 0,
+      offlineOrStaleNodes: 0,
+      totalReadBytesPerSec: 10 * 1024 ** 2,
+      totalWriteBytesPerSec: 5 * 1024 ** 2,
+      tightestMount: null,
+      detectedNetworkShareCount: 0,
+    },
+    nodes: [
+      {
+        nodeId,
+        nodeName: nodeId,
+        platform: "dgx-spark",
+        vendor: vendor === "all" ? "nvidia" : vendor,
+        status: "online",
+        stale: false,
+        storageState: "ok",
+        localObservedAt: generatedAt,
+        localSeq: 1,
+        networkObservedAt: null,
+        networkStatus: "none",
+        localTotalBytes: 2 * 1024 ** 4,
+        localUsedBytes: 1 * 1024 ** 4,
+        localAvailBytes: 1 * 1024 ** 4,
+        localUsedPct: 50,
+        primaryMount: "/",
+        localVolumes: [],
+        networkVolumes: [],
+        maxNvmeTempC: null,
+        readBytesPerSec: 10 * 1024 ** 2,
+        writeBytesPerSec: 5 * 1024 ** 2,
+        readIops: null,
+        writeIops: null,
+        diskAlerts: [],
+      },
+    ],
+    networkShares: [],
+    networkAggregateBytes: null,
+  };
+}
+
+function makeJsonRes(status: number, body: unknown): StorageFetchResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  };
+}
+
+test("Storage fetch controller: superseded/aborted 401 never triggers onUnauthorized or corrupts active state, while live 401 does", async () => {
+  const { calls, fetcher } = makeDeferredFetcher();
+  let state: StorageFetchState = createInitialStorageFetchState(null);
+  let unauthorizedCount = 0;
+
+  const ctrl = createStorageFetchController({
+    fetcher,
+    onStateChange: (updater) => {
+      state = updater(state);
+    },
+    onUnauthorized: () => {
+      unauthorizedCount += 1;
+    },
+  });
+
+  // Request #1 starts and stays pending
+  const p1 = ctrl.load(buildStorageApiUrl("all"));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/storage");
+  assert.equal(calls[0].init.signal.aborted, false);
+  assert.equal(state.loading, true);
+
+  // Request #2 supersedes Request #1 (aborting #1's AbortSignal)
+  const p2 = ctrl.load(buildStorageApiUrl("nvidia"));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].init.signal.aborted, true);
+  assert.equal(calls[1].url, "/api/storage?vendor=nvidia");
+  assert.equal(calls[1].init.signal.aborted, false);
+
+  // Request #1 resolves LATE with 401 (ignoring AbortSignal) -> MUST be ignored!
+  calls[0].resolve(makeJsonRes(401, { error: "Unauthorized" }));
+  const r1 = await p1;
+  assert.deepEqual(r1, { status: "aborted" });
+  assert.equal(unauthorizedCount, 0);
+  assert.equal(state.loading, true);
+
+  // Request #2 resolves with valid NVIDIA payload
+  const nvData = makeMinimalOverview("nvidia", 1_770_000_001_000, "spark-1");
+  calls[1].resolve(makeJsonRes(200, nvData));
+  const r2 = await p2;
+  assert.equal(r2.status, "ok");
+  assert.equal(state.url, "/api/storage?vendor=nvidia");
+  assert.equal(state.data?.vendor, "nvidia");
+  assert.equal(state.loading, false);
+  assert.equal(unauthorizedCount, 0);
+
+  // Live non-aborted Request #3 receives 401 -> MUST call onUnauthorized and clear busy flags
+  const p3 = ctrl.load(buildStorageApiUrl("nvidia"), { background: true });
+  assert.equal(state.refreshing, true);
+  calls[2].resolve(makeJsonRes(401, { error: "Session expired" }));
+  const r3 = await p3;
+  assert.deepEqual(r3, { status: "unauthorized" });
+  assert.equal(unauthorizedCount, 1);
+  assert.equal(state.loading, false);
+  assert.equal(state.refreshing, false);
+});
+
+test("Storage polling session: vendor switch, out-of-order responses, unmount cancellation, and StrictMode double-mount replay", async () => {
+  const { calls, fetcher } = makeDeferredFetcher();
+  let state: StorageFetchState = createInitialStorageFetchState(null);
+  const getState = (): StorageFetchState => state;
+  let unauthorizedCount = 0;
+
+  const timers = new Map<number, { cb: () => void; ms: number; cleared: boolean }>();
+  let nextTimerId = 1;
+  const setIntervalFn = (cb: () => void, ms: number) => {
+    const id = nextTimerId++;
+    timers.set(id, { cb, ms, cleared: false });
+    return id;
+  };
+  const clearIntervalFn = (handle: unknown) => {
+    const entry = timers.get(handle as number);
+    if (entry) entry.cleared = true;
+  };
+
+  // --- StrictMode Mount #1 -> Immediate Cleanup #1 -> Mount #2 ---
+  const session1 = startStoragePollingSession({
+    url: buildStorageApiUrl("all"),
+    intervalMs: 10_000,
+    fetcher,
+    setIntervalFn,
+    clearIntervalFn,
+    onStateChange: (updater) => {
+      state = updater(state);
+    },
+    onUnauthorized: () => {
+      unauthorizedCount += 1;
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(timers.get(1)?.cleared, false);
+
+  // StrictMode cleanup disposes session1 before response #1 arrives
+  session1.dispose();
+  assert.equal(timers.get(1)?.cleared, true);
+  assert.equal(calls[0].init.signal.aborted, true);
+  assert.equal(session1.isActive(), false);
+
+  // StrictMode Mount #2 starts session2
+  const session2 = startStoragePollingSession({
+    url: buildStorageApiUrl("all"),
+    intervalMs: 10_000,
+    fetcher,
+    setIntervalFn,
+    clearIntervalFn,
+    onStateChange: (updater) => {
+      state = updater(state);
+    },
+    onUnauthorized: () => {
+      unauthorizedCount += 1;
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(timers.get(2)?.cleared, false);
+
+  // Disposed session1's request resolves late with 401 -> MUST NOT trigger auth or mutate state
+  calls[0].resolve(makeJsonRes(401, { error: "Unauthorized" }));
+  assert.deepEqual(await session1.initialLoad, { status: "aborted" });
+  assert.equal(unauthorizedCount, 0);
+
+  // Session2's request resolves with initial data
+  const allData = makeMinimalOverview("all", 1_770_000_010_000, "spark-1");
+  calls[1].resolve(makeJsonRes(200, allData));
+  assert.equal((await session2.initialLoad).status, "ok");
+  assert.equal(getState().url, "/api/storage");
+  assert.equal(getState().data?.generatedAt, 1_770_000_010_000);
+  assert.equal(getState().loading, false);
+
+  // Periodic polling tick triggers background refresh without flickering loading=true
+  timers.get(2)!.cb();
+  assert.equal(calls.length, 3);
+  assert.equal(getState().loading, false);
+  assert.equal(getState().refreshing, true);
+  assert.equal(getState().data?.generatedAt, 1_770_000_010_000);
+
+  // Background refresh fails with 503 -> preserves existing data and records error
+  calls[2].resolve(makeJsonRes(503, { error: "Backend busy" }));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(getState().data?.generatedAt, 1_770_000_010_000);
+  assert.equal(getState().error, "Backend busy");
+  assert.equal(getState().refreshing, false);
+
+  // --- Vendor switch: all -> apple (session2 disposed, session3 started) ---
+  timers.get(2)!.cb(); // start another slow all-vendor request (#4)
+  assert.equal(calls.length, 4);
+  session2.dispose();
+  assert.equal(timers.get(2)?.cleared, true);
+  assert.equal(calls[3].init.signal.aborted, true);
+
+  const session3 = startStoragePollingSession({
+    url: buildStorageApiUrl("apple"),
+    intervalMs: 10_000,
+    fetcher,
+    setIntervalFn,
+    clearIntervalFn,
+    onStateChange: (updater) => {
+      state = updater(state);
+    },
+    onUnauthorized: () => {
+      unauthorizedCount += 1;
+    },
+  });
+  assert.equal(calls.length, 5);
+  assert.equal(calls[4].url, "/api/storage?vendor=apple");
+  // Switching URLs immediately clears cross-vendor stale data
+  assert.equal(getState().data, null);
+  assert.equal(getState().loading, true);
+
+  // Resolve apple (#5) FIRST, then resolve superseded all (#4) OUT OF ORDER
+  const appleData = makeMinimalOverview("apple", 1_770_000_020_000, "studio-1");
+  calls[4].resolve(makeJsonRes(200, appleData));
+  assert.equal((await session3.initialLoad).status, "ok");
+  assert.equal(getState().url, "/api/storage?vendor=apple");
+  assert.equal(getState().data?.vendor, "apple");
+
+  calls[3].resolve(makeJsonRes(200, makeMinimalOverview("all", 1_770_000_025_000, "spark-1")));
+  await new Promise((r) => setTimeout(r, 0));
+  // Stale out-of-order all response MUST NOT overwrite apple state
+  assert.equal(getState().url, "/api/storage?vendor=apple");
+  assert.equal(getState().data?.vendor, "apple");
+  assert.equal(getState().data?.generatedAt, 1_770_000_020_000);
+
+  // Unmount cleanup cancels in-flight JSON body parse & timer
+  let resolveSlowJson!: (v: unknown) => void;
+  const pSlowRefresh = session3.refreshNow();
+  assert.equal(calls.length, 6);
+  calls[5].resolve({
+    ok: true,
+    status: 200,
+    json: () =>
+      new Promise((resolve) => {
+        resolveSlowJson = resolve;
+      }),
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  session3.dispose();
+  assert.equal(timers.get(3)?.cleared, true);
+  assert.equal(calls[5].init.signal.aborted, true);
+
+  // Resolving json() AFTER unmount must be ignored cleanly
+  resolveSlowJson(makeMinimalOverview("apple", 1_770_000_099_000, "studio-1"));
+  assert.deepEqual(await pSlowRefresh, { status: "aborted" });
+  assert.equal(getState().data?.generatedAt, 1_770_000_020_000);
+  assert.equal(unauthorizedCount, 0);
 });

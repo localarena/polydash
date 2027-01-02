@@ -1791,9 +1791,9 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
 
           <div className="space-y-2.5">
             {node.storage.length > 0 ? (
-              node.storage.map((vol) => (
+              node.storage.map((vol, idx) => (
                 <div
-                  key={`${vol.mount}:${vol.fsId ?? vol.device}`}
+                  key={vol.volumeId ?? `${vol.mount}:${vol.fsId ?? vol.device}:${idx}`}
                   className="rounded-lg p-2.5"
                   style={{
                     backgroundColor: 'var(--bg-inset)',

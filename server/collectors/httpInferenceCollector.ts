@@ -134,6 +134,7 @@ function isTargetChanged(a: NodeConfig, b: NodeConfig): boolean {
     a.connection !== b.connection ||
     (a.apiPort ?? null) !== (b.apiPort ?? null) ||
     (a.webUiPort ?? null) !== (b.webUiPort ?? null) ||
+    (a.apiKey ?? "") !== (b.apiKey ?? "") ||
     !samePortList(a.llmPorts, b.llmPorts) ||
     !samePortList(a.extraPorts, b.extraPorts) ||
     !samePortList(a.ignoredPorts, b.ignoredPorts)
@@ -147,7 +148,10 @@ function isTargetChanged(a: NodeConfig, b: NodeConfig): boolean {
  *
  * Security invariants:
  * - Never invokes SSH fallback (`connection: "http"` enforced in `EngineProbe`).
- * - Never stores or forwards credentials (`apiKey` remains strictly `lucebox`-only).
+ * - Optional Bearer `apiKey` is origin-scoped strictly to the effective `apiPort`
+ *   (default `8080`) via `directHeadersByPort` — never forwarded to `llmPorts`,
+ *   `extraPorts`, `webUiPort`, or generic `EngineProbe` callers, and never logged
+ *   or emitted into snapshots, errors, or `extra`.
  * - Rejects wildcard destinations (`0.0.0.0`, `::`, `::ffff:0.0.0.0`, `::ffff:0:0`).
  * - Relies on `directHttpGet` (`redirect: "error"`, bounded timeout & body size).
  * - Emits honest `null`s for unavailable hardware telemetry (no fabricated zeros).
@@ -353,13 +357,25 @@ export class HttpInferenceCollector implements NodeCollector {
 
     const probeNode: NodeConfig = {
       ...cfg,
-      // Explicitly omit any credential fields so generic probing stays secret-free
+      // Explicitly omit apiKey on probeNode so EngineProbe never reads credentials
+      // from NodeConfig; pass Bearer auth solely via origin-scoped directHeadersByPort.
       apiKey: undefined,
       connection: "http",
       isLocal: undefined,
       llmPorts: ports,
       extraPorts: [],
     };
+    const effectiveApiPort = cfg.apiPort ?? DEFAULT_HTTP_ENDPOINT_API_PORT;
+    const ignored = new Set(cfg.ignoredPorts ?? []);
+    const directHeadersByPort =
+      typeof cfg.apiKey === "string" &&
+      cfg.apiKey.length > 0 &&
+      !ignored.has(effectiveApiPort) &&
+      ports.includes(effectiveApiPort)
+        ? new Map<number, Record<string, string>>([
+            [effectiveApiPort, { Authorization: `Bearer ${cfg.apiKey}` }],
+          ])
+        : undefined;
     const syntheticListeners: ListeningPort[] = ports.map((port) => ({
       port,
       bind: probeHost,
@@ -383,6 +399,7 @@ export class HttpInferenceCollector implements NodeCollector {
         probeHost,
         {
           directHttpGetFn: this.httpGet,
+          ...(directHeadersByPort ? { directHeadersByPort } : {}),
           signal: ac.signal,
         },
       );

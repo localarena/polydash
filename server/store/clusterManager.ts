@@ -36,7 +36,10 @@ import { ConfigValidationError, type ConfigStore } from "../config.ts";
 import type { NodeCollector } from "../collectors/collectorInterface.ts";
 import { DgxCollector } from "../collectors/dgxCollector.ts";
 import { EngineProbe } from "../collectors/engineProbe.ts";
-import { HttpInferenceCollector } from "../collectors/httpInferenceCollector.ts";
+import {
+  DEFAULT_HTTP_ENDPOINT_API_PORT,
+  HttpInferenceCollector,
+} from "../collectors/httpInferenceCollector.ts";
 import {
   DEFAULT_LUCEBOX_API_PORT,
   DEFAULT_LUCEBOX_WEBUI_PORT,
@@ -239,14 +242,20 @@ function nodeMatchesPeerIp(node: NodeSnapshot, peerIp: string): boolean {
   return false;
 }
 
+function defaultNodeApiPort(platform: NodeConfig["platform"]): number {
+  return platform === "http-endpoint"
+    ? DEFAULT_HTTP_ENDPOINT_API_PORT
+    : DEFAULT_LUCEBOX_API_PORT;
+}
+
 function collectorIdentityChanged(prev: NodeConfig, next: NodeConfig): boolean {
   return (
     prev.platform !== next.platform ||
     prev.host !== next.host ||
     (prev.sshUser ?? "") !== (next.sshUser ?? "") ||
     (prev.sshPort ?? 22) !== (next.sshPort ?? 22) ||
-    (prev.apiPort ?? DEFAULT_LUCEBOX_API_PORT) !==
-      (next.apiPort ?? DEFAULT_LUCEBOX_API_PORT) ||
+    (prev.apiPort ?? defaultNodeApiPort(prev.platform)) !==
+      (next.apiPort ?? defaultNodeApiPort(next.platform)) ||
     (prev.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT) !==
       (next.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT) ||
     (prev.apiKey ?? "") !== (next.apiKey ?? "") ||

@@ -25,6 +25,8 @@ import type { NodeConfig, NodeSnapshot } from "../shared/types.ts";
 const FAKE_PHONE_IP = "192.0.2.60";
 const FAKE_TABLET_IP = "198.51.100.61";
 const FAKE_LUCEBOX_KEY = "test-lucebox-secret-do-not-leak-98765";
+const FAKE_HTTP_KEY = "test-http-endpoint-bearer-do-not-leak-43210";
+const FAKE_HTTP_KEY_ROTATED = "test-http-endpoint-bearer-rotated-55555";
 
 function makeHttpNodeConfig(overrides: Partial<NodeConfig> = {}): NodeConfig {
   return {
@@ -191,18 +193,108 @@ test("ConfigStore: http-endpoint transport pairing, wildcard rejection, apiKey s
       );
     }
 
-    // Rejects apiKey on http-endpoint (apiKey remains strictly lucebox+http only)
+    // Accepts optional apiKey on http-endpoint + http (trimmed, 0600 persisted, redacted)
+    const keyed = store.addNode({
+      id: "phone-keyed",
+      name: "Phone Keyed",
+      platform: "http-endpoint",
+      host: FAKE_PHONE_IP,
+      apiKey: `  ${FAKE_HTTP_KEY}  `,
+    });
+    assert.equal(keyed.platform, "http-endpoint");
+    assert.equal(keyed.connection, "http");
+    assert.equal(keyed.apiKey, FAKE_HTTP_KEY);
+    assert.equal(fs.statSync(filePath).mode & 0o777, 0o600);
+
+    const redactedKeyed = store
+      .getRedacted()
+      .nodes.find((n) => n.id === "phone-keyed");
+    assert.ok(redactedKeyed);
+    assert.equal("apiKey" in redactedKeyed, false);
+    assert.equal(redactedKeyed.hasApiKey, true);
+
+    // Rejects non-string, control chars/newlines, and >512 char apiKey on http-endpoint
+    for (const badKey of [
+      12345 as unknown as string,
+      "abc\r\nX-Injected: 1",
+      "abc\n",
+      "abc\x00def",
+      "k".repeat(513),
+    ]) {
+      assert.throws(
+        () =>
+          store.addNode({
+            id: "bad-http-key",
+            name: "Bad Key",
+            platform: "http-endpoint",
+            host: FAKE_PHONE_IP,
+            apiKey: badKey,
+          }),
+        ConfigValidationError,
+      );
+    }
+
+    // Same-origin metadata updates preserve stored apiKey when omitted/undefined
+    const renamed = store.updateNode("phone-keyed", {
+      name: "Phone Keyed Renamed",
+      notes: "local mobile node",
+      webUiPort: 8099,
+      apiKey: undefined,
+    });
+    assert.equal(renamed.apiKey, FAKE_HTTP_KEY);
+
+    // Default apiPort (8080) equivalence: undefined -> 8080 is same-origin
+    const explicitDefaultPort = store.updateNode("phone-keyed", {
+      apiPort: DEFAULT_HTTP_ENDPOINT_API_PORT,
+    });
+    assert.equal(explicitDefaultPort.apiKey, FAKE_HTTP_KEY);
+
+    // Changing host or effective apiPort without re-entering/clearing apiKey throws
     assert.throws(
-      () =>
-        store.addNode({
-          id: "bad-http-key",
-          name: "Bad Key",
-          platform: "http-endpoint",
-          host: FAKE_PHONE_IP,
-          apiKey: FAKE_LUCEBOX_KEY,
-        }),
+      () => store.updateNode("phone-keyed", { host: FAKE_TABLET_IP }),
       ConfigValidationError,
     );
+    assert.throws(
+      () => store.updateNode("phone-keyed", { apiPort: 9090 }),
+      ConfigValidationError,
+    );
+
+    // Explicit undefined -> non-default port also throws
+    store.updateNode("phone-keyed", { apiPort: undefined });
+    assert.throws(
+      () => store.updateNode("phone-keyed", { apiPort: 9090 }),
+      ConfigValidationError,
+    );
+
+    // Re-entering or clearing allows origin change
+    const rotated = store.updateNode("phone-keyed", {
+      apiPort: 9090,
+      apiKey: FAKE_HTTP_KEY_ROTATED,
+    });
+    assert.equal(rotated.apiKey, FAKE_HTTP_KEY_ROTATED);
+    const clearedOnMove = store.updateNode("phone-keyed", {
+      host: FAKE_TABLET_IP,
+      apiKey: null,
+    });
+    assert.equal(clearedOnMove.apiKey, undefined);
+    assert.equal(
+      fs.readFileSync(filePath, "utf8").includes(FAKE_HTTP_KEY_ROTATED),
+      false,
+    );
+
+    // Explicit "" and null clear stored apiKey with 0600 perms
+    store.updateNode("phone-keyed", { apiKey: FAKE_HTTP_KEY });
+    assert.equal(
+      store.updateNode("phone-keyed", { apiKey: "" }).apiKey,
+      undefined,
+    );
+    store.updateNode("phone-keyed", { apiKey: FAKE_HTTP_KEY });
+    assert.equal(
+      store.updateNode("phone-keyed", { apiKey: null }).apiKey,
+      undefined,
+    );
+    assert.equal(fs.statSync(filePath).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(filePath, "utf8").includes(FAKE_HTTP_KEY), false);
 
     // Switching lucebox -> http-endpoint automatically clears apiKey with 0600 file perms.
     store.addNode({
@@ -221,6 +313,30 @@ test("ConfigStore: http-endpoint transport pairing, wildcard rejection, apiKey s
     assert.equal(migrated.platform, "http-endpoint");
     assert.equal(migrated.connection, "http");
     assert.equal(migrated.apiKey, undefined);
+
+    // Switching http-endpoint -> lucebox and http-endpoint -> linux-gpu auto-clears apiKey
+    store.updateNode("phone-keyed", {
+      host: FAKE_PHONE_IP,
+      apiPort: 8080,
+      apiKey: FAKE_HTTP_KEY,
+    });
+    const toLucebox = store.updateNode("phone-keyed", {
+      platform: "lucebox",
+      connection: "http",
+      apiPort: 8081,
+    });
+    assert.equal(toLucebox.platform, "lucebox");
+    assert.equal(toLucebox.apiKey, undefined);
+    assert.equal(fs.readFileSync(filePath, "utf8").includes(FAKE_HTTP_KEY), false);
+
+    store.updateNode("lucebox-1", { apiKey: FAKE_HTTP_KEY });
+    const toLinux = store.updateNode("lucebox-1", {
+      platform: "linux-gpu",
+      connection: "ssh",
+    });
+    assert.equal(toLinux.platform, "linux-gpu");
+    assert.equal(toLinux.apiKey, undefined);
+    assert.equal(fs.readFileSync(filePath, "utf8").includes(FAKE_HTTP_KEY), false);
 
     const rawDisk = fs.readFileSync(filePath, "utf8");
     assert.equal(rawDisk.includes(FAKE_LUCEBOX_KEY), false);
@@ -256,7 +372,7 @@ test("resolveHttpEndpointPorts prioritizes apiPort/llmPorts/extraPorts, honors i
 // 2. HttpInferenceCollector polling (success, empty catalog, auth, timeout, malformed, wildcard, concurrency)
 // ---------------------------------------------------------------------------
 
-test("HttpInferenceCollector: online OpenAI-compat response yields honest null hardware and never sends headers/apiKey", async () => {
+test("HttpInferenceCollector: online OpenAI-compat response without apiKey yields honest null hardware and sends no headers", async () => {
   const seenHeaders: Array<Record<string, string> | undefined> = [];
   const mockHttpGet: typeof directHttpGet = async (
     host,
@@ -283,9 +399,8 @@ test("HttpInferenceCollector: online OpenAI-compat response yields honest null h
     return null;
   };
 
-  // Even if someone bypassed ConfigStore and stuffed apiKey on the object, never forward it.
   const collector = new HttpInferenceCollector(
-    makeHttpNodeConfig({ apiKey: FAKE_LUCEBOX_KEY }),
+    makeHttpNodeConfig(),
     new EngineProbe(),
     { httpGet: mockHttpGet },
   );
@@ -312,7 +427,6 @@ test("HttpInferenceCollector: online OpenAI-compat response yields honest null h
   for (const h of seenHeaders) {
     assert.equal(h, undefined);
   }
-  assert.equal(JSON.stringify(snap).includes(FAKE_LUCEBOX_KEY), false);
 
   // Collector diagnostics classifies healthy http-inference node with null gpu as healthy (not unknown!)
   const diag = diagnoseNodeCollector(snap, snap.observedAt! + 1000, 2500);
@@ -325,6 +439,260 @@ test("HttpInferenceCollector: online OpenAI-compat response yields honest null h
   assert.equal(detectNodeGpuVendor(snap), "other");
 
   collector.dispose();
+});
+
+test("HttpInferenceCollector: apiKey sends Bearer auth strictly to effective apiPort, never extraPorts/llmPorts, and never leaks secret", async () => {
+  const seenRequests: Array<{
+    host: string;
+    port: number;
+    urlPath: string;
+    auth: string | undefined;
+  }> = [];
+
+  const mockHttpGet: typeof directHttpGet = async (
+    host,
+    port,
+    urlPath,
+    _timeoutMs,
+    headers,
+  ): Promise<HttpProbeResponse | null> => {
+    seenRequests.push({
+      host,
+      port,
+      urlPath,
+      auth: headers?.Authorization,
+    });
+    if (port === 8080) {
+      if (headers?.Authorization !== `Bearer ${FAKE_HTTP_KEY}`) {
+        return {
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "unauthorized" }),
+        };
+      }
+      if (urlPath === "/health") {
+        return {
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ status: "ok" }),
+        };
+      }
+      if (urlPath === "/v1/models") {
+        return {
+          status: 200,
+          contentType: "application/json",
+          body: makeModelsBody("localfrontier-qwen3-4b"),
+        };
+      }
+      if (urlPath === "/metrics") {
+        return {
+          status: 200,
+          contentType: "text/plain; version=0.0.4",
+          body: [
+            "# TYPE generation_tokens_total counter",
+            "generation_tokens_total 120",
+            "# TYPE prompt_tokens_total counter",
+            "prompt_tokens_total 480",
+          ].join("\n"),
+        };
+      }
+    }
+    if (port === 9001 || port === 9002) {
+      return {
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "unauthorized" }),
+      };
+    }
+    return null;
+  };
+
+  // Default apiPort (undefined -> 8080) with no extra ports sends Bearer auth to 8080
+  const defaultPortCollector = new HttpInferenceCollector(
+    makeHttpNodeConfig({
+      apiPort: undefined,
+      apiKey: FAKE_HTTP_KEY,
+    }),
+    new EngineProbe(),
+    { httpGet: mockHttpGet },
+  );
+  const defaultSnap = await defaultPortCollector.poll();
+  assert.equal(defaultSnap.status, "online");
+  assert.equal(defaultSnap.engines[0].port, 8080);
+  for (const r of seenRequests) {
+    assert.equal(r.port, 8080);
+    assert.equal(r.auth, `Bearer ${FAKE_HTTP_KEY}`);
+  }
+  defaultPortCollector.dispose();
+  seenRequests.length = 0;
+
+  // Explicit extraPorts & llmPorts alongside apiPort 8080: send auth strictly to 8080
+  const collector = new HttpInferenceCollector(
+    makeHttpNodeConfig({
+      apiPort: 8080,
+      llmPorts: [9002],
+      extraPorts: [9001],
+      apiKey: FAKE_HTTP_KEY,
+    }),
+    new EngineProbe(),
+    { httpGet: mockHttpGet },
+  );
+
+  const snap = await collector.poll();
+  assert.equal(snap.status, "online");
+  assert.equal(snap.engines.length >= 1, true);
+  const primary = snap.engines.find((e) => e.port === 8080);
+  assert.ok(primary);
+  assert.equal(primary.status, "online");
+  assert.equal(primary.model, "localfrontier-qwen3-4b");
+  assert.equal(primary.outputTokensTotal, 120);
+  assert.equal(primary.promptTokensTotal, 480);
+
+  const primaryReqs = seenRequests.filter((r) => r.port === 8080);
+  assert.ok(primaryReqs.length >= 3);
+  for (const r of primaryReqs) {
+    assert.equal(
+      r.auth,
+      `Bearer ${FAKE_HTTP_KEY}`,
+      `Expected Bearer auth on effective apiPort 8080 for ${r.urlPath}`,
+    );
+  }
+  const otherReqs = seenRequests.filter((r) => r.port !== 8080);
+  assert.ok(otherReqs.length > 0, "Expected probes against extra/llm ports");
+  for (const r of otherReqs) {
+    assert.equal(
+      r.auth,
+      undefined,
+      `Must NEVER forward apiKey to non-apiPort ${r.port} (${r.urlPath})`,
+    );
+  }
+  assert.equal(JSON.stringify(snap).includes(FAKE_HTTP_KEY), false);
+
+  // If effective apiPort is in ignoredPorts, never send apiKey to remaining ports
+  seenRequests.length = 0;
+  const ignoredCollector = new HttpInferenceCollector(
+    makeHttpNodeConfig({
+      apiPort: 8080,
+      ignoredPorts: [8080],
+      extraPorts: [9001],
+      apiKey: FAKE_HTTP_KEY,
+    }),
+    new EngineProbe(),
+    { httpGet: mockHttpGet },
+  );
+  await ignoredCollector.poll();
+  assert.ok(seenRequests.length > 0);
+  for (const r of seenRequests) {
+    assert.equal(r.auth, undefined);
+  }
+
+  // Wrong apiKey surfaces degraded 401 with zero plaintext leak
+  const wrongKeyCollector = new HttpInferenceCollector(
+    makeHttpNodeConfig({
+      apiPort: 8080,
+      apiKey: "wrong-key-value-never-leak",
+    }),
+    new EngineProbe(),
+    { httpGet: mockHttpGet },
+  );
+  const badSnap = await wrongKeyCollector.poll();
+  assert.equal(badSnap.status, "degraded");
+  assert.equal(badSnap.engines[0].extra?.authRequired, true);
+  assert.equal(badSnap.engines[0].extra?.authStatusCode, 401);
+  assert.equal(
+    JSON.stringify(badSnap).includes("wrong-key-value-never-leak"),
+    false,
+  );
+
+  collector.dispose();
+  ignoredCollector.dispose();
+  wrongKeyCollector.dispose();
+});
+
+test("HttpInferenceCollector: live loopback auth-gated server returns degraded without/wrong key and online with valid Bearer key", async () => {
+  const token = "live-loopback-bearer-secret-777";
+  let outputCounter = 100;
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    if (req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    if (req.url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(makeModelsBody("localfrontier-live-model"));
+      return;
+    }
+    if (req.url === "/metrics") {
+      outputCounter += 50;
+      res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+      res.end(
+        [
+          "# TYPE generation_tokens_total counter",
+          `generation_tokens_total ${outputCounter}`,
+          "# TYPE prompt_tokens_total counter",
+          "prompt_tokens_total 500",
+        ].join("\n"),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+
+  try {
+    const noKey = new HttpInferenceCollector(
+      makeHttpNodeConfig({ host: "127.0.0.1", apiPort: port }),
+      new EngineProbe(),
+    );
+    const sNoKey = await noKey.poll();
+    assert.equal(sNoKey.status, "degraded");
+    assert.equal(sNoKey.engines[0].extra?.authRequired, true);
+    assert.equal(sNoKey.engines[0].extra?.authStatusCode, 401);
+    noKey.dispose();
+
+    const wrongKey = new HttpInferenceCollector(
+      makeHttpNodeConfig({
+        host: "127.0.0.1",
+        apiPort: port,
+        apiKey: "incorrect-token",
+      }),
+      new EngineProbe(),
+    );
+    const sWrong = await wrongKey.poll();
+    assert.equal(sWrong.status, "degraded");
+    assert.equal(sWrong.engines[0].extra?.authStatusCode, 401);
+    assert.equal(JSON.stringify(sWrong).includes("incorrect-token"), false);
+    wrongKey.dispose();
+
+    const validKey = new HttpInferenceCollector(
+      makeHttpNodeConfig({
+        host: "127.0.0.1",
+        apiPort: port,
+        apiKey: token,
+      }),
+      new EngineProbe(),
+    );
+    const s1 = await validKey.poll();
+    assert.equal(s1.status, "online");
+    assert.equal(s1.engines.length, 1);
+    assert.equal(s1.engines[0].model, "localfrontier-live-model");
+    assert.equal(s1.engines[0].outputTokensTotal, 150);
+    assert.equal(s1.engines[0].promptTokensTotal, 500);
+    assert.equal(s1.engines[0].directHttpReachable, false);
+    assert.equal(JSON.stringify(s1).includes(token), false);
+    validKey.dispose();
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("HttpInferenceCollector: empty OpenAI catalog list reports online with null model", async () => {
@@ -630,8 +998,44 @@ test("HttpInferenceCollector: metadata-only updateConfig preserves in-flight pol
   assert.equal(swapCollector.getLastSnapshot().initializing, true);
   assert.equal(swapCollector.getLastSnapshot().host, FAKE_TABLET_IP);
 
+  // Changing or clearing apiKey also aborts in-flight poll and resets snapshot
+  let keyAborted = false;
+  let resolveThird!: () => void;
+  const thirdStarted = new Promise<void>((resolve) => {
+    resolveThird = resolve;
+  });
+  let releaseThird!: () => void;
+  const thirdGate = new Promise<void>((resolve) => {
+    releaseThird = resolve;
+  });
+  const keyCollector = new HttpInferenceCollector(
+    makeHttpNodeConfig({ apiKey: FAKE_HTTP_KEY }),
+    new EngineProbe(),
+    {
+      httpGet: async (_h, _p, urlPath, _t, _hdr, signal) => {
+        if (urlPath === "/v1/models") {
+          resolveThird();
+          signal?.addEventListener("abort", () => {
+            keyAborted = true;
+          });
+          await thirdGate;
+          return { status: 200, contentType: "application/json", body: makeModelsBody() };
+        }
+        return null;
+      },
+    },
+  );
+  const p3 = keyCollector.poll();
+  await thirdStarted;
+  keyCollector.updateConfig(makeHttpNodeConfig({ apiKey: FAKE_HTTP_KEY_ROTATED }));
+  releaseThird();
+  await p3;
+  assert.equal(keyAborted, true);
+  assert.equal(keyCollector.getLastSnapshot().initializing, true);
+
   collector.dispose();
   swapCollector.dispose();
+  keyCollector.dispose();
 });
 
 // ---------------------------------------------------------------------------

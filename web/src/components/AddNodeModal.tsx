@@ -132,25 +132,45 @@ export function AddNodeModal({
   const isLucebox = platform === 'lucebox';
   const isHttpEndpoint = platform === 'http-endpoint';
   const isHttpMode = isLucebox && connection === 'http';
+  const isCredentialedHttpMode = (isLucebox || isHttpEndpoint) && connection === 'http';
   const isLuceboxSsh = isLucebox && connection === 'ssh';
 
+  const origDefaultApiPort =
+    activeEditingNode?.platform === 'http-endpoint'
+      ? DEFAULT_HTTP_ENDPOINT_API_PORT
+      : DEFAULT_LUCEBOX_API_PORT;
+  const currentDefaultApiPort =
+    platform === 'http-endpoint'
+      ? DEFAULT_HTTP_ENDPOINT_API_PORT
+      : DEFAULT_LUCEBOX_API_PORT;
   const origHost = activeEditingNode?.host.trim() ?? '';
-  const origApiPort = activeEditingNode?.apiPort ?? DEFAULT_LUCEBOX_API_PORT;
-  const parsedCurrentApiPort = parseOptionalPort(apiPort, DEFAULT_LUCEBOX_API_PORT);
+  const origApiPort = activeEditingNode?.apiPort ?? origDefaultApiPort;
+  const parsedCurrentApiPort = parseOptionalPort(apiPort, currentDefaultApiPort);
+  const origHadCredentialedHttp = Boolean(
+    activeEditingNode &&
+      (activeEditingNode.platform === 'lucebox' ||
+        activeEditingNode.platform === 'http-endpoint') &&
+      activeEditingNode.connection === 'http' &&
+      activeEditingNode.hasApiKey,
+  );
   const destinationChanged = Boolean(
     isEditing &&
-      activeEditingNode?.platform === 'lucebox' &&
-      activeEditingNode?.connection === 'http' &&
-      activeEditingNode?.hasApiKey &&
-      isHttpMode &&
+      origHadCredentialedHttp &&
+      isCredentialedHttpMode &&
+      activeEditingNode?.platform === platform &&
       (host.trim() !== origHost ||
         (parsedCurrentApiPort !== null && parsedCurrentApiPort !== origApiPort)),
   );
-  const leavingLuceboxHttpWithKey = Boolean(
+  const leavingCredentialedHttpWithKey = Boolean(
     isEditing &&
-      activeEditingNode?.platform === 'lucebox' &&
-      activeEditingNode?.hasApiKey &&
-      !isHttpMode,
+      origHadCredentialedHttp &&
+      (!isCredentialedHttpMode || activeEditingNode?.platform !== platform),
+  );
+  const hasSamePlatformStoredKey = Boolean(
+    isEditing &&
+      origHadCredentialedHttp &&
+      activeEditingNode?.platform === platform &&
+      isCredentialedHttpMode,
   );
 
   const editingNodeId = editingNode?.id ?? null;
@@ -432,6 +452,13 @@ export function AddNodeModal({
         return;
       }
       parsedWebUiPort = pUi;
+
+      if (destinationChanged && !cleanApiKey && !shouldClearApiKey) {
+        setError(
+          'Host or API port changed for a node with a stored API key. Re-enter the API key for the new destination or check "Clear stored API key on save".',
+        );
+        return;
+      }
     }
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -479,6 +506,11 @@ export function AddNodeModal({
         payload.webUiPort = parsedWebUiPort;
       } else if (isEditing && activeEditingNode?.webUiPort !== undefined) {
         payload.webUiPort = null;
+      }
+      if (cleanApiKey) {
+        payload.apiKey = cleanApiKey;
+      } else if (isEditing && shouldClearApiKey) {
+        payload.apiKey = null;
       }
     }
 
@@ -875,7 +907,7 @@ export function AddNodeModal({
             </label>
           </div>
 
-          {leavingLuceboxHttpWithKey && (
+          {leavingCredentialedHttpWithKey && (
             <div
               className="rounded-md px-2.5 py-1.5 text-[10.5px]"
               style={{
@@ -885,7 +917,9 @@ export function AddNodeModal({
             >
               {isLuceboxSsh
                 ? 'Switching LuceBox to SSH mode will automatically clear the stored HTTP API key.'
-                : 'Switching away from LuceBox will automatically clear the stored HTTP API key.'}
+                : activeEditingNode?.platform === 'http-endpoint'
+                  ? 'Switching away from HTTP Endpoint will automatically clear the stored HTTP API key.'
+                  : 'Switching away from LuceBox will automatically clear the stored HTTP API key.'}
             </div>
           )}
 
@@ -1040,7 +1074,7 @@ export function AddNodeModal({
                   placeholder={
                     destinationChanged
                       ? 'Re-enter API key for new host/port (or clear below)'
-                      : isEditing && activeEditingNode?.hasApiKey
+                      : hasSamePlatformStoredKey
                         ? 'Configured (leave blank to keep)'
                         : 'Bearer API key for :8081 /health & /v1/models'
                   }
@@ -1056,7 +1090,7 @@ export function AddNodeModal({
                 />
               </label>
 
-              {isEditing && activeEditingNode?.hasApiKey && (
+              {hasSamePlatformStoredKey && (
                 <label
                   className="flex cursor-pointer items-center gap-1.5 text-[10.5px]"
                   style={{ color: 'var(--text-muted)' }}
@@ -1124,10 +1158,71 @@ export function AddNodeModal({
                   />
                 </label>
               </div>
+              {destinationChanged && (
+                <div
+                  className="rounded-md px-2 py-1.5 text-[10.5px] leading-snug"
+                  style={{
+                    backgroundColor: 'var(--status-warning-soft)',
+                    color: 'var(--status-warning)',
+                  }}
+                >
+                  Destination host or API port changed. For secret safety, re-enter the API key
+                  below for the new destination or check <strong>Clear stored API key on save</strong>.
+                </div>
+              )}
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  API Key ({destinationChanged ? 're-enter or clear below' : 'optional'})
+                </span>
+                <input
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    if (e.target.value) setClearApiKey(false);
+                  }}
+                  placeholder={
+                    destinationChanged
+                      ? 'Re-enter API key for new host/port (or clear below)'
+                      : hasSamePlatformStoredKey
+                        ? 'Configured (leave blank to keep)'
+                        : 'Bearer API key for /health, /v1/models & /metrics'
+                  }
+                  autoComplete="off"
+                  className="mono-num w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: destinationChanged
+                      ? 'var(--status-warning)'
+                      : 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+              </label>
+
+              {hasSamePlatformStoredKey && (
+                <label
+                  className="flex cursor-pointer items-center gap-1.5 text-[10.5px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={clearApiKey}
+                    onChange={(e) => {
+                      setClearApiKey(e.target.checked);
+                      if (e.target.checked) setApiKey('');
+                    }}
+                  />
+                  <span>Clear stored API key on save</span>
+                </label>
+              )}
+
               <div className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
                 Zero-SSH direct HTTP polling for OpenAI-compatible, TensorFold, or Prometheus-enabled
-                servers (no credentials stored or forwarded). Hardware metrics remain{' '}
-                <code className="mono-num">null</code>.
+                servers. Optional Bearer API key is sent only to this node&apos;s configured host
+                and API port over plaintext HTTP — use only on a trusted LAN or Tailscale/WireGuard.
+                Hardware metrics remain <code className="mono-num">null</code>.
               </div>
             </div>
           )}

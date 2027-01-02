@@ -2429,6 +2429,12 @@ function isSafeProbeUrlPath(urlPath: string): boolean {
 
 export interface EngineProbeOptions {
   directHttpGetFn?: typeof directHttpGet;
+  /**
+   * Optional origin-scoped request headers keyed by exact port. Applied ONLY
+   * on direct HTTP requests for `connection: "http"` nodes — never on SSH/local
+   * nodes, loopback fallback, or `sshHttpGet`.
+   */
+  directHeadersByPort?: ReadonlyMap<number, Record<string, string>>;
   signal?: AbortSignal;
 }
 
@@ -3135,13 +3141,18 @@ export class EngineProbe {
         const directTimeoutMs = isLocalNode
           ? Math.min(800, reqTimeoutMs)
           : reqTimeoutMs;
-        // Security: generic EngineProbe requests NEVER forward credentials (headers: undefined).
+        // Security: generic EngineProbe requests never read NodeConfig.apiKey.
+        // Only explicit per-port headers passed by HttpInferenceCollector for
+        // `connection: "http"` nodes are forwarded to their exact origin port.
+        const directHeaders = isHttpOnlyNode
+          ? options?.directHeadersByPort?.get(target.port)
+          : undefined;
         const res = await httpGet(
           normalizedDirectHost,
           target.port,
           urlPath,
           directTimeoutMs,
-          undefined,
+          directHeaders,
           options?.signal,
         );
         if (res) {

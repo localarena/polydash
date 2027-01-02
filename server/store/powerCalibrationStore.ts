@@ -28,6 +28,7 @@ import {
   sanitizePersistedCalibrationState,
 } from "../../shared/powerCalibration.ts";
 import { isUsablePowerMeterReading } from "../../shared/powerMeterHealth.ts";
+import { DEFAULT_HTTP_ENDPOINT_API_PORT } from "../collectors/httpInferenceCollector.ts";
 import {
   DEFAULT_LUCEBOX_API_PORT,
   DEFAULT_LUCEBOX_WEBUI_PORT,
@@ -129,7 +130,11 @@ export function computeMeterBindingHash(
       host: n.host,
       sshUser: n.sshUser ?? "",
       sshPort: n.sshPort ?? 22,
-      apiPort: n.apiPort ?? DEFAULT_LUCEBOX_API_PORT,
+      apiPort:
+        n.apiPort ??
+        (n.platform === "http-endpoint"
+          ? DEFAULT_HTTP_ENDPOINT_API_PORT
+          : DEFAULT_LUCEBOX_API_PORT),
       webUiPort: n.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT,
       apiKeyHash:
         typeof n.apiKey === "string" && n.apiKey.length > 0

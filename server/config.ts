@@ -14,7 +14,21 @@ import type {
 const CONFIG_DIR = path.resolve(process.cwd(), "config");
 const NODES_FILE = path.join(CONFIG_DIR, "nodes.json");
 const DEFAULT_LUCEBOX_API_PORT = 8081;
+const DEFAULT_HTTP_ENDPOINT_API_PORT = 8080;
 const DEFAULT_HOME_ASSISTANT_PORT = 8123;
+
+function supportsHttpApiKey(platform: unknown, connection: unknown): boolean {
+  return (
+    (platform === "lucebox" || platform === "http-endpoint") &&
+    connection === "http"
+  );
+}
+
+function defaultHttpApiPort(platform: PlatformType): number {
+  return platform === "http-endpoint"
+    ? DEFAULT_HTTP_ENDPOINT_API_PORT
+    : DEFAULT_LUCEBOX_API_PORT;
+}
 
 export interface AppConfig {
   pollIntervalMs: number;
@@ -582,9 +596,9 @@ export function validateNodeConfig(
       );
     }
     if (trimmedKey.length > 0) {
-      if (platform !== "lucebox" || connection !== "http") {
+      if (!supportsHttpApiKey(platform, connection)) {
         throw new ConfigValidationError(
-          "apiKey is only supported for platform 'lucebox' with connection 'http'",
+          "apiKey is only supported for platforms 'lucebox' and 'http-endpoint' with connection 'http'",
         );
       }
       apiKey = trimmedKey;
@@ -1467,7 +1481,7 @@ export class ConfigStore {
       if (key === "id") continue;
       if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
       if (key === "apiKey") {
-        // Omitted or undefined preserves existing stored apiKey ONLY on same-origin LuceBox edits;
+        // Omitted or undefined preserves existing stored apiKey ONLY on same-origin edits;
         // "" or null explicitly clears it.
         if (patch.apiKey === undefined) continue;
         merged.apiKey =
@@ -1499,11 +1513,13 @@ export class ConfigStore {
       }
     }
 
-    // P0-1: Leaving LuceBox HTTP automatically clears any stored apiKey when not explicitly passed
-    // (explicit non-empty apiKey on non-LuceBox nodes is rejected by validateNodeConfig).
+    // P0-1: Leaving a credentialed HTTP mode or switching platform automatically clears any
+    // stored apiKey when not explicitly passed (explicit non-empty apiKey on unsupported nodes
+    // is rejected by validateNodeConfig).
     if (
       !apiKeyProvided &&
-      (merged.platform !== "lucebox" || merged.connection !== "http")
+      (!supportsHttpApiKey(merged.platform, merged.connection) ||
+        current.platform !== merged.platform)
     ) {
       merged.apiKey = undefined;
     }
@@ -1513,25 +1529,26 @@ export class ConfigStore {
       strictUnknownKeys: true,
     });
 
-    // P0-1: Never forward a stored LuceBox apiKey to a different host or apiPort!
+    // P0-1: Never forward a stored apiKey to a different host or effective apiPort!
     const hadStoredKey =
-      current.platform === "lucebox" &&
-      current.connection === "http" &&
+      supportsHttpApiKey(current.platform, current.connection) &&
       typeof current.apiKey === "string" &&
       current.apiKey.length > 0;
     if (
       hadStoredKey &&
-      updated.platform === "lucebox" &&
+      updated.platform === current.platform &&
       updated.connection === "http" &&
       !apiKeyProvided
     ) {
       const prevHost = normalizeSshHost(current.host).toLowerCase();
       const nextHost = normalizeSshHost(updated.host).toLowerCase();
-      const prevApiPort = current.apiPort ?? DEFAULT_LUCEBOX_API_PORT;
-      const nextApiPort = updated.apiPort ?? DEFAULT_LUCEBOX_API_PORT;
+      const prevApiPort = current.apiPort ?? defaultHttpApiPort(current.platform);
+      const nextApiPort = updated.apiPort ?? defaultHttpApiPort(updated.platform);
       if (prevHost !== nextHost || prevApiPort !== nextApiPort) {
+        const label =
+          updated.platform === "http-endpoint" ? "HTTP endpoint" : "LuceBox";
         throw new ConfigValidationError(
-          'Changing host or apiPort on a LuceBox node with a stored apiKey requires re-entering apiKey or explicitly clearing it (apiKey: null or "")',
+          `Changing host or apiPort on a ${label} node with a stored apiKey requires re-entering apiKey or explicitly clearing it (apiKey: null or "")`,
         );
       }
     }

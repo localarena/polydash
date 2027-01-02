@@ -206,7 +206,7 @@ For standalone OpenAI-compatible, TensorFold, or Prometheus-enabled inference se
 
 ### Step D — Verify Supported Inference Engines & Custom Ports
 
-`polydash` automatically inspects listening TCP ports (`ss` on Linux, `lsof` on macOS) and probes HTTP endpoints (directly when bound to LAN, via SSH tunnel when bound to `127.0.0.1`, or directly over HTTP for `connection: "http"` appliances) across **23 supported backends**:
+`polydash` automatically inspects listening TCP ports (`ss` on Linux, `lsof` on macOS) and probes HTTP endpoints (directly when bound to LAN, via SSH tunnel when bound to `127.0.0.1`, or directly over HTTP for `connection: "http"` appliances) across **22 supported backends**:
 
 | Backend ID | Engine / Server |
 | :--- | :--- |
@@ -231,10 +231,9 @@ For standalone OpenAI-compatible, TensorFold, or Prometheus-enabled inference se
 | `ollama` | **Ollama** |
 | `localcode` | **LocalCode** |
 | `comfyui` | **ComfyUI** |
-| `litellm` | **LiteLLM** proxy |
 | `openai-compat` | Generic **OpenAI-compatible** (`/v1/models`) servers |
 
-**Auto-discovery ports:** Common inference ports (`1234`, `4000`, `8000`, `8001`, `8080`, `8081`, `8188`, `8765`, `8888`, `8889`, `11234`, `11235`, `11238`, `11434`, `11435`, `12345`, `30000`, `52415`) and processes matching known engine names are probed automatically (up to 12 candidate ports per node).
+**Auto-discovery ports:** Common inference ports (`1234`, `8000`, `8001`, `8080`, `8081`, `8188`, `8765`, `8888`, `8889`, `11234`, `11235`, `11238`, `11434`, `11435`, `12345`, `30000`, `52415`) and processes matching known engine names are probed automatically (up to 12 candidate ports per node).
 
 **Per-node port overrides in `config/nodes.json`:**
 - `llmPorts`: Explicit ports to always probe as inference endpoints (e.g., `[9000, 9001]`).

@@ -38,9 +38,109 @@ const IGNORED_PORTS = new Set<number>([
   5555, 7000, 8377, 8642, 9099, 9100, 9119, 11000, 18950, 49605,
 ]);
 
+function isLiteLlmContainerCommand(command: string): boolean {
+  let trimmed = command.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed) return false;
+  const tokens: string[] = [];
+  const tokenRe = /"([^"]+)"|'([^']+)'|([^\s;|&()]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(trimmed)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3] ?? "");
+  }
+  if (tokens.length === 0) return false;
+
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    const lower = tok.toLowerCase();
+    if (lower === "exec" || lower === "env") {
+      idx += 1;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  if (idx >= tokens.length) return false;
+
+  for (let i = idx; i + 1 < tokens.length; i++) {
+    const flag = tokens[i].toLowerCase();
+    if (flag === "-c" || flag === "-lc") {
+      if (isLiteLlmContainerCommand(tokens[i + 1])) return true;
+    }
+  }
+  const argv0 = tokens[idx].toLowerCase();
+  if (/(?:^|\/)litellm(?:-proxy)?$/.test(argv0)) return true;
+  if (/(?:^|\/)python[0-9.]*$/.test(argv0)) {
+    for (let i = idx + 1; i + 1 < tokens.length; i++) {
+      if (tokens[i] === "-m" && /^litellm(?:\.|$)/i.test(tokens[i + 1])) {
+        return true;
+      }
+    }
+  }
+  if (/(?:^|\/)(?:uvicorn|gunicorn)$/.test(argv0)) {
+    for (let i = idx + 1; i < tokens.length; i++) {
+      if (
+        !tokens[i].startsWith("-") &&
+        /^litellm(?:\.|:|$)/i.test(tokens[i])
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isLiteLlmContainer(c: ContainerInfo): boolean {
+  const withoutDigest = c.image.trim().toLowerCase().split("@")[0];
+  const lastSlash = withoutDigest.lastIndexOf("/");
+  const lastSegment =
+    lastSlash >= 0 ? withoutDigest.slice(lastSlash + 1) : withoutDigest;
+  const repoName = lastSegment.split(":")[0];
+  if (/^litellm(?:-proxy|-database)?$/.test(repoName)) {
+    return true;
+  }
+  return isLiteLlmContainerCommand(c.command);
+}
+
+function isLiteLlmReadinessPayload(
+  json: Record<string, unknown> | null,
+): boolean {
+  if (!json) return false;
+  if ("litellm_version" in json) return true;
+  if (typeof json.db === "string") {
+    if (
+      "cache" in json ||
+      "success_callbacks" in json ||
+      "proxy_uptime_ms" in json ||
+      json.db === "Not connected"
+    ) {
+      return true;
+    }
+    if (
+      typeof json.status === "string" &&
+      /^(?:healthy|connected|unhealthy|not connected)$/i.test(
+        json.status.trim(),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const KNOWN_ENGINE_PORTS = new Set<number>([
-  1234, 4000, 8000, 8001, 8080, 8081, 8188, 8765, 8888, 8889, 11234, 11235,
-  11238, 11434, 11435, 12345, 30000, 52415,
+  1234, 8000, 8001, 8080, 8081, 8188, 8765, 8888, 8889, 11234, 11235, 11238,
+  11434, 11435, 12345, 30000, 52415,
 ]);
 
 const IGNORED_PROCESS_HINTS = [
@@ -51,6 +151,7 @@ const IGNORED_PROCESS_HINTS = [
   "hermes",
   "searxng",
   "open-webui",
+  "litellm",
   "comfy-agent",
   "comfy desktop",
 ];
@@ -78,7 +179,6 @@ const ENGINE_PROCESS_HINTS = [
   "omlx",
   "sushi",
   "anemll",
-  "litellm",
   "comfy",
   "localcode",
   "luce_server",
@@ -1999,8 +2099,6 @@ export function containerMatchesBackend(
       return /llama/.test(haystack);
     case "ollama":
       return /ollama/.test(haystack);
-    case "litellm":
-      return /litellm/.test(haystack);
     case "comfyui":
       return /comfy/.test(haystack);
     default:
@@ -2961,10 +3059,15 @@ export class EngineProbe {
     }
 
     const byPort = new Map<number, ProbeTarget>();
+    const excludedProxyPorts = new Set<number>();
 
     for (const lp of listeningPorts) {
       if (!isValidPort(lp.port) || ignored.has(lp.port)) continue;
       const procLower = (lp.process ?? "").toLowerCase();
+      if (procLower.includes("litellm")) {
+        excludedProxyPorts.add(lp.port);
+        continue;
+      }
       if (IGNORED_PROCESS_HINTS.some((h) => procLower.includes(h))) continue;
       const matchesHint = ENGINE_PROCESS_HINTS.some((h) =>
         procLower.includes(h),
@@ -3023,8 +3126,12 @@ export class EngineProbe {
       }
     }
 
+    for (const port of excludedProxyPorts) {
+      byPort.delete(port);
+    }
+
     for (const port of explicitPorts) {
-      if (byPort.has(port)) continue;
+      if (byPort.has(port) || excludedProxyPorts.has(port)) continue;
       byPort.set(port, {
         port,
         loopbackOnly: false,
@@ -3599,6 +3706,13 @@ export class EngineProbe {
     const now = Date.now();
     const engineId = `${node.id}:${target.port}`;
     const matchedContainer = resolveUniquePortContainer(containers, target.port);
+    const hasVerifiedPortOwner =
+      matchedContainer !== null &&
+      (containerPublishesTcpPort(matchedContainer, target.port) ||
+        containerOwnsPort(matchedContainer, target.port));
+    if (hasVerifiedPortOwner && isLiteLlmContainer(matchedContainer)) {
+      return null;
+    }
     const containerName = matchedContainer?.name ?? null;
     const directNonLoopbackHosts = new Set<string>();
 
@@ -3656,48 +3770,37 @@ export class EngineProbe {
       }
     }
 
-    // Fast path 2: LiteLLM Proxy (:4000)
+    // Exclusion-only guard for suspected LiteLLM proxy targets (:4000 or litellm hint):
+    // probe /health/readiness first (never /health, which in LiteLLM triggers live
+    // billable upstream model completion checks) and skip if LiteLLM-specific evidence
+    // is present on any status code (including 503). If readiness is inconclusive
+    // (timeout, 401/403, or non-JSON 5xx), still suppress /health so an auth-gated
+    // or slow LiteLLM proxy never receives billable /health probes.
+    let skipHealthProbe = false;
     if (
       target.port === 4000 ||
       (target.processHint ?? "").toLowerCase().includes("litellm")
     ) {
-      const [readyOut, modelsOut4k] = await Promise.all([
-        fetchEp("/health/readiness"),
-        fetchEp("/v1/models"),
-      ]);
+      const readyOut = await fetchEp("/health/readiness");
       if (isStale()) return null;
-      recordDirectHost(readyOut);
-      recordDirectHost(modelsOut4k);
-      const readyJson = safeJsonObject(readyOut.res);
-      const modelsJson4k = safeJsonObject(modelsOut4k.res);
-      if (
-        readyJson &&
-        (readyJson.status === "healthy" ||
-          readyJson.status === "connected" ||
-          "db" in readyJson ||
-          "litellm_version" in readyJson)
-      ) {
-        const liteAuth = evaluateProbeAuthOutcome({
-          modelsStatus: modelsOut4k.res?.status ?? null,
-          healthStatus: readyOut.res?.status ?? null,
-        });
-        const snap = this.parseLiteLlm(
-          engineId,
-          node.id,
-          target.port,
-          readyOut.via,
-          readyJson,
-          modelsJson4k,
-          liteAuth.inferenceAuthStatus !== null,
-          containerName,
-        );
-        snap.httpReachable = true;
-        applyProbeAuthOutcome(snap, liteAuth);
-        return { engine: snap, directNonLoopbackHosts };
+      const readyJson = parseAnyStatusJsonObject(readyOut.res);
+      if (isLiteLlmReadinessPayload(readyJson)) {
+        return null;
+      }
+      const readyStatus = readyOut.res?.status ?? null;
+      const readinessRuledOutLiteLlm =
+        readyStatus === 404 ||
+        readyStatus === 405 ||
+        (readyStatus !== null &&
+          readyStatus >= 200 &&
+          readyStatus < 300 &&
+          readyJson !== null);
+      if (!readinessRuledOutLiteLlm) {
+        skipHealthProbe = true;
       }
     }
 
-    // Fast path 3: LocalCode (:11435) — only exposes /v1/models (no /health or /metrics)
+    // Fast path 2: LocalCode (:11435) — only exposes /v1/models (no /health or /metrics)
     if ((target.processHint ?? "").toLowerCase().includes("localcode")) {
       const modelsOutLc = await fetchEp("/v1/models");
       if (isStale()) return null;
@@ -3749,7 +3852,13 @@ export class EngineProbe {
 
     // Parallel probe of standard endpoints
     const [healthOut, modelsOut, metricsOut] = await Promise.all([
-      fetchEp("/health"),
+      skipHealthProbe
+        ? Promise.resolve({
+            res: null,
+            via: "direct" as EngineVia,
+            directHostProbed: null,
+          })
+        : fetchEp("/health"),
       fetchEp("/v1/models"),
       fetchEp("/metrics"),
     ]);
@@ -10648,86 +10757,6 @@ export class EngineProbe {
     };
   }
 
-  private parseLiteLlm(
-    engineId: string,
-    nodeId: string,
-    port: number,
-    via: EngineVia,
-    readiness: Record<string, unknown>,
-    modelsJson: Record<string, unknown> | null,
-    authProtected: boolean,
-    containerName: string | null,
-  ): EngineSnapshot {
-    const oai = this.extractOpenAiModelDetails(modelsJson);
-    const version =
-      typeof readiness.litellm_version === "string"
-        ? readiness.litellm_version
-        : null;
-    const dbState = typeof readiness.db === "string" ? readiness.db : null;
-
-    return {
-      id: engineId,
-      nodeId,
-      port,
-      via,
-      backend: "litellm",
-      version,
-      role: "standalone",
-      peerNodeId: null,
-      clusterGroup: null,
-      tpSize: null,
-      status:
-        String(readiness.status ?? "healthy").toLowerCase() === "healthy"
-          ? "online"
-          : "degraded",
-      model:
-        oai.primaryModel ??
-        (authProtected ? "LiteLLM Proxy (auth)" : "LiteLLM Proxy"),
-      models: oai.models,
-      contextLength: null,
-      modalities: ["text"],
-      vision: null,
-      drafter: null,
-      parallelSlots: null,
-      slots: {
-        total: null,
-        running: null,
-        waiting: null,
-        prefilling: null,
-        decoding: null,
-        idle: null,
-      },
-      decodeTps: null,
-      prefillTps: null,
-      cachedPrefillTps: null,
-      kvCachePct: null,
-      kvCacheUsedBytes: null,
-      kvCacheTotalBytes: null,
-      kvPagesTotal: null,
-      kvPagesFree: null,
-      kvPagesCached: null,
-      prefixCacheHitPct: null,
-      mtpDraftedTotal: null,
-      mtpAcceptedTotal: null,
-      mtpAcceptPct: null,
-      ttftMedianSec: null,
-      ttftP95Sec: null,
-      tpotMedianSec: null,
-      promptTokensTotal: null,
-      cachedTokensTotal: null,
-      outputTokensTotal: null,
-      activeRequests: null,
-      deviceMemBytes: null,
-      deviceMemPeakBytes: null,
-      uptimeSec: null,
-      containerName,
-      extra: {
-        authProtected,
-        db: dbState,
-      },
-    };
-  }
-
   private parseVllm(
     engineId: string,
     nodeId: string,
@@ -12017,7 +12046,6 @@ export class EngineProbe {
     } else if (proc.includes("omlx")) backend = "omlx";
     else if (proc.includes("anemll")) backend = "anemll-forge";
     else if (proc.includes("mlx")) backend = "mlx-serve";
-    else if (proc.includes("litellm") || target.port === 4000) backend = "litellm";
 
     const outputTokensTotal =
       prom?.getFirstOf([

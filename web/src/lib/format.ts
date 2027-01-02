@@ -256,8 +256,6 @@ export function engineLabel(backend: string): string {
       return 'ANEMLL-Forge';
     case 'localcode':
       return 'LocalCode';
-    case 'litellm':
-      return 'LiteLLM';
     case 'comfyui':
       return 'ComfyUI';
     case 'openai-compat':

@@ -518,21 +518,41 @@ export function evaluateModelFitPerNode(
         label: inv.status === 'offline' ? 'Scan offline' : 'Scan error',
         detail: 'Cache state unknown',
       };
+    } else if (inv.scannedAt === null) {
+      cached = {
+        status: 'unknown',
+        label: 'Scan pending',
+        detail: 'Initial cache scan has not completed yet',
+      };
     } else if (target.modelId || target.displayName) {
       const hit = doesNodeCacheContainTargetModel(inv, target);
       if (hit) {
         cached = {
           status: 'cached',
           label: 'Already cached',
-          detail: inv.truncated ? 'Matched (scan truncated)' : 'Present in local cache',
+          detail: inv.truncated
+            ? 'Matched (scan truncated)'
+            : inv.status === 'partial'
+              ? 'Matched (partial scan)'
+              : 'Present in local cache',
+        };
+      } else if (inv.truncated) {
+        cached = {
+          status: 'unknown',
+          label: 'Not seen (truncated)',
+          detail: 'Scan hit entry limit; may still exist',
+        };
+      } else if (inv.status === 'partial') {
+        cached = {
+          status: 'unknown',
+          label: 'Not seen (partial)',
+          detail: 'Some cache roots were inaccessible; may still exist',
         };
       } else {
         cached = {
           status: 'not-cached',
-          label: inv.truncated ? 'Not seen (truncated)' : 'Not cached',
-          detail: inv.truncated
-            ? 'Scan hit entry limit; may still exist'
-            : 'Would need download',
+          label: 'Not cached',
+          detail: 'Would need download',
         };
       }
     } else {

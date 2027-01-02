@@ -395,8 +395,8 @@ export function createModelCacheRefreshController(
       const body = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
-        triggeredNodes?: number;
-        skippedNodes?: number;
+        triggeredNodes?: string[] | number;
+        skippedNodes?: string[] | number;
         retryAfterMs?: number;
       };
 
@@ -456,14 +456,16 @@ export function createModelCacheRefreshController(
         return { status: 'error', message };
       }
 
-      const triggeredNodes =
-        typeof body.triggeredNodes === 'number' &&
-        Number.isFinite(body.triggeredNodes)
+      const triggeredNodes = Array.isArray(body.triggeredNodes)
+        ? body.triggeredNodes.length
+        : typeof body.triggeredNodes === 'number' &&
+            Number.isFinite(body.triggeredNodes)
           ? body.triggeredNodes
           : 0;
-      const skippedNodes =
-        typeof body.skippedNodes === 'number' &&
-        Number.isFinite(body.skippedNodes)
+      const skippedNodes = Array.isArray(body.skippedNodes)
+        ? body.skippedNodes.length
+        : typeof body.skippedNodes === 'number' &&
+            Number.isFinite(body.skippedNodes)
           ? body.skippedNodes
           : 0;
 

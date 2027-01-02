@@ -1126,7 +1126,7 @@ test("Rescan Caches controller (POST /api/storage/refresh): handles 200/202, 401
     },
   });
 
-  // 1. 202 / 200 success triggers callback and shows confirmation notice
+  // 1. 202 / 200 success with real server string[] contract triggers callback and shows accurate node counts
   const pOk = ctrl.trigger();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "/api/storage/refresh");
@@ -1134,14 +1134,23 @@ test("Rescan Caches controller (POST /api/storage/refresh): handles 200/202, 401
   assert.equal(state.refreshing, true);
 
   calls[0].resolve(
-    makeJsonRes(202, { ok: true, triggeredNodes: 3, skippedNodes: 1 }),
+    makeJsonRes(202, {
+      ok: true,
+      triggeredNodes: ["spark-1", "spark-2", "studio-1"],
+      skippedNodes: ["mac-1"],
+    }),
   );
   const rOk = await pOk;
   assert.equal(rOk.status, "ok");
+  if (rOk.status === "ok") {
+    assert.equal(rOk.triggeredNodes, 3);
+    assert.equal(rOk.skippedNodes, 1);
+  }
   assert.equal(triggeredCount, 1);
   assert.equal(state.refreshing, false);
   assert.equal(state.notice?.tone, "success");
   assert.match(state.notice?.message ?? "", /3 nodes/);
+  assert.match(state.notice?.message ?? "", /1 skipped/);
 
   // 2. 401 Unauthorized -> graceful non-blocking warning notice (does NOT crash or trigger reload)
   const p401 = ctrl.trigger();
@@ -1184,7 +1193,11 @@ test("Rescan Caches controller (POST /api/storage/refresh): handles 200/202, 401
   assert.equal(calls[3].init.signal.aborted, true);
   assert.equal(ctrl.isActive(), false);
   calls[3].resolve(
-    makeJsonRes(200, { ok: true, triggeredNodes: 2, skippedNodes: 0 }),
+    makeJsonRes(202, {
+      ok: true,
+      triggeredNodes: ["spark-1", "spark-2"],
+      skippedNodes: [],
+    }),
   );
   assert.deepEqual(await pAborted, { status: "aborted" });
   assert.equal(triggeredCount, 1);
@@ -1272,4 +1285,62 @@ test("modelLibraryView pure helpers: client modelDirs validation, orphan suppres
   assert.ok(fit.some((f) => f.cached.status === "cached"));
   assert.ok(fit.some((f) => f.cached.status === "not-cached"));
   assert.ok(fit.every((f) => !/will run/i.test(`${f.disk.label} ${f.memory.label} ${f.cached.label}`)));
+
+  // 4. Pending (scannedAt === null) and partial scans NEVER falsely claim "Not cached"
+  const pendingAndPartialFit = evaluateModelFitPerNode(
+    {
+      weightGiB: 20,
+      modelId: "meta-llama/Llama-3.3-70B",
+      displayName: "meta-llama/Llama-3.3-70B",
+    },
+    overview.nodes.slice(0, 2),
+    {
+      enabledNodes: 2,
+      scannedNodes: 1,
+      disabledNodes: 0,
+      unsupportedNodes: 0,
+      totalLogicalBytes: 0,
+      totalAllocatedBytes: null,
+      totalIncompleteBytes: 0,
+      duplicateCandidates: [],
+      nodes: [
+        {
+          nodeId: overview.nodes[0]!.nodeId,
+          nodeName: overview.nodes[0]!.nodeName,
+          platform: overview.nodes[0]!.platform,
+          status: "partial",
+          scannedAt: null,
+          truncated: false,
+          rootsScanned: 0,
+          rootsSkippedUnsafe: 0,
+          totalLogicalBytes: null,
+          totalAllocatedBytes: null,
+          incompleteBytes: 0,
+          orphanBlobCandidateBytes: null,
+          models: null,
+        },
+        {
+          nodeId: overview.nodes[1]!.nodeId,
+          nodeName: overview.nodes[1]!.nodeName,
+          platform: overview.nodes[1]!.platform,
+          status: "partial",
+          scannedAt: snap.generatedAt,
+          truncated: false,
+          rootsScanned: 1,
+          rootsSkippedUnsafe: 1,
+          totalLogicalBytes: 0,
+          totalAllocatedBytes: null,
+          incompleteBytes: 0,
+          orphanBlobCandidateBytes: null,
+          models: [],
+        },
+      ],
+    },
+    snap.nodes,
+  );
+  assert.equal(pendingAndPartialFit[0]!.cached.status, "unknown");
+  assert.equal(pendingAndPartialFit[0]!.cached.label, "Scan pending");
+  assert.equal(pendingAndPartialFit[1]!.cached.status, "unknown");
+  assert.equal(pendingAndPartialFit[1]!.cached.label, "Not seen (partial)");
+  assert.match(pendingAndPartialFit[1]!.cached.detail ?? "", /inaccessible/i);
 });

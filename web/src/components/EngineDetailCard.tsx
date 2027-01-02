@@ -48,14 +48,12 @@ export function EngineDetailCard({
     allowHistorySparkline &&
     !isNodeOffline &&
     engine.role !== 'sidecar' &&
-    engine.backend !== 'litellm' &&
     engine.backend !== 'comfyui' &&
     isNum(engine.decodeTps);
   const canShowPrefillSpark =
     allowHistorySparkline &&
     !isNodeOffline &&
     engine.role !== 'sidecar' &&
-    engine.backend !== 'litellm' &&
     engine.backend !== 'comfyui' &&
     isNum(engine.prefillTps);
   const decodeSpark = canShowDecodeSpark ? (history?.map((p) => p.decodeTps) ?? []) : [];

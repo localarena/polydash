@@ -802,3 +802,85 @@ export function buildEnergyViewModel(
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Cross-Page Daily Energy Cost Lookup (for `/tokens` Daily Volume Hover)
+// ---------------------------------------------------------------------------
+
+export interface DailyEnergyCostLookupEntry {
+  date: string;
+  hasMeasuredData: boolean;
+  measuredTotalKwh: number | null;
+  costUsd: number | null;
+  ratePerKwh: number;
+  coveragePct: number | null;
+  avgPowerW: number | null;
+  sourceQuality: EnergySourceQuality;
+}
+
+/**
+ * Builds a UTC date-keyed lookup of measured daily energy & electricity cost
+ * from an `/api/energy` report and browser-local tariff config.
+ * Preserves honest `null` for unobserved gap days (never fabricates $0 or extrapolates).
+ */
+export function buildDailyEnergyCostMap(
+  dailyBuckets: readonly EnergyPeriodBucket[] | null | undefined,
+  tariff: TariffConfig,
+): Record<string, DailyEnergyCostLookupEntry> {
+  if (!Array.isArray(dailyBuckets) || dailyBuckets.length === 0) return {};
+  const dailyCosts = computeDailyEnergyCostUsd(dailyBuckets, tariff);
+  const out: Record<string, DailyEnergyCostLookupEntry> = Object.create(
+    null,
+  ) as Record<string, DailyEnergyCostLookupEntry>;
+
+  for (let i = 0; i < dailyBuckets.length; i++) {
+    const b = dailyBuckets[i];
+    if (!b || !isValidUtcDateKey(b.date)) continue;
+    const hasMeasuredData =
+      b.measuredTotalKwh !== null && Number.isFinite(b.measuredTotalKwh);
+    const ratePerKwh = resolveTariffRateForDate(b.date, tariff);
+    const rawCost = hasMeasuredData ? dailyCosts.perDateCostUsd[b.date] : null;
+    const costUsd =
+      typeof rawCost === 'number' && Number.isFinite(rawCost) ? rawCost : null;
+    out[b.date] = {
+      date: b.date,
+      hasMeasuredData,
+      measuredTotalKwh: hasMeasuredData ? b.measuredTotalKwh : null,
+      costUsd,
+      ratePerKwh,
+      coveragePct: b.coveragePct,
+      avgPowerW: b.avgPowerW,
+      sourceQuality: b.sourceQuality,
+    };
+  }
+  return out;
+}
+
+/**
+ * Resolves the `/api/energy` request URL needed to match the UTC date span of
+ * `/tokens` daily buckets (`7d`, `30d`, or up to 90d custom window for `all`).
+ * Returns `null` when vendor-filtered (token daily chart is cluster-wide) or empty/invalid.
+ */
+export function buildTokensEnergyApiUrl(params: {
+  range: '7d' | '30d' | 'all';
+  isVendorFiltered: boolean;
+  bucketDates: readonly string[];
+}): string | null {
+  if (params.isVendorFiltered || params.bucketDates.length === 0) return null;
+  if (params.range === '7d') {
+    return buildEnergyApiUrl({ period: '7d', vendor: 'all' });
+  }
+  if (params.range === '30d') {
+    return buildEnergyApiUrl({ period: '30d', vendor: 'all' });
+  }
+  const fromDate = params.bucketDates[0];
+  const toDate = params.bucketDates[params.bucketDates.length - 1];
+  const check = validateCustomEnergyRange(fromDate, toDate);
+  if (!check.ok) return null;
+  return buildEnergyApiUrl({
+    period: 'custom',
+    fromDate: check.fromDate,
+    toDate: check.toDate,
+    vendor: 'all',
+  });
+}

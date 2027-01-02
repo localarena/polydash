@@ -1289,7 +1289,6 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                 mainEngines
                   .filter(
                     (e) =>
-                      e.backend !== 'litellm' &&
                       e.backend !== 'comfyui' &&
                       isNum(e.decodeTps) &&
                       e.decodeTps > 0.1,
@@ -1302,7 +1301,6 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                   compact={!kiosk}
                   decodeSpark={
                     kiosk &&
-                    eng.backend !== 'litellm' &&
                     eng.backend !== 'comfyui' &&
                     isNum(eng.decodeTps) &&
                     (activeGenId === null || activeGenId === eng.id)
@@ -1782,7 +1780,7 @@ function EngineCompactBlock({
     .join('\n') || undefined;
 
   if (compact) {
-    const isProxyOrMedia = engine.backend === 'litellm' || engine.backend === 'comfyui';
+    const isMediaEngine = engine.backend === 'comfyui';
     const isLuceboxEngine = engine.backend === 'lucebox';
     const authCode = getLuceboxAuthCode(engine);
     const isAuthDegraded = engine.status === 'degraded' && authCode !== null;
@@ -1879,7 +1877,7 @@ function EngineCompactBlock({
                 {ctxStr}
               </span>
             ) : null
-          ) : (!isProxyOrMedia || hasDecode) && (
+          ) : (!isMediaEngine || hasDecode) && (
             <span
               className="mono-num shrink-0 whitespace-nowrap text-[11px] font-bold leading-none"
               style={{

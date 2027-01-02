@@ -345,7 +345,6 @@ export type EngineBackend =
   | "sushi"
   | "anemll-forge"
   | "localcode"
-  | "litellm"
   | "comfyui"
   | "lucebox"
   | "openai-compat"

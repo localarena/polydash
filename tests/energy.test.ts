@@ -35,9 +35,11 @@ import { createDemoCluster } from "../server/demoFixture.ts";
 import { ClusterManager } from "../server/store/clusterManager.ts";
 import { EnergyStore } from "../server/store/energyStore.ts";
 import {
+  buildDailyEnergyCostMap,
   buildEnergyApiUrl,
   buildEnergyNodeHref,
   buildEnergyViewModel,
+  buildTokensEnergyApiUrl,
   createDefaultTariffConfig,
   fmtEnergyUsd,
   fmtKwh,
@@ -1860,6 +1862,93 @@ test("Stage 2: DemoCluster energy history, dated per-entity costs ($0.10 vs $0.4
   assert.equal(fmtEnergyUsd(null), "—");
   assert.equal(fmtEnergyUsd(0), "$0.00");
 
+  // Cross-page daily energy cost lookup & URL builder for /tokens hover
+  assert.equal(
+    buildTokensEnergyApiUrl({
+      range: "7d",
+      isVendorFiltered: false,
+      bucketDates: ["2026-07-05", "2026-07-11"],
+    }),
+    "/api/energy?period=7d",
+  );
+  assert.equal(
+    buildTokensEnergyApiUrl({
+      range: "30d",
+      isVendorFiltered: false,
+      bucketDates: ["2026-06-12", "2026-07-11"],
+    }),
+    "/api/energy?period=30d",
+  );
+  assert.equal(
+    buildTokensEnergyApiUrl({
+      range: "all",
+      isVendorFiltered: false,
+      bucketDates: ["2026-07-01", "2026-07-11"],
+    }),
+    "/api/energy?period=custom&from=2026-07-01&to=2026-07-11",
+  );
+  assert.equal(
+    buildTokensEnergyApiUrl({
+      range: "7d",
+      isVendorFiltered: true,
+      bucketDates: ["2026-07-05", "2026-07-11"],
+    }),
+    null,
+  );
+  assert.equal(
+    buildTokensEnergyApiUrl({
+      range: "all",
+      isVendorFiltered: false,
+      bucketDates: [],
+    }),
+    null,
+  );
+  assert.equal(
+    buildTokensEnergyApiUrl({
+      range: "all",
+      isVendorFiltered: false,
+      bucketDates: ["2026-01-01", "2026-07-11"],
+    }),
+    null,
+  );
+
+  const dailyCostMap = buildDailyEnergyCostMap(datedRep.daily, splitTariff);
+  assert.equal(dailyCostMap["2026-07-10"]?.hasMeasuredData, true);
+  assert.ok(Math.abs((dailyCostMap["2026-07-10"]?.costUsd ?? 0) - 0.1) < 1e-3);
+  assert.equal(dailyCostMap["2026-07-10"]?.ratePerKwh, 0.1);
+  assert.equal(dailyCostMap["2026-07-11"]?.hasMeasuredData, true);
+  assert.ok(Math.abs((dailyCostMap["2026-07-11"]?.costUsd ?? 0) - 0.4) < 1e-3);
+  assert.equal(dailyCostMap["2026-07-11"]?.ratePerKwh, 0.4);
+
+  // Honest null & observed-zero preservation in buildDailyEnergyCostMap
+  const gapAndZeroMap = buildDailyEnergyCostMap(
+    [
+      {
+        ...datedRep.daily[0],
+        key: "2026-07-08",
+        date: "2026-07-08",
+        measuredTotalKwh: null,
+        coveragePct: 0,
+        avgPowerW: null,
+      },
+      {
+        ...datedRep.daily[0],
+        key: "2026-07-09",
+        date: "2026-07-09",
+        measuredTotalKwh: 0,
+        coveragePct: 100,
+        avgPowerW: 0,
+      },
+    ],
+    createDefaultTariffConfig(0.25),
+  );
+  assert.equal(gapAndZeroMap["2026-07-08"]?.hasMeasuredData, false);
+  assert.equal(gapAndZeroMap["2026-07-08"]?.costUsd, null);
+  assert.equal(gapAndZeroMap["2026-07-08"]?.measuredTotalKwh, null);
+  assert.equal(gapAndZeroMap["2026-07-09"]?.hasMeasuredData, true);
+  assert.equal(gapAndZeroMap["2026-07-09"]?.costUsd, 0);
+  assert.equal(gapAndZeroMap["2026-07-09"]?.measuredTotalKwh, 0);
+
   // View model honors aligned economics & separates estimated allocations
   const vm = buildEnergyViewModel(rep30, schedCfg);
   assert.ok(vm.totalCostUsd !== null && vm.totalCostUsd > 0);
@@ -1867,7 +1956,7 @@ test("Stage 2: DemoCluster energy history, dated per-entity costs ($0.10 vs $0.4
   // 168 rolling UTC hours ending mid-day (15:30Z) span 8 calendar UTC dates
   assert.equal(vm.heatmapRows.length, 8);
 
-  // Real React SSR + React.StrictMode render of <EnergyPage initialReport={...} />
+  // Real React SSR + React.StrictMode render of <EnergyPage />, <StackedDailyUsageChart />, and <DailyVolumeChart />
   const esbuildUrl = pathToFileURL(
     path.join(REPO_ROOT, "web/node_modules/esbuild/lib/main.js"),
   ).href;
@@ -1883,13 +1972,32 @@ test("Stage 2: DemoCluster energy history, dated per-entity costs ($0.10 vs $0.4
         contents: `
           import React from 'react';
           import { renderToStaticMarkup } from 'react-dom/server';
-          import { EnergyPage } from './src/pages/EnergyPage.tsx';
+          import { EnergyPage, StackedDailyUsageChart } from './src/pages/EnergyPage.tsx';
+          import { DailyVolumeChart } from './src/pages/TokensPage.tsx';
           export function renderEnergyPage(initialReport) {
             return renderToStaticMarkup(
               React.createElement(
                 React.StrictMode,
                 null,
                 React.createElement(EnergyPage, { initialReport }),
+              ),
+            );
+          }
+          export function renderStackedDaily(props) {
+            return renderToStaticMarkup(
+              React.createElement(
+                React.StrictMode,
+                null,
+                React.createElement(StackedDailyUsageChart, props),
+              ),
+            );
+          }
+          export function renderTokensDaily(props) {
+            return renderToStaticMarkup(
+              React.createElement(
+                React.StrictMode,
+                null,
+                React.createElement(DailyVolumeChart, props),
               ),
             );
           }
@@ -1910,8 +2018,10 @@ test("Stage 2: DemoCluster energy history, dated per-entity costs ($0.10 vs $0.4
     });
 
     const requireFromHere = createRequire(import.meta.url);
-    const { renderEnergyPage } = requireFromHere(outFile) as {
+    const { renderEnergyPage, renderStackedDaily, renderTokensDaily } = requireFromHere(outFile) as {
       renderEnergyPage: (report: EnergyReportResponse) => string;
+      renderStackedDaily: (props: Record<string, unknown>) => string;
+      renderTokensDaily: (props: Record<string, unknown>) => string;
     };
 
     const html = renderEnergyPage(rep30);
@@ -1934,6 +2044,8 @@ test("Stage 2: DemoCluster energy history, dated per-entity costs ($0.10 vs $0.4
       html,
       /<h[1-6][^>]*truncate[^>]*>Power vs\. Output Activity/i,
     );
+    // Daily Energy hover readout hint present in default unhovered state
+    assert.match(html, /Hover any day for source breakdown, cost &amp; power/);
     // Future UTC hour vs unobserved gap distinction present in heatmap markup
     assert.match(html, /Future UTC hour/);
     assert.match(html, /Unobserved gap/);
@@ -1943,6 +2055,104 @@ test("Stage 2: DemoCluster energy history, dated per-entity costs ($0.10 vs $0.4
     assert.match(html, /aria-label="/i);
     // Hourly retention truncation notice visible for 30D period
     assert.match(html, /7.*day/i);
+
+    // StackedDailyUsageChart floating hover popover on a measured day
+    const measuredIdx = vm.dailyRows.findIndex((r) => r.hasMeasuredData);
+    assert.ok(measuredIdx >= 0, "Expected at least one measured daily row in rep30");
+    const hoveredEnergyHtml = renderStackedDaily({
+      rows: vm.dailyRows,
+      maxKwh: vm.maxDailyKwh,
+      initialHoveredIdx: measuredIdx,
+    });
+    assert.match(hoveredEnergyHtml, /Counter /);
+    assert.match(hoveredEnergyHtml, /Int\. /);
+    assert.match(hoveredEnergyHtml, /Comp\. /);
+    assert.match(hoveredEnergyHtml, /Est\. \$/);
+    assert.match(hoveredEnergyHtml, /Coverage /);
+    assert.match(hoveredEnergyHtml, /Avg /);
+
+    // StackedDailyUsageChart floating hover popover on an unobserved gap day
+    const gapRow = {
+      ...vm.dailyRows[0],
+      bucket: {
+        ...vm.dailyRows[0].bucket,
+        date: "2026-07-01",
+        key: "2026-07-01",
+        measuredTotalKwh: null,
+        coveragePct: 0,
+        avgPowerW: null,
+        coincidentPeakPowerW: null,
+        gapCount: 1,
+      },
+      costUsd: null,
+      cumulativeCostUsd: null,
+      hasMeasuredData: false,
+    };
+    const hoveredGapEnergyHtml = renderStackedDaily({
+      rows: [gapRow],
+      maxKwh: 0,
+      initialHoveredIdx: 0,
+    });
+    assert.match(hoveredGapEnergyHtml, /2026-07-01 UTC · Unobserved gap/);
+    assert.match(hoveredGapEnergyHtml, /No measured telemetry recorded/);
+
+    // DailyVolumeChart hover popover in Tokens area showcases BOTH API equiv. and real measured energy cost
+    const tokenBuckets = [
+      {
+        date: "2026-07-10",
+        promptTokens: 500_000,
+        uncachedPromptTokens: 200_000,
+        cachedTokens: 300_000,
+        outputTokens: 100_000,
+        estimatedCostUsd: 1.25,
+        cacheSavingsUsd: 0.3,
+        peakDecodeTps: 120,
+        peakPrefillTps: 1500,
+        peakFleetDecodeTps: 240,
+        peakFleetPrefillTps: 2000,
+        models: [],
+      },
+      {
+        date: "2026-07-08",
+        promptTokens: 100_000,
+        uncachedPromptTokens: 100_000,
+        cachedTokens: 0,
+        outputTokens: 20_000,
+        estimatedCostUsd: 0.25,
+        cacheSavingsUsd: 0,
+        peakDecodeTps: 80,
+        peakPrefillTps: 900,
+        peakFleetDecodeTps: null,
+        peakFleetPrefillTps: null,
+        models: [],
+      },
+    ];
+    const mergedEnergyMap = {
+      ...dailyCostMap,
+      ...gapAndZeroMap,
+    };
+    const hoveredTokensMeasuredHtml = renderTokensDaily({
+      buckets: tokenBuckets,
+      range: "7d",
+      rangeLabel: "Last 7d",
+      dailyEnergyByDate: mergedEnergyMap,
+      initialHoveredIdx: 0,
+    });
+    assert.match(hoveredTokensMeasuredHtml, /API \$1\.25/);
+    assert.match(hoveredTokensMeasuredHtml, /Real Cost \$0\.10/);
+    assert.match(hoveredTokensMeasuredHtml, /1\.00 kWh/);
+
+    // Unobserved energy day in Tokens hover honestly displays dash + "No energy data" (never $0.00)
+    const hoveredTokensGapHtml = renderTokensDaily({
+      buckets: tokenBuckets,
+      range: "7d",
+      rangeLabel: "Last 7d",
+      dailyEnergyByDate: mergedEnergyMap,
+      initialHoveredIdx: 1,
+    });
+    assert.match(hoveredTokensGapHtml, /API \$0\.25/);
+    assert.match(hoveredTokensGapHtml, /Real Cost —/);
+    assert.match(hoveredTokensGapHtml, /No energy data/);
 
     // Empty state renders cleanly when zero covered history exists
     const emptyStore = new EnergyStore({ readOnly: true });

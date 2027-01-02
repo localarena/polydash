@@ -197,7 +197,6 @@ export function EngineBadge({
     'llama.cpp': { bg: 'var(--status-success-soft)', color: 'var(--status-success)' },
     ollama: { bg: 'var(--bg-elevated)', color: 'var(--text-primary)' },
     comfyui: { bg: 'var(--status-success-soft)', color: 'var(--status-success)' },
-    litellm: { bg: 'var(--status-info-soft)', color: 'var(--status-info)' },
   };
   const style = palette[backend] ?? { bg: 'var(--bg-elevated)', color: 'var(--text-secondary)' };
   const isLucebox = backend === 'lucebox';

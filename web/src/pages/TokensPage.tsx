@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -32,6 +32,7 @@ import {
   MAX_PLAUSIBLE_DECODE_TPS,
   MAX_PLAUSIBLE_PREFILL_TPS,
   type DailyTokenBucket,
+  type EnergyReportResponse,
   type EngineBackend,
   type LivePricingState,
   type TokenTotalRow,
@@ -55,6 +56,18 @@ import {
   summarizePowerCoverage,
 } from '@/lib/efficiency';
 import {
+  buildDailyEnergyCostMap,
+  buildTokensEnergyApiUrl,
+  createDefaultTariffConfig,
+  fmtCoveragePct,
+  fmtEnergyRate,
+  fmtEnergyUsd,
+  fmtKwh,
+  loadStoredTariffConfig,
+  type DailyEnergyCostLookupEntry,
+  type TariffConfig,
+} from '@/lib/energyView';
+import {
   DASH,
   engineLabel,
   fmtCompactTokens,
@@ -74,6 +87,14 @@ import { EngineBadge, PanelHeader, Pill } from '@/components/ui/Badges';
 
 const KWH_STORAGE_KEY = 'polydash-kwh-rate';
 const DEFAULT_KWH_RATE = 0.25;
+const ENERGY_REFRESH_INTERVAL_MS = 30_000;
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
 
 function loadStoredKwhRate(): number {
   try {
@@ -578,6 +599,9 @@ export function TokensPage() {
     nowTick,
     error,
     refreshNow,
+    authRequired,
+    authGeneration,
+    handleUnauthorized,
   } = useClusterData();
   const isVendorFiltered = vendorFilter !== 'all';
 
@@ -587,6 +611,8 @@ export function TokensPage() {
   const [backendFilter, setBackendFilter] = useState<'all' | EngineBackend>('all');
   const [sortKey, setSortKey] = useState<SortKey>('totalTokens');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
+  const [storedTariff] = useState<TariffConfig>(() => loadStoredTariffConfig());
+  const [rateEditedInTokens, setRateEditedInTokens] = useState(false);
   const [kwhRateInput, setKwhRateInput] = useState<string>(() =>
     loadStoredKwhRate().toFixed(2),
   );
@@ -698,6 +724,7 @@ export function TokensPage() {
 
   const handleKwhRateChange = (next: string) => {
     setKwhRateInput(next);
+    setRateEditedInTokens(true);
     const parsed = Number.parseFloat(next);
     if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 10) {
       try {
@@ -718,6 +745,107 @@ export function TokensPage() {
   const chartBuckets = useMemo<DailyTokenBucket[]>(
     () => buildWindowBuckets(dailyHistory, effectiveRange, nowMs),
     [dailyHistory, effectiveRange, nowMs],
+  );
+
+  const energyRequestUrl = useMemo(
+    () =>
+      buildTokensEnergyApiUrl({
+        range: effectiveRange,
+        isVendorFiltered,
+        bucketDates: chartBuckets.map((b) => b.date),
+      }),
+    [effectiveRange, isVendorFiltered, chartBuckets],
+  );
+
+  const [energyFetchState, setEnergyFetchState] = useState<{
+    url: string | null;
+    report: EnergyReportResponse | null;
+  }>({ url: null, report: null });
+  const energyAbortRef = useRef<AbortController | null>(null);
+
+  // StrictMode-safe periodic fetch of GET /api/energy for real daily electricity cost in the hover popover
+  useEffect(() => {
+    if (authRequired) {
+      if (energyAbortRef.current) {
+        energyAbortRef.current.abort();
+        energyAbortRef.current = null;
+      }
+      setEnergyFetchState({ url: null, report: null });
+      return;
+    }
+    if (!energyRequestUrl) {
+      if (energyAbortRef.current) {
+        energyAbortRef.current.abort();
+        energyAbortRef.current = null;
+      }
+      return;
+    }
+
+    let active = true;
+    const url = energyRequestUrl;
+
+    const load = async () => {
+      if (energyAbortRef.current) {
+        energyAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      energyAbortRef.current = controller;
+
+      try {
+        const res = await fetch(url, {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          signal: controller.signal,
+        });
+        if (res.status === 401) {
+          if (active) handleUnauthorized();
+          return;
+        }
+        if (!res.ok) return;
+        const json = (await res.json()) as EnergyReportResponse;
+        if (!active || controller.signal.aborted) return;
+        setEnergyFetchState({ url, report: json });
+      } catch (err) {
+        if (!active || controller.signal.aborted || isAbortError(err)) return;
+        // Gracefully degrade when persisted energy history is unavailable
+      } finally {
+        if (energyAbortRef.current === controller) {
+          energyAbortRef.current = null;
+        }
+      }
+    };
+
+    void load();
+    const interval = window.setInterval(() => {
+      void load();
+    }, ENERGY_REFRESH_INTERVAL_MS);
+
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      if (energyAbortRef.current) {
+        energyAbortRef.current.abort();
+        energyAbortRef.current = null;
+      }
+    };
+  }, [energyRequestUrl, authRequired, authGeneration, handleUnauthorized]);
+
+  const effectiveEnergyTariff = useMemo<TariffConfig>(
+    () =>
+      !rateEditedInTokens && storedTariff.mode === 'schedule'
+        ? storedTariff
+        : createDefaultTariffConfig(kwhRate),
+    [rateEditedInTokens, storedTariff, kwhRate],
+  );
+
+  const activeEnergyReport =
+    energyRequestUrl !== null && energyFetchState.url === energyRequestUrl
+      ? energyFetchState.report
+      : null;
+
+  const dailyEnergyByDate = useMemo<Record<string, DailyEnergyCostLookupEntry>>(
+    () => buildDailyEnergyCostMap(activeEnergyReport?.daily, effectiveEnergyTariff),
+    [activeEnergyReport, effectiveEnergyTariff],
   );
 
   // All-time enriched rows (node x engine x model)
@@ -2353,6 +2481,7 @@ export function TokensPage() {
             pricingRates={pricingRates}
             hasUndatedLegacyTotals={dailyCoverage.hasUndatedLegacyTotals}
             lifetimeTokens={dailyCoverage.lifetimeTokens}
+            dailyEnergyByDate={dailyEnergyByDate}
           />
         </>
       )}
@@ -4315,13 +4444,15 @@ function SortableTh({
   );
 }
 
-function DailyVolumeChart({
+export function DailyVolumeChart({
   buckets,
   range,
   rangeLabel,
   pricingRates,
   hasUndatedLegacyTotals = false,
   lifetimeTokens = 0,
+  dailyEnergyByDate,
+  initialHoveredIdx = null,
 }: {
   buckets: DailyTokenBucket[];
   range: TokenTimeRange;
@@ -4329,8 +4460,10 @@ function DailyVolumeChart({
   pricingRates?: PricingRateOverrides;
   hasUndatedLegacyTotals?: boolean;
   lifetimeTokens?: number;
+  dailyEnergyByDate?: Readonly<Record<string, DailyEnergyCostLookupEntry>>;
+  initialHoveredIdx?: number | null;
 }) {
-  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(initialHoveredIdx);
 
   const enriched = useMemo(
     () =>
@@ -4401,6 +4534,7 @@ function DailyVolumeChart({
           peakFleetDec !== null
             ? Math.max(peakFleetDec, peakDec ?? 0)
             : peakDec;
+        const energy = dailyEnergyByDate?.[b.date] ?? null;
         return {
           date: b.date,
           shortDate: fmtShortUtcDate(b.date),
@@ -4415,9 +4549,10 @@ function DailyVolumeChart({
           peakFleetDec,
           peakFleetPre,
           displayDec,
+          energy,
         };
       }),
-    [buckets, pricingRates],
+    [buckets, pricingRates, dailyEnergyByDate],
   );
 
   const maxDayTokens = useMemo(
@@ -4507,6 +4642,11 @@ function DailyVolumeChart({
             border: '1px solid var(--border-subtle)',
           }}
           onMouseLeave={() => setHoveredIdx(null)}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setHoveredIdx(null);
+            }
+          }}
         >
           {/* Compact Hover Readout Bar */}
           <div
@@ -4534,11 +4674,26 @@ function DailyVolumeChart({
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold" style={{ color: 'var(--status-success)' }}>
-                    {fmtUsd(hovered.costUsd)}
+                    API {fmtUsd(hovered.costUsd)}
                   </span>
                   {hovered.savingsUsd > 0 && (
                     <span style={{ color: 'var(--text-muted)' }}>
                       (saved {fmtUsd(hovered.savingsUsd)})
+                    </span>
+                  )}
+                  {hovered.energy && (
+                    <span
+                      className="inline-flex items-center gap-0.5 font-semibold"
+                      style={{
+                        color: hovered.energy.hasMeasuredData
+                          ? 'var(--status-cyan)'
+                          : 'var(--text-muted)',
+                      }}
+                    >
+                      <Zap className="h-2.5 w-2.5 shrink-0" />
+                      {hovered.energy.hasMeasuredData
+                        ? `Energy ${fmtEnergyUsd(hovered.energy.costUsd)} (${fmtKwh(hovered.energy.measuredTotalKwh)})`
+                        : `Energy ${DASH}`}
                     </span>
                   )}
                   {hovered.displayDec !== null && (
@@ -4551,7 +4706,7 @@ function DailyVolumeChart({
             ) : (
               <>
                 <span style={{ color: 'var(--text-muted)' }}>
-                  Hover any day for token split, cost &amp; peak throughput
+                  Hover any day for token split, API equiv., energy cost &amp; peak throughput
                 </span>
                 <span style={{ color: 'var(--text-muted)' }}>
                   {enriched[0].shortDate} – {enriched[enriched.length - 1].shortDate} UTC
@@ -4592,12 +4747,6 @@ function DailyVolumeChart({
                   const uncachedPct = day.total > 0 ? (day.uncached / day.total) * 100 : 0;
                   const cachedPct = day.total > 0 ? (day.cached / day.total) * 100 : 0;
                   const isHovered = hoveredIdx === idx;
-                  const tooltipAlign =
-                    idx < enriched.length * 0.3
-                      ? 'left-0'
-                      : idx > enriched.length * 0.7
-                        ? 'right-0'
-                        : 'left-1/2 -translate-x-1/2';
 
                   const nativeTooltip = [
                     `${day.date} (UTC)`,
@@ -4606,6 +4755,11 @@ function DailyVolumeChart({
                     `Uncached Input: ${fmtNum(day.uncached)}`,
                     `Cached Input: ${fmtNum(day.cached)}`,
                     `Est. API Cost: ${fmtUsd(day.costUsd)}${day.savingsUsd > 0 ? ` (saved ${fmtUsd(day.savingsUsd)})` : ''}`,
+                    day.energy
+                      ? day.energy.hasMeasuredData
+                        ? `Real Energy Cost: ${fmtEnergyUsd(day.energy.costUsd)} (${fmtKwh(day.energy.measuredTotalKwh)} @ ${fmtEnergyRate(day.energy.ratePerKwh)}, ${fmtCoveragePct(day.energy.coveragePct)} coverage)`
+                        : 'Real Energy Cost: No measured energy data'
+                      : null,
                     day.peakFleetDec !== null
                       ? `Fleet Peak Decode: ${fmtTps(Math.max(day.peakFleetDec, day.peakDec ?? 0))} tok/s`
                       : null,
@@ -4623,55 +4777,20 @@ function DailyVolumeChart({
                       key={day.date}
                       onMouseEnter={() => setHoveredIdx(idx)}
                       onFocus={() => setHoveredIdx(idx)}
+                      onClick={() => setHoveredIdx(idx)}
                       tabIndex={0}
                       role="img"
-                      aria-label={`${day.date}: ${fmtCompactTokens(day.total)} tokens, est. ${fmtUsd(day.costUsd)}`}
+                      aria-label={`${day.date}: ${fmtCompactTokens(day.total)} tokens, API est. ${fmtUsd(day.costUsd)}${
+                        day.energy?.hasMeasuredData
+                          ? `, real energy cost ${fmtEnergyUsd(day.energy.costUsd)} (${fmtKwh(day.energy.measuredTotalKwh)})`
+                          : ''
+                      }`}
                       title={nativeTooltip}
                       className="group relative flex h-full min-w-0 flex-1 cursor-pointer flex-col justify-end rounded-t-sm outline-none transition-colors"
                       style={{
                         backgroundColor: isHovered ? 'var(--bg-hover)' : 'transparent',
                       }}
                     >
-                      {/* Floating Popover Tooltip on Hover */}
-                      {isHovered && (
-                        <div
-                          className={`pointer-events-none absolute -top-2 z-30 -translate-y-full whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[10px] shadow-lg ${tooltipAlign}`}
-                          style={{
-                            backgroundColor: 'var(--bg-elevated)',
-                            border: '1px solid var(--border-default)',
-                            color: 'var(--text-primary)',
-                          }}
-                        >
-                          <div className="mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
-                            {day.date} UTC · {fmtCompactTokens(day.total)}
-                          </div>
-                          <div className="mono-num mt-0.5 flex items-center gap-2 text-[9.5px]">
-                            <span style={{ color: 'var(--accent)' }}>
-                              Out {fmtCompactTokens(day.output)}
-                            </span>
-                            <span style={{ color: 'var(--status-info)' }}>
-                              In {fmtCompactTokens(day.uncached)}
-                            </span>
-                            <span style={{ color: 'var(--status-success)' }}>
-                              Cache {fmtCompactTokens(day.cached)}
-                            </span>
-                          </div>
-                          <div
-                            className="mono-num mt-0.5 flex items-center justify-between gap-2 border-t pt-0.5 text-[9.5px]"
-                            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                          >
-                            <span className="font-semibold" style={{ color: 'var(--status-success)' }}>
-                              Est. {fmtUsd(day.costUsd)}
-                            </span>
-                            {day.displayDec !== null && (
-                              <span style={{ color: 'var(--status-warning)' }}>
-                                {fmtTps(day.displayDec)} t/s
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
                       {/* Stacked Bar Segments (bottom-to-top: Output -> Uncached -> Cached) */}
                       {totalHeightPct > 0 ? (
                         <div
@@ -4719,6 +4838,77 @@ function DailyVolumeChart({
                   );
                 })}
               </div>
+
+              {/* Floating Popover Tooltip (anchored inside plot area beside hovered bar — never covers top readout/header) */}
+              {hovered && hoveredIdx !== null && (
+                <div
+                  className="pointer-events-none absolute top-1 z-30 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[10px]"
+                  style={{
+                    backgroundColor: 'var(--bg-popover)',
+                    border: '1px solid var(--border-default)',
+                    boxShadow: 'var(--shadow-popover)',
+                    color: 'var(--text-primary)',
+                    ...(enriched.length === 1
+                      ? { right: '4px' }
+                      : hoveredIdx < enriched.length / 2
+                        ? { left: `${Math.min(50, ((hoveredIdx + 1) / enriched.length) * 100 + 1)}%` }
+                        : { right: `${Math.min(50, ((enriched.length - hoveredIdx) / enriched.length) * 100 + 1)}%` }),
+                  }}
+                >
+                  <div className="mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    {hovered.date} UTC · {fmtCompactTokens(hovered.total)}
+                  </div>
+                  <div className="mono-num mt-0.5 flex items-center gap-2 text-[9.5px]">
+                    <span style={{ color: 'var(--accent)' }}>
+                      Out {fmtCompactTokens(hovered.output)}
+                    </span>
+                    <span style={{ color: 'var(--status-info)' }}>
+                      In {fmtCompactTokens(hovered.uncached)}
+                    </span>
+                    <span style={{ color: 'var(--status-success)' }}>
+                      Cache {fmtCompactTokens(hovered.cached)}
+                    </span>
+                  </div>
+                  <div
+                    className="mono-num mt-0.5 flex items-center justify-between gap-2 border-t pt-0.5 text-[9.5px]"
+                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                  >
+                    <span className="font-semibold" style={{ color: 'var(--status-success)' }}>
+                      API {fmtUsd(hovered.costUsd)}
+                    </span>
+                    {hovered.displayDec !== null && (
+                      <span style={{ color: 'var(--status-warning)' }}>
+                        {fmtTps(hovered.displayDec)} t/s
+                      </span>
+                    )}
+                  </div>
+                  {hovered.energy && (
+                    <div
+                      className="mono-num mt-0.5 flex items-center justify-between gap-2 border-t pt-0.5 text-[9.5px]"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                    >
+                      <span
+                        className="inline-flex items-center gap-1 font-semibold"
+                        style={{
+                          color: hovered.energy.hasMeasuredData
+                            ? 'var(--status-cyan)'
+                            : 'var(--text-muted)',
+                        }}
+                      >
+                        <Zap className="h-2.5 w-2.5 shrink-0" />
+                        Real Cost {hovered.energy.hasMeasuredData ? fmtEnergyUsd(hovered.energy.costUsd) : DASH}
+                      </span>
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        {hovered.energy.hasMeasuredData
+                          ? hovered.energy.coveragePct !== null && hovered.energy.coveragePct < 99.5
+                            ? `${fmtKwh(hovered.energy.measuredTotalKwh)} · ${fmtCoveragePct(hovered.energy.coveragePct)} cov`
+                            : `${fmtKwh(hovered.energy.measuredTotalKwh)} @ ${fmtEnergyRate(hovered.energy.ratePerKwh)}`
+                          : 'No energy data'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* X-Axis Labels */}
               <div className={`mono-num mt-1.5 flex items-center ${barGapClass} text-[9.5px] leading-none`} style={{ color: 'var(--text-muted)' }}>

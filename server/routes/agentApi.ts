@@ -1754,6 +1754,7 @@ export function findBestPlacementGroup(
 interface InternalEndpointRow extends AgentEndpointSummary {
   _isLocalNode: boolean;
   _parentFreshOnline: boolean;
+  _inferenceAuthBlocked: boolean;
 }
 
 export function buildEndpointCatalog(
@@ -1782,6 +1783,13 @@ export function buildEndpointCatalog(
       const currentlyActiveModels = Array.isArray(eng.currentlyActiveModels)
         ? eng.currentlyActiveModels.slice()
         : undefined;
+
+      const inferenceAuthBlocked =
+        eng.extra?.authScope === "inference" ||
+        (eng.extra?.authRequired === true &&
+          eng.extra?.authScope !== "telemetry") ||
+        (eng.extra?.authProtected === true &&
+          eng.extra?.authScope !== "telemetry");
 
       rows.push({
         nodeId: node.id,
@@ -1820,6 +1828,7 @@ export function buildEndpointCatalog(
         role: eng.role,
         _isLocalNode: isLocalNode,
         _parentFreshOnline: parentFreshOnline,
+        _inferenceAuthBlocked: inferenceAuthBlocked,
       });
     }
   }
@@ -3342,11 +3351,13 @@ export function createAgentApiRouter(
         }
 
         if (reachableOnly) {
-          // P1-6 & R11 P1-1/P2-1 & R13 P2: Require fresh online parent node, strictly online engine
-          // (excluding warming, degraded, and offline), positive direct HTTP reachability, valid
-          // reachable (non-wildcard/non-loopback) URL, and non-loopback bind.
+          // P1-6 & R11 P1-1/P2-1 & R13 P2 & P1 #2: Require fresh online parent node, strictly online
+          // engine (excluding warming, degraded, and offline), inference access not auth-gated,
+          // positive direct HTTP reachability, valid reachable (non-wildcard/non-loopback) URL,
+          // and non-loopback bind.
           if (!row._parentFreshOnline) continue;
           if (row.status !== "online") continue;
+          if (row._inferenceAuthBlocked) continue;
           if (row.directHttpReachable !== true) continue;
           if (!isReachableEndpointUrl(row.endpoint)) continue;
           if (row.loopbackOnly) continue;
@@ -3370,6 +3381,7 @@ export function createAgentApiRouter(
         const {
           _isLocalNode: _unusedLocal,
           _parentFreshOnline: _unusedFresh,
+          _inferenceAuthBlocked: _unusedAuthBlocked,
           ...clean
         } = row;
         filtered.push(clean);
@@ -3474,7 +3486,7 @@ ${authLine}
 ## API Endpoints
 
 - \`GET ${baseUrl}/api/agent\`: Concise JSON discovery document with live cluster counts (\`nodesOnline\`, \`freeNodes\`, \`busyNodes\`, \`dockerReadyNodes\`, \`activeEndpoints\`)
-- \`GET ${baseUrl}/api/agent/nodes\`: Token-efficient node summaries (no sparkline history); filters: \`platform\`, \`availability\`, \`dockerOnly\`, \`freeOnly\`
+- \`GET ${baseUrl}/api/agent/nodes\`: Token-efficient node summaries (no sparkline history; includes optional \`sleepTolerant: true\` for nodes that may sleep without raising offline alerts); filters: \`platform\`, \`availability\`, \`dockerOnly\`, \`freeOnly\`
 - \`GET ${baseUrl}/api/agent/nodes/:id\`: Single node lookup (matches \`id\`, \`name\` with/without \`.local\`, or \`sshHost\`, case-insensitive; returns \`409\` on ambiguous case-folded IDs or aliases) + optional requirement check (\`minAvailableMemoryGiB\`, \`minAvailableStorageGiB\`, \`mount\`, \`requireFree\`, \`maxGpuUtilPct\`, \`maxActiveRequests\`, \`requireDocker\`, \`requireRdma\`)
 - \`GET ${baseUrl}/api/agent/placement\` & \`POST ${baseUrl}/api/agent/placement\`: Workload placement solver for single nodes or multi-node connected RoCEv2 / TB5 RDMA peer groups (\`minNodes\`, \`requireRdma\`, \`requireDocker\`, \`minAvailableMemoryGiB\`, \`minAvailableStorageGiB\`, \`mount\`, \`requireFree\`, \`maxGpuUtilPct\`, \`maxActiveRequests\`, \`platform\`, \`exclude\`, \`prefer\`)
 - \`GET ${baseUrl}/api/agent/endpoints\`: Live inference endpoint catalog; filters: \`model\`, \`backend\`, \`node\`, \`reachableOnly\`, \`activeOnly\`, \`includeSidecars\`
@@ -3514,7 +3526,7 @@ function buildLlmsFullTxt(baseUrl: string, readAuthRequired: boolean): string {
 
 Every node in \`/api/agent/nodes\` reports \`availability\` and \`busyReasons: string[]\`:
 
-- \`offline\`: Node is offline, sleeping, or still initializing.
+- \`offline\`: Node is offline, sleeping, or still initializing. Nodes configured with \`sleepTolerant: true\` suppress critical offline alerts while still reporting \`status: "offline"\`, \`stale: true\`, and \`availability: "offline"\` (and remain excluded from \`freeOnly=true\`, placement, and \`reachableOnly=true\`).
 - \`stale\`: Telemetry is older than the staleness threshold.
 - \`unknown\`: Node is online and fresh, but GPU utilization telemetry is unavailable (excluded from \`freeOnly=true\`).
 - \`busy\`: GPU utilization \`>= 50%\`, OR active inference requests \`> 0\`, OR part of an active Tensor Parallel (TP) group whose head/peer is busy.
@@ -3859,6 +3871,7 @@ ${authRule}
 3. **Check reachability for model calls:** Use \`GET /api/agent/endpoints?reachableOnly=true\` so only engines with \`status === "online"\` (excluding \`offline\`, \`degraded\`, and \`warming\`) on fresh online parent nodes with positive direct HTTP reachability, validated non-loopback/non-wildcard endpoint URLs, and non-loopback binds are returned (filtering out stale/offline nodes, SSH-tunnel-only/unverified endpoints, remote \`127.0.0.1\` loopback-only endpoints, and sidecars).
 4. **Fuzzy node lookup:** \`GET /api/agent/nodes/:id\` matches exact \`id\` first, then case-insensitive \`id\` / \`name\` (with or without \`.local\`) / \`sshHost\` (returning \`409\` on ambiguity) and supports inline requirement checks.
 5. **Prefer \`/api/agent/*\` over \`/api/snapshot\`:** \`/api/agent/*\` omits bulky sparkline history arrays to stay token-efficient.
+6. **Respect \`sleepTolerant\` nodes:** Nodes reporting \`sleepTolerant: true\` on \`/api/agent/nodes\` are expected to sleep or go offline without critical offline alerts, while still honestly reporting \`status: "offline"\`, \`stale: true\`, and \`availability: "offline"\` (excluded from \`freeOnly=true\`, placement, and \`reachableOnly=true\`).
 
 ## Key Commands
 

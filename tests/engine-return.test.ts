@@ -497,3 +497,256 @@ test('directHttpGet recognizes AggregateError and direct body-read socket codes 
     false,
   );
 });
+
+test('P1 #1: superseded slow-failing probe after removeNode never reopens directBreaker for a replacement collector', async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  makeStubSsh(t, 'exit 7');
+
+  const probe = new EngineProbe();
+  const deferreds: Array<() => void> = [];
+  let failSlow = true;
+  let directRequests = 0;
+
+  const customHttpGet: typeof directHttpGet = async (
+    _host,
+    _port,
+    urlPath,
+  ) => {
+    directRequests += 1;
+    if (failSlow) {
+      await new Promise<void>((resolve) => {
+        deferreds.push(resolve);
+      });
+      // Simulate slow failure well past DIRECT_REFUSAL_MAX_MS
+      t.mock.timers.setTime(now + 1_800);
+      return null;
+    }
+    if (urlPath === '/v1/models') {
+      return { status: 200, contentType: 'application/json', body: MODELS };
+    }
+    return { status: 200, contentType: 'application/json', body: '{}' };
+  };
+
+  // Start Probe #1 (3 parallel slow-failing requests: /health, /v1/models, /metrics)
+  const staleProbePromise = probe.probeNodeEngines(
+    NODE,
+    NODE.host,
+    [{ port: 8000, bind: NODE.host, process: 'vllm', pid: 7 }],
+    [],
+    NODE.host,
+    { directHttpGetFn: customHttpGet },
+  );
+
+  // Wait until all 3 slow requests are in flight
+  for (let i = 0; i < 20 && deferreds.length < 3; i += 1) {
+    await nextTurn();
+  }
+  assert.equal(deferreds.length, 3, 'all 3 slow requests should be in flight');
+
+  // Remove node (incrementing probe generation) before the stale requests fail
+  probe.removeNode(NODE.id);
+
+  // Release stale probe's 3 slow failures AFTER removeNode
+  const toRelease = deferreds.splice(0, deferreds.length);
+  for (const fn of toRelease) fn();
+  const staleResult = await staleProbePromise;
+  assert.deepEqual(staleResult, [], 'superseded probe must discard its result');
+
+  const breakerMap = (
+    probe as unknown as {
+      directBreaker: Map<string, { failures: number; openUntil: number }>;
+    }
+  ).directBreaker;
+  assert.equal(
+    breakerMap.has(`${NODE.id}:8000`),
+    false,
+    'superseded slow failures must NOT populate or reopen directBreaker for 60s',
+  );
+
+  // Replacement collector immediately polls: direct requests MUST NOT be paused
+  failSlow = false;
+  directRequests = 0;
+  now += POLL_MS;
+  t.mock.timers.setTime(now);
+  const replacementResult = await probe.probeNodeEngines(
+    NODE,
+    NODE.host,
+    [{ port: 8000, bind: NODE.host, process: 'vllm', pid: 8 }],
+    [],
+    NODE.host,
+    { directHttpGetFn: customHttpGet },
+  );
+  assert.equal(replacementResult.length, 1);
+  assert.equal(replacementResult[0].status, 'online');
+  assert.equal(replacementResult[0].directHttpReachable, true);
+  assert.equal(directRequests, 3, 'replacement collector must issue direct requests immediately');
+});
+
+test('P1 #1: superseded probe returning late token counters after removeNode never contaminates prevCounters rate cache', async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+
+  const probe = new EngineProbe();
+  let releaseStale!: () => void;
+  const staleGate = new Promise<void>((resolve) => {
+    releaseStale = resolve;
+  });
+  let staleStarted = 0;
+
+  const staleHttpGet: typeof directHttpGet = async (_h, _p, urlPath) => {
+    staleStarted += 1;
+    await staleGate;
+    if (urlPath === '/v1/models') {
+      return { status: 200, contentType: 'application/json', body: MODELS };
+    }
+    if (urlPath === '/metrics') {
+      return {
+        status: 200,
+        contentType: 'text/plain',
+        body: [
+          '# TYPE generation_tokens_total counter',
+          'generation_tokens_total 500000',
+        ].join('\n'),
+      };
+    }
+    return { status: 200, contentType: 'application/json', body: '{}' };
+  };
+
+  let currentTokens = 100;
+  const freshHttpGet: typeof directHttpGet = async (_h, _p, urlPath) => {
+    if (urlPath === '/v1/models') {
+      return { status: 200, contentType: 'application/json', body: MODELS };
+    }
+    if (urlPath === '/metrics') {
+      return {
+        status: 200,
+        contentType: 'text/plain',
+        body: [
+          '# TYPE generation_tokens_total counter',
+          `generation_tokens_total ${currentTokens}`,
+        ].join('\n'),
+      };
+    }
+    return { status: 200, contentType: 'application/json', body: '{}' };
+  };
+
+  const localNode: NodeConfig = {
+    ...NODE,
+    connection: 'local',
+    isLocal: true,
+    llmPorts: [8000],
+  };
+
+  // Start stale probe with huge 500,000 token counter
+  const stalePromise = probe.probeNodeEngines(
+    localNode,
+    localNode.host,
+    [{ port: 8000, bind: localNode.host, process: null, pid: 10 }],
+    [],
+    localNode.host,
+    { directHttpGetFn: staleHttpGet },
+  );
+  for (let i = 0; i < 20 && staleStarted < 3; i += 1) {
+    await nextTurn();
+  }
+  assert.equal(staleStarted, 3);
+
+  // Remove node and run replacement collector baseline poll (100 tokens)
+  probe.removeNode(localNode.id);
+  const firstFresh = await probe.probeNodeEngines(
+    localNode,
+    localNode.host,
+    [{ port: 8000, bind: localNode.host, process: null, pid: 11 }],
+    [],
+    localNode.host,
+    { directHttpGetFn: freshHttpGet },
+  );
+  assert.equal(firstFresh.length, 1);
+  assert.equal(firstFresh[0].outputTokensTotal, 100);
+
+  // Now release the stale probe (500,000 tokens) AFTER replacement seeded prevCounters
+  releaseStale();
+  const staleOut = await stalePromise;
+  assert.deepEqual(staleOut, []);
+
+  // Second poll on replacement collector (+50 tokens over 2s -> 25 tok/s)
+  currentTokens = 150;
+  now += 2_000;
+  t.mock.timers.setTime(now);
+  const secondFresh = await probe.probeNodeEngines(
+    localNode,
+    localNode.host,
+    [{ port: 8000, bind: localNode.host, process: null, pid: 11 }],
+    [],
+    localNode.host,
+    { directHttpGetFn: freshHttpGet },
+  );
+  assert.equal(secondFresh.length, 1);
+  assert.equal(
+    secondFresh[0].decodeTps,
+    25,
+    'stale probe must NOT overwrite prevCounters with 500000 (which would cause a counter-reset null TPS)',
+  );
+});
+
+test('P1 #1: aborted AbortSignal mid-probe never trips directBreaker or leaks halfOpenInFlight', async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  makeStubSsh(t, 'exit 7');
+
+  const probe = new EngineProbe();
+  const ac = new AbortController();
+  let releasePending!: () => void;
+  const pendingGate = new Promise<void>((resolve) => {
+    releasePending = resolve;
+  });
+
+  let abortedMode = true;
+  const customHttpGet: typeof directHttpGet = async (_h, _p, urlPath) => {
+    if (abortedMode) {
+      await pendingGate;
+      return null;
+    }
+    if (urlPath === '/v1/models') {
+      return { status: 200, contentType: 'application/json', body: MODELS };
+    }
+    return { status: 200, contentType: 'application/json', body: '{}' };
+  };
+
+  const p = probe.probeNodeEngines(
+    NODE,
+    NODE.host,
+    [{ port: 8000, bind: NODE.host, process: 'vllm', pid: 7 }],
+    [],
+    NODE.host,
+    { directHttpGetFn: customHttpGet, signal: ac.signal },
+  );
+  await nextTurn();
+  ac.abort();
+  releasePending();
+  const abortedResult = await p;
+  assert.deepEqual(abortedResult, []);
+
+  const breakerMap = (
+    probe as unknown as {
+      directBreaker: Map<string, { failures: number; openUntil: number; halfOpenInFlight: boolean }>;
+    }
+  ).directBreaker;
+  assert.equal(breakerMap.size, 0, 'aborted probe must not record breaker failures');
+
+  abortedMode = false;
+  now += POLL_MS;
+  t.mock.timers.setTime(now);
+  const ok = await probe.probeNodeEngines(
+    NODE,
+    NODE.host,
+    [{ port: 8000, bind: NODE.host, process: 'vllm', pid: 7 }],
+    [],
+    NODE.host,
+    { directHttpGetFn: customHttpGet },
+  );
+  assert.equal(ok.length, 1);
+  assert.equal(ok[0].status, 'online');
+  assert.equal(ok[0].directHttpReachable, true);
+});

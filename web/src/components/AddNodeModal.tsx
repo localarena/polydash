@@ -1483,8 +1483,8 @@ export function AddNodeModal({
                       style={{ color: 'var(--text-muted)' }}
                     >
                       One absolute path per line (max {MAX_MODEL_DIRS_PER_NODE}, starting with{' '}
-                      <code className="mono-num">/</code>, no <code className="mono-num">..</code>{' '}
-                      or shell metacharacters).
+                      <code className="mono-num">/</code>, no <code className="mono-num">.</code> /{' '}
+                      <code className="mono-num">..</code> or shell/glob metacharacters).
                     </span>
                   )}
                 </label>

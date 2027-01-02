@@ -1035,6 +1035,56 @@ test("StoragePage & AddNodeModal SSR + StrictMode: disabled opt-in empty state, 
       /reclaimable:\s*\d|will reclaim|guaranteed reclaimable/i,
     );
 
+    // Incomplete artifact row MUST disable automatic "Check fit" prefill
+    assert.match(
+      populatedHtml,
+      /<button[^>]*disabled=""[^>]*title="Unavailable for incomplete artifacts[^"]*"[^>]*>Check fit<\/button>/,
+    );
+
+    // P2 #12: Shared backing-object aliases rendered distinctly from redundant physical copies
+    const sharedBackingOverview = structuredClone(populatedOverview);
+    sharedBackingOverview.modelInventory!.duplicateCandidates.push({
+      id: "dup-shared-alias-1",
+      canonicalModel: "qwen3:32b",
+      format: "ollama",
+      quantization: "Q4_K_M",
+      confidence: "verified",
+      evidence: "Matching content digest; shared physical backing on same node",
+      copyCount: 2,
+      distinctPhysicalCopies: 1,
+      totalLogicalBytes: 40 * 1024 ** 3,
+      excessLogicalBytes: 0,
+      copies: [
+        {
+          nodeId: "studio-1",
+          nodeName: "Mac Studio 1",
+          rootLabel: "ollama",
+          logicalBytes: 20 * 1024 ** 3,
+          allocatedBytes: 20 * 1024 ** 3,
+          sharedBacking: true,
+          states: { cached: true, catalog: true, loaded: false, active: false },
+        },
+        {
+          nodeId: "studio-1",
+          nodeName: "Mac Studio 1",
+          rootLabel: "ollama",
+          logicalBytes: 20 * 1024 ** 3,
+          allocatedBytes: 20 * 1024 ** 3,
+          sharedBacking: true,
+          states: { cached: true, catalog: true, loaded: false, active: false },
+        },
+      ],
+    });
+    const sharedBackingHtml = renderStoragePage({
+      initialOverview: sharedBackingOverview,
+    });
+    assert.match(sharedBackingHtml, /2 shared-backing aliases \(1 physical copy\)/);
+    assert.match(sharedBackingHtml, />Shared backing</);
+    assert.match(
+      sharedBackingHtml,
+      /Shared physical backing \(alias\/hardlink\) — no extra physical copy/,
+    );
+
     // Honest Multi-Factor Fit Indicators: separate disk, memory, cached + unknown overhead disclaimer, ZERO "will run" badge
     assert.match(populatedHtml, /Multi-Factor Fit Check/);
     assert.match(populatedHtml, /Local Disk Headroom/);
@@ -1212,6 +1262,8 @@ test("modelLibraryView pure helpers: client modelDirs validation, orphan suppres
   assert.equal(parseAndValidateModelDirsText("relative/path").ok, false);
   assert.equal(parseAndValidateModelDirsText("/").ok, false);
   assert.equal(parseAndValidateModelDirsText("/data/../etc").ok, false);
+  assert.equal(parseAndValidateModelDirsText("/data/./models").ok, false);
+  assert.equal(parseAndValidateModelDirsText("/data/.").ok, false);
   assert.equal(parseAndValidateModelDirsText("/data/$(whoami)").ok, false);
   assert.equal(parseAndValidateModelDirsText("/data/models/*").ok, false);
   assert.equal(
@@ -1343,4 +1395,186 @@ test("modelLibraryView pure helpers: client modelDirs validation, orphan suppres
   assert.equal(pendingAndPartialFit[1]!.cached.status, "unknown");
   assert.equal(pendingAndPartialFit[1]!.cached.label, "Not seen (partial)");
   assert.match(pendingAndPartialFit[1]!.cached.detail ?? "", /inaccessible/i);
+
+  // 5. P1 #10 regression: two 6 GiB local filesystems (12 GiB summed) + 10 GiB target
+  //    MUST report disk insufficient, incomplete 1-of-2 shard MUST report Incomplete (not cached),
+  //    and complete match on truncated inventory MUST report Unknown (truncated) (not Already cached).
+  const GiB = 1024 ** 3;
+  const twoSmallDrivesNode: StorageOverviewResponse["nodes"][number] = {
+    nodeId: "dual-ssd-1",
+    nodeName: "dual-ssd-1",
+    platform: "linux-gpu",
+    vendor: "nvidia",
+    status: "online",
+    stale: false,
+    storageState: "ok",
+    localObservedAt: snap.generatedAt,
+    localSeq: 5,
+    networkObservedAt: null,
+    networkStatus: "none",
+    localTotalBytes: 20 * GiB,
+    localUsedBytes: 8 * GiB,
+    localAvailBytes: 12 * GiB, // Summed across 2 drives — must NOT satisfy 10 GiB single-model fit!
+    localUsedPct: 40,
+    primaryMount: "/",
+    localVolumes: [
+      {
+        mount: "/",
+        device: "/dev/nvme0n1p1",
+        fsType: "ext4",
+        totalBytes: 10 * GiB,
+        usedBytes: 4 * GiB,
+        availBytes: 6 * GiB,
+        usedPct: 40,
+        scope: "local",
+        fsId: "fs-drive-a",
+        poolLabel: null,
+      },
+      {
+        mount: "/data2",
+        device: "/dev/nvme1n1p1",
+        fsType: "ext4",
+        totalBytes: 10 * GiB,
+        usedBytes: 4 * GiB,
+        availBytes: 6 * GiB,
+        usedPct: 40,
+        scope: "local",
+        fsId: "fs-drive-b",
+        poolLabel: null,
+      },
+    ],
+    networkVolumes: [],
+    maxNvmeTempC: null,
+    readBytesPerSec: null,
+    writeBytesPerSec: null,
+    readIops: null,
+    writeIops: null,
+    diskAlerts: [],
+  };
+  const truncatedMatchNode: StorageOverviewResponse["nodes"][number] = {
+    ...twoSmallDrivesNode,
+    nodeId: "trunc-node-1",
+    nodeName: "trunc-node-1",
+    localTotalBytes: 100 * GiB,
+    localUsedBytes: 20 * GiB,
+    localAvailBytes: 80 * GiB,
+    localVolumes: [
+      {
+        mount: "/",
+        device: "/dev/nvme0n1p1",
+        fsType: "ext4",
+        totalBytes: 100 * GiB,
+        usedBytes: 20 * GiB,
+        availBytes: 80 * GiB,
+        usedPct: 20,
+        scope: "local",
+        fsId: "fs-drive-c",
+        poolLabel: null,
+      },
+    ],
+  };
+
+  const p10Fit = evaluateModelFitPerNode(
+    {
+      weightGiB: 10,
+      modelId: "org/TestModel-10G",
+      displayName: "org/TestModel-10G",
+      quantization: "Q4_K_M",
+    },
+    [twoSmallDrivesNode, truncatedMatchNode],
+    {
+      enabledNodes: 2,
+      scannedNodes: 2,
+      disabledNodes: 0,
+      unsupportedNodes: 0,
+      totalLogicalBytes: 15 * GiB,
+      totalAllocatedBytes: 15 * GiB,
+      totalIncompleteBytes: 5 * GiB,
+      duplicateCandidates: [],
+      nodes: [
+        {
+          nodeId: "dual-ssd-1",
+          nodeName: "dual-ssd-1",
+          platform: "linux-gpu",
+          status: "ok",
+          scannedAt: snap.generatedAt,
+          truncated: false,
+          rootsScanned: 1,
+          rootsSkippedUnsafe: 0,
+          totalLogicalBytes: 5 * GiB,
+          totalAllocatedBytes: 5 * GiB,
+          incompleteBytes: 5 * GiB,
+          orphanBlobCandidateBytes: null,
+          models: [
+            {
+              id: "mdl-incomplete-shard",
+              modelId: "org/TestModel-10G",
+              displayName: "org/TestModel-10G",
+              format: "gguf",
+              quantization: "Q4_K_M",
+              rootKind: "hf-cache",
+              rootLabel: "hf-cache",
+              logicalBytes: 5 * GiB,
+              allocatedBytes: 5 * GiB,
+              incompleteBytes: 5 * GiB,
+              complete: false,
+              auxiliary: false,
+              contentDigest: null,
+              revision: null,
+              shardCount: 2,
+              states: { cached: true, catalog: false, loaded: false, active: false },
+            },
+          ],
+        },
+        {
+          nodeId: "trunc-node-1",
+          nodeName: "trunc-node-1",
+          platform: "linux-gpu",
+          status: "truncated",
+          scannedAt: snap.generatedAt,
+          truncated: true,
+          rootsScanned: 1,
+          rootsSkippedUnsafe: 0,
+          totalLogicalBytes: 10 * GiB,
+          totalAllocatedBytes: 10 * GiB,
+          incompleteBytes: 0,
+          orphanBlobCandidateBytes: null,
+          models: [
+            {
+              id: "mdl-trunc-complete",
+              modelId: "org/TestModel-10G",
+              displayName: "org/TestModel-10G",
+              format: "gguf",
+              quantization: "Q4_K_M",
+              rootKind: "hf-cache",
+              rootLabel: "hf-cache",
+              logicalBytes: 10 * GiB,
+              allocatedBytes: 10 * GiB,
+              incompleteBytes: 0,
+              complete: true,
+              auxiliary: false,
+              contentDigest: null,
+              revision: null,
+              shardCount: null,
+              states: { cached: true, catalog: false, loaded: false, active: false },
+            },
+          ],
+        },
+      ],
+    },
+    [],
+  );
+
+  // Two 6 GiB drives MUST report insufficient (6.0 GiB free), NOT ok (12 GiB free)
+  assert.equal(p10Fit[0]!.disk.status, "insufficient");
+  assert.match(p10Fit[0]!.disk.label, /6\.0 GiB free/);
+  assert.doesNotMatch(p10Fit[0]!.disk.label, /12/);
+  // Incomplete 1-of-2 shard MUST report Incomplete (unknown), NOT Already cached
+  assert.equal(p10Fit[0]!.cached.status, "unknown");
+  assert.equal(p10Fit[0]!.cached.label, "Incomplete");
+
+  // Truncated scan with matching entry MUST NOT claim Already cached
+  assert.equal(p10Fit[1]!.disk.status, "ok");
+  assert.equal(p10Fit[1]!.cached.status, "unknown");
+  assert.equal(p10Fit[1]!.cached.label, "Unknown (truncated)");
 });

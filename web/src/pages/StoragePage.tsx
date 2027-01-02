@@ -338,6 +338,7 @@ export function StoragePage({
   }, []);
 
   const handleCheckModelFit = useCallback((row: FlattenedModelRow) => {
+    if (!row.entry.complete || row.entry.logicalBytes <= 0) return;
     const gib = Math.max(0.1, Math.round((row.entry.logicalBytes / 1024 ** 3) * 10) / 10);
     setFitInputGiB(String(gib));
     setFitSelectedModel({
@@ -2362,13 +2363,18 @@ function ModelLibrarySection({
                   <button
                     type="button"
                     onClick={() => onCheckModelFit(row)}
-                    className="cursor-pointer rounded-md px-2 py-1 text-[10.5px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+                    disabled={!entry.complete || entry.logicalBytes <= 0}
+                    className="cursor-pointer rounded-md px-2 py-1 text-[10.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       border: '1px solid var(--border-subtle)',
                       color: 'var(--text-secondary)',
                     }}
-                    title="Check disk, memory, and cache status across nodes for this weight size"
+                    title={
+                      !entry.complete || entry.logicalBytes <= 0
+                        ? 'Unavailable for incomplete artifacts — partial byte size cannot estimate full weight size'
+                        : 'Check single-filesystem disk headroom, memory headroom, and cache status across nodes'
+                    }
                   >
                     Check fit
                   </button>
@@ -2433,6 +2439,17 @@ function DuplicateCandidatesPanel({
       <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
         {groups.map((group) => {
           const conf = confidenceBadgeProps(group.confidence);
+          const hasDistinctCount =
+            typeof group.distinctPhysicalCopies === 'number' &&
+            Number.isFinite(group.distinctPhysicalCopies);
+          const isSharedBackingOnly =
+            hasDistinctCount &&
+            group.distinctPhysicalCopies! === 1 &&
+            group.copyCount > 1;
+          const hasMixedSharedAliases =
+            hasDistinctCount &&
+            group.distinctPhysicalCopies! < group.copyCount &&
+            group.distinctPhysicalCopies! > 1;
           return (
             <div
               key={group.id}
@@ -2459,7 +2476,21 @@ function DuplicateCandidatesPanel({
                     <Pill tone="accent">{group.quantization}</Pill>
                   )}
                 </div>
-                <Pill tone="neutral">{group.copyCount} copies</Pill>
+                {isSharedBackingOnly ? (
+                  <Pill tone="info">
+                    {group.copyCount} shared-backing aliases (1 physical copy)
+                  </Pill>
+                ) : hasMixedSharedAliases ? (
+                  <Pill tone="neutral">
+                    {group.copyCount} entries · {group.distinctPhysicalCopies}{' '}
+                    physical
+                  </Pill>
+                ) : (
+                  <Pill tone="neutral">
+                    {group.copyCount}{' '}
+                    {hasDistinctCount ? 'physical copies' : 'copies'}
+                  </Pill>
+                )}
               </div>
 
               <div
@@ -2491,9 +2522,11 @@ function DuplicateCandidatesPanel({
                   className="text-[10px]"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  {group.confidence === 'verified'
-                    ? 'Actual reclaimable depends on allocated blocks/clones'
-                    : 'Logical estimate only — reclaimable bytes unverified'}
+                  {isSharedBackingOnly
+                    ? 'Shared physical backing (alias/hardlink) — no extra physical copy'
+                    : group.confidence === 'verified'
+                      ? 'Actual reclaimable depends on allocated blocks/clones'
+                      : 'Logical estimate only — reclaimable bytes unverified'}
                 </span>
               </div>
 
@@ -2514,6 +2547,9 @@ function DuplicateCandidatesPanel({
                       <span style={{ color: 'var(--text-muted)' }}>
                         {copy.rootLabel}
                       </span>
+                      {copy.sharedBacking && (
+                        <Pill tone="info">Shared backing</Pill>
+                      )}
                       <ModelStatePills states={copy.states} />
                     </div>
                     <span
@@ -2635,8 +2671,9 @@ function HonestFitCheckerPanel({
           style={{ color: 'var(--status-info)' }}
         />
         <span>
-          Compares raw weight size against local disk (+10% headroom), available
-          RAM/VRAM, and cache status separately.{' '}
+          Compares raw weight size against the largest single local filesystem
+          (+10% headroom), available RAM/VRAM, and complete-scan cache status
+          separately.{' '}
           <strong style={{ color: 'var(--text-secondary)' }}>
             KV cache, context length, and runtime overhead are unknown and not
             included.
@@ -2657,7 +2694,7 @@ function HonestFitCheckerPanel({
               >
                 <th className="py-1.5 pr-3 font-semibold">Node</th>
                 <th className="px-2 py-1.5 font-semibold">
-                  Local Disk Headroom (+10%)
+                  Local Disk Headroom (Single FS, +10%)
                 </th>
                 <th className="px-2 py-1.5 font-semibold">
                   Estimated Memory Headroom

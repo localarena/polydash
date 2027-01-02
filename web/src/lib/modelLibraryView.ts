@@ -76,11 +76,15 @@ export function parseAndValidateModelDirsText(
       };
     }
     const segments = trimmed.split('/');
-    if (trimmed.includes('..') || segments.includes('..')) {
+    if (
+      trimmed.includes('..') ||
+      segments.includes('..') ||
+      segments.includes('.')
+    ) {
       return {
         ok: false,
         dirs: [],
-        error: `Line ${i + 1}: path traversal ('..') is forbidden.`,
+        error: `Line ${i + 1}: dot segments ('.' or '..') are forbidden.`,
       };
     }
 
@@ -329,40 +333,99 @@ function formatGiBCompact(bytes: number): string {
   return `${gib.toFixed(1)} GiB`;
 }
 
-function doesNodeCacheContainTargetModel(
+function extractOrgNamespace(name: string): string | null {
+  const slash = name.indexOf('/');
+  if (slash <= 0) return null;
+  return name.slice(0, slash).toLowerCase();
+}
+
+function getLargestSingleLocalVolume(
+  node: NodeStorageOverview,
+): { mount: string; availBytes: number } | null {
+  if (!Array.isArray(node.localVolumes) || node.localVolumes.length === 0) {
+    return null;
+  }
+  let best: { mount: string; availBytes: number } | null = null;
+  for (const vol of node.localVolumes) {
+    if (vol.scope === 'network') continue;
+    if (
+      typeof vol.availBytes !== 'number' ||
+      !Number.isFinite(vol.availBytes) ||
+      vol.availBytes < 0 ||
+      typeof vol.totalBytes !== 'number' ||
+      !Number.isFinite(vol.totalBytes) ||
+      vol.totalBytes <= 0
+    ) {
+      continue;
+    }
+    if (!best || vol.availBytes > best.availBytes) {
+      best = { mount: vol.mount, availBytes: vol.availBytes };
+    }
+  }
+  return best;
+}
+
+interface NodeCacheMatchSummary {
+  hasCompleteMatch: boolean;
+  hasIncompleteMatch: boolean;
+}
+
+function matchTargetModelInNodeCache(
   nodeInv: NodeModelInventory,
   target: ModelFitTarget,
-): boolean {
+): NodeCacheMatchSummary {
   if (!Array.isArray(nodeInv.models) || nodeInv.models.length === 0) {
-    return false;
+    return { hasCompleteMatch: false, hasIncompleteMatch: false };
   }
   const targetModelRaw = target.modelId || target.displayName;
-  if (!targetModelRaw) return false;
+  if (!targetModelRaw) {
+    return { hasCompleteMatch: false, hasIncompleteMatch: false };
+  }
   const targetNorm = sanitizeModelDisplayName(targetModelRaw).toLowerCase();
+  const targetOrg = extractOrgNamespace(targetNorm);
   const targetFamily = canonicalizeModelFamilyKey(targetModelRaw);
   const targetQuant = target.quantization?.toLowerCase() ?? null;
 
-  return nodeInv.models.some((entry) => {
-    if (!entry.states.cached) return false;
+  let hasCompleteMatch = false;
+  let hasIncompleteMatch = false;
+
+  for (const entry of nodeInv.models) {
+    if (!entry.states.cached) continue;
     const entryModel = sanitizeModelDisplayName(entry.modelId).toLowerCase();
     const entryDisplay = sanitizeModelDisplayName(entry.displayName).toLowerCase();
-    if (entryModel === targetNorm || entryDisplay === targetNorm) return true;
 
-    if (entry.auxiliary) return false;
-    const entryFamily = canonicalizeModelFamilyKey(entry.modelId);
-    if (!entryFamily || entryFamily !== targetFamily) return false;
-    const entryQuant = entry.quantization?.toLowerCase() ?? null;
-    if (targetQuant && entryQuant && targetQuant !== entryQuant) return false;
-    return true;
-  });
+    let matched = false;
+    if (entryModel === targetNorm || entryDisplay === targetNorm) {
+      matched = true;
+    } else if (!entry.auxiliary) {
+      const entryOrg = extractOrgNamespace(entryModel);
+      const orgConflict = Boolean(targetOrg && entryOrg && targetOrg !== entryOrg);
+      const entryFamily = canonicalizeModelFamilyKey(entry.modelId);
+      const entryQuant = entry.quantization?.toLowerCase() ?? null;
+      const quantConflict = Boolean(targetQuant && entryQuant && targetQuant !== entryQuant);
+      if (!orgConflict && !quantConflict && entryFamily && entryFamily === targetFamily) {
+        matched = true;
+      }
+    }
+
+    if (matched) {
+      if (entry.complete === true) {
+        hasCompleteMatch = true;
+      } else {
+        hasIncompleteMatch = true;
+      }
+    }
+  }
+
+  return { hasCompleteMatch, hasIncompleteMatch };
 }
 
 /**
  * Honest Multi-Factor Fit evaluation per node.
  * Strictly separates:
- * 1. Local Disk Headroom (usable local avail bytes vs target + 10% headroom)
+ * 1. Local Disk Headroom (largest SINGLE eligible local filesystem vs target + 10% headroom — NEVER summed across drives)
  * 2. Estimated Memory Headroom (available RAM for unified memory or free VRAM)
- * 3. Cached Status (already cached vs not cached / scan disabled / unsupported)
+ * 3. Cached Status (requires complete artifact AND complete non-truncated scan for "Already cached")
  * Never outputs a "will run" verdict; KV cache, context length, and runtime
  * overhead are explicitly unknown and excluded.
  */
@@ -387,31 +450,37 @@ export function evaluateModelFitPerNode(
   }
 
   return storageNodes.map((node) => {
-    // 1. Local Disk Headroom
+    // 1. Local Disk Headroom — strictly largest SINGLE eligible local filesystem
     let disk: FitFactorResult;
-    if (
-      (node.storageState === 'ok' || node.storageState === 'partial') &&
-      typeof node.localAvailBytes === 'number' &&
-      Number.isFinite(node.localAvailBytes)
-    ) {
-      const avail = node.localAvailBytes;
-      if (avail >= requiredDiskBytes) {
-        disk = {
-          status: 'ok',
-          label: `${formatGiBCompact(avail)} free`,
-          detail: `Meets ${formatGiBCompact(requiredDiskBytes)} (+10% headroom)`,
-        };
-      } else if (avail >= targetBytes) {
-        disk = {
-          status: 'tight',
-          label: `Tight (${formatGiBCompact(avail)} free)`,
-          detail: `Below +10% headroom (${formatGiBCompact(requiredDiskBytes)})`,
-        };
+    if (node.storageState === 'ok' || node.storageState === 'partial') {
+      const largestVol = getLargestSingleLocalVolume(node);
+      if (largestVol !== null) {
+        const avail = largestVol.availBytes;
+        const mountNote = largestVol.mount ? `${largestVol.mount}: ` : '';
+        if (avail >= requiredDiskBytes) {
+          disk = {
+            status: 'ok',
+            label: `${formatGiBCompact(avail)} free`,
+            detail: `${mountNote}meets ${formatGiBCompact(requiredDiskBytes)} (+10% headroom)`,
+          };
+        } else if (avail >= targetBytes) {
+          disk = {
+            status: 'tight',
+            label: `Tight (${formatGiBCompact(avail)} free)`,
+            detail: `${mountNote}below +10% headroom (${formatGiBCompact(requiredDiskBytes)})`,
+          };
+        } else {
+          disk = {
+            status: 'insufficient',
+            label: `Short (${formatGiBCompact(avail)} free)`,
+            detail: `${mountNote}largest single local fs needs ${formatGiBCompact(requiredDiskBytes)} (+10% headroom)`,
+          };
+        }
       } else {
         disk = {
-          status: 'insufficient',
-          label: `Short (${formatGiBCompact(avail)} free)`,
-          detail: `Needs ${formatGiBCompact(requiredDiskBytes)} (+10% headroom)`,
+          status: 'unknown',
+          label: 'Unavailable',
+          detail: 'No single eligible local filesystem reported',
         };
       }
     } else if (node.storageState === 'unsupported') {
@@ -525,16 +594,30 @@ export function evaluateModelFitPerNode(
         detail: 'Initial cache scan has not completed yet',
       };
     } else if (target.modelId || target.displayName) {
-      const hit = doesNodeCacheContainTargetModel(inv, target);
-      if (hit) {
+      const match = matchTargetModelInNodeCache(inv, target);
+      const isCompleteTrustworthyScan = inv.status === 'ok' && !inv.truncated;
+
+      if (match.hasCompleteMatch && isCompleteTrustworthyScan) {
         cached = {
           status: 'cached',
           label: 'Already cached',
+          detail: 'Complete artifact present in local cache',
+        };
+      } else if (match.hasIncompleteMatch) {
+        cached = {
+          status: 'unknown',
+          label: 'Incomplete',
+          detail: isCompleteTrustworthyScan
+            ? 'Partial/incomplete artifact cached — download incomplete'
+            : 'Incomplete artifact on partial/truncated scan — not ready to load',
+        };
+      } else if (match.hasCompleteMatch) {
+        cached = {
+          status: 'unknown',
+          label: inv.truncated ? 'Unknown (truncated)' : 'Unknown (partial)',
           detail: inv.truncated
-            ? 'Matched (scan truncated)'
-            : inv.status === 'partial'
-              ? 'Matched (partial scan)'
-              : 'Present in local cache',
+            ? 'Match seen on truncated scan — completeness unverified'
+            : 'Match seen on partial scan — some roots were inaccessible',
         };
       } else if (inv.truncated) {
         cached = {

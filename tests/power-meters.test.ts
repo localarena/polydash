@@ -508,6 +508,35 @@ test("Meross LAN collector builds valid MD5 signature, parses Electricity & Elec
   });
   assert.equal(snapSecretErr.status, "offline");
   assert.equal(JSON.stringify(snapSecretErr).includes(secret), false);
+
+  // 7. Generic fetch TypeError surfaces symbolic err.cause.code without leaking host/secret
+  const snapCauseErr = await pollPowerMeter(meter, {
+    fetchImpl: async () => {
+      const cause = Object.assign(
+        new Error(`connect EHOSTUNREACH 192.0.2.46:80 ${secret}`),
+        { code: "EHOSTUNREACH" },
+      );
+      throw new TypeError("fetch failed", { cause });
+    },
+    retryDelayMs: 0,
+  });
+  assert.equal(snapCauseErr.status, "offline");
+  assert.equal(snapCauseErr.error, "fetch failed (EHOSTUNREACH)");
+  assert.equal(JSON.stringify(snapCauseErr).includes(secret), false);
+
+  // 8. Nested AggregateError cause extracts first symbolic error code safely
+  const snapAggErr = await pollPowerMeter(meter, {
+    fetchImpl: async () => {
+      const inner = Object.assign(new Error("connect ECONNREFUSED"), {
+        code: "ECONNREFUSED",
+      });
+      const agg = new AggregateError([inner], "all attempts failed");
+      throw new TypeError("fetch failed", { cause: agg });
+    },
+    retryDelayMs: 0,
+  });
+  assert.equal(snapAggErr.status, "offline");
+  assert.equal(snapAggErr.error, "fetch failed (ECONNREFUSED)");
 });
 
 test("Shelly Gen2, Tasmota, Home Assistant, and HTTP-JSON collectors parse readings and enforce security checks", async () => {

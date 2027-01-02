@@ -17,6 +17,7 @@ import {
   type HistoryPoint,
   type LivePricingState,
   type NodeConfig,
+  type NodeModelInventory,
   type NodeSnapshot,
   type PowerMeterConfig,
   type PowerMeterSnapshot,
@@ -46,6 +47,11 @@ import {
   LuceboxCollector,
 } from "../collectors/luceboxCollector.ts";
 import { MacCollector } from "../collectors/macCollector.ts";
+import {
+  ModelCacheScanner,
+  type ModelRefreshResult,
+  type ModelScanExecFn,
+} from "../collectors/modelCacheScanner.ts";
 import {
   computeMeterOverhead,
   pollPowerMeter,
@@ -390,6 +396,9 @@ export interface ClusterManagerOptions {
   calibrationFilePath?: string;
   achievementsFilePath?: string;
   pollPowerMeterFn?: (meter: PowerMeterConfig) => Promise<PowerMeterSnapshot>;
+  modelScanExecFn?: ModelScanExecFn;
+  modelScanIntervalMs?: number;
+  modelRefreshCooldownMs?: number;
 }
 
 export class ClusterManager {
@@ -410,6 +419,7 @@ export class ClusterManager {
   private comparisonStore: ComparisonStore;
   private calibrationStore: PowerCalibrationStore;
   private achievementStore: AchievementStore;
+  private modelCacheScanner: ModelCacheScanner;
   private healthEvaluator = new HealthEvaluator();
   private powerMeterHealth = new PowerMeterHealthTracker();
 
@@ -482,6 +492,11 @@ export class ClusterManager {
     this.achievementStore = new AchievementStore(
       achievementsFilePath ? { filePath: achievementsFilePath } : undefined,
     );
+    this.modelCacheScanner = new ModelCacheScanner({
+      execFn: options?.modelScanExecFn,
+      scanIntervalMs: options?.modelScanIntervalMs,
+      refreshCooldownMs: options?.modelRefreshCooldownMs,
+    });
     this.energyStore = new EnergyStore({
       ...(energyFilePath ? { filePath: energyFilePath } : {}),
       pollIntervalMs: configStore.getPollIntervalMs(),
@@ -688,6 +703,7 @@ export class ClusterManager {
       }
     }
     this.syncPowerMeters();
+    this.modelCacheScanner.syncNodes(allConfigNodes);
     // Reads show the saved config at once; clients and fleet history keep the broadcast cadence
     if (this.lastSnapshot !== null) {
       this.safePublishSnapshot(false);
@@ -1239,6 +1255,7 @@ export class ClusterManager {
     }
 
     this.pricingStore.start();
+    this.modelCacheScanner.start(() => this.getFreshOnlineNodeIds());
 
     const intervalMs = this.configStore.getPollIntervalMs();
     this.broadcastTimer = setInterval(() => {
@@ -1278,6 +1295,7 @@ export class ClusterManager {
       for (const resolve of waiters) resolve();
     }
     this.pricingStore.dispose();
+    this.modelCacheScanner.dispose();
     void this.historyStore.dispose();
     void this.tokenStore.dispose();
     void this.activityStore.dispose();
@@ -1294,6 +1312,7 @@ export class ClusterManager {
       this.broadcastTimer = null;
     }
     this.pricingStore.dispose();
+    this.modelCacheScanner.dispose();
     for (const entry of this.schedulers.values()) {
       if (entry.timer) {
         clearTimeout(entry.timer);
@@ -1398,6 +1417,44 @@ export class ClusterManager {
 
   getAchievementsReport(nowMs?: number): AchievementsReportResponse {
     return this.achievementStore.getReport(nowMs);
+  }
+
+  private getFreshOnlineNodeIds(nowMs = Date.now()): Set<string> {
+    const out = new Set<string>();
+    const snap = this.lastSnapshot;
+    if (!snap) return out;
+    const staleMs = Math.max(
+      NODE_STALE_MS,
+      getNodeStaleThresholdMs(snap.pollIntervalMs || 2500),
+    );
+    for (const node of snap.nodes) {
+      const obs = node.observedAt ?? node.lastSeenTs;
+      if (
+        node.status === "online" &&
+        !node.stale &&
+        !node.initializing &&
+        typeof obs === "number" &&
+        nowMs - obs <= staleMs
+      ) {
+        out.add(node.id);
+      }
+    }
+    return out;
+  }
+
+  getModelInventories(): Map<string, NodeModelInventory> {
+    return this.modelCacheScanner.getAllInventories();
+  }
+
+  refreshModelInventories(nowMs = Date.now()): ModelRefreshResult {
+    return this.modelCacheScanner.triggerManualRefresh({
+      onlineNodeIds: this.getFreshOnlineNodeIds(nowMs),
+      nowMs,
+    });
+  }
+
+  async scanNodeModelCachesNow(nodeId: string): Promise<NodeModelInventory | null> {
+    return this.modelCacheScanner.scanNodeNow(nodeId);
   }
 
   getTokenSummary(): TokenSummary {

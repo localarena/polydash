@@ -3,6 +3,7 @@ import type {
   AgentDiscoveryResponse,
   AgentEndpointSummary,
   AgentEndpointsResponse,
+  AgentModelState,
   AgentNodeAvailability,
   AgentNodeDetailResponse,
   AgentNodeEligibilityCheck,
@@ -19,11 +20,14 @@ import type {
   ClusterSnapshot,
   EngineBackend,
   EngineSnapshot,
+  ModelArtifactFormat,
   NodeConfig,
+  NodeModelInventory,
   NodeSnapshot,
   PlatformType,
   RdmaPort,
 } from "../../shared/types.ts";
+import { buildAgentModelsResponse } from "../../shared/modelInventory.ts";
 import { estimateFleetTokenCosts } from "../../shared/pricing.ts";
 import {
   classifyMount,
@@ -76,6 +80,22 @@ const VALID_PREFERS = new Set<AgentPlacementPrefer>([
   "storage",
   "gpu-headroom",
   "balanced",
+]);
+
+const VALID_MODEL_FORMATS = new Set<ModelArtifactFormat>([
+  "gguf",
+  "mlx",
+  "safetensors",
+  "ollama",
+  "pytorch",
+  "unknown",
+]);
+
+const VALID_MODEL_STATES = new Set<AgentModelState>([
+  "cached",
+  "catalog",
+  "loaded",
+  "active",
 ]);
 
 const PLACEMENT_ALLOWED_KEYS = new Set<string>([
@@ -2354,6 +2374,63 @@ function buildOpenApiSpec(
           },
         },
       },
+      "/api/agent/models": {
+        get: {
+          operationId: "listAgentModels",
+          summary:
+            "List unified opt-in on-disk cached models and live-served engine models across nodes",
+          parameters: [
+            {
+              name: "model",
+              in: "query",
+              schema: { type: "string" },
+              description:
+                "Case-insensitive substring match against modelId, displayName, and servedModel.",
+            },
+            {
+              name: "format",
+              in: "query",
+              schema: {
+                type: "string",
+                enum: ["gguf", "mlx", "safetensors", "ollama", "pytorch", "unknown"],
+              },
+              description: "Filter by model artifact format.",
+            },
+            {
+              name: "node",
+              in: "query",
+              schema: { type: "string" },
+              description: "Filter by node id, name (with/without .local), or sshHost.",
+            },
+            {
+              name: "state",
+              in: "query",
+              schema: {
+                type: "string",
+                enum: ["cached", "catalog", "loaded", "active"],
+              },
+              description:
+                "Filter by independent model state flag (cached on disk on opted-in nodes, in engine catalog, resident/loaded in memory, or actively generating).",
+            },
+          ],
+          responses: {
+            "200": {
+              description:
+                "Unified opt-in cached and live-served model inventory (never exposes raw paths or non-opted-in on-disk caches)",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/AgentModelsResponse" },
+                },
+              },
+            },
+            "400": {
+              description: "Invalid query parameter",
+              content: { "application/json": { schema: errorSchema } },
+            },
+            ...unauthorizedResponse,
+          },
+        },
+      },
     },
     components: {
       securitySchemes: {
@@ -2977,6 +3054,85 @@ function buildOpenApiSpec(
             },
           },
         },
+        AgentModelEntry: {
+          type: "object",
+          required: [
+            "nodeId",
+            "nodeName",
+            "platform",
+            "modelId",
+            "displayName",
+            "format",
+            "quantization",
+            "rootKind",
+            "rootLabel",
+            "logicalBytes",
+            "allocatedBytes",
+            "incompleteBytes",
+            "complete",
+            "auxiliary",
+            "backend",
+            "endpoint",
+            "states",
+          ],
+          properties: {
+            nodeId: { type: "string" },
+            nodeName: { type: "string" },
+            platform: { type: "string" },
+            modelId: { type: "string" },
+            displayName: { type: "string" },
+            servedModel: { type: ["string", "null"] },
+            format: {
+              type: "string",
+              enum: ["gguf", "mlx", "safetensors", "ollama", "pytorch", "unknown"],
+            },
+            quantization: { type: ["string", "null"] },
+            rootKind: {
+              type: ["string", "null"],
+              enum: ["hf-cache", "ollama", "lmstudio", "mlx-cache", "custom", null],
+            },
+            rootLabel: { type: ["string", "null"] },
+            logicalBytes: { type: ["integer", "null"] },
+            allocatedBytes: { type: ["integer", "null"] },
+            incompleteBytes: { type: ["integer", "null"] },
+            complete: { type: ["boolean", "null"] },
+            auxiliary: { type: "boolean" },
+            backend: { type: ["string", "null"] },
+            endpoint: { type: ["string", "null"] },
+            states: {
+              type: "object",
+              required: ["cached", "catalog", "loaded", "active"],
+              properties: {
+                cached: { type: "boolean" },
+                catalog: { type: "boolean" },
+                loaded: { type: "boolean" },
+                active: { type: "boolean" },
+              },
+            },
+          },
+        },
+        AgentModelsResponse: {
+          type: "object",
+          required: [
+            "generatedAt",
+            "count",
+            "scannedNodes",
+            "disabledNodes",
+            "unsupportedNodes",
+            "models",
+          ],
+          properties: {
+            generatedAt: { type: "integer" },
+            count: { type: "integer" },
+            scannedNodes: { type: "integer" },
+            disabledNodes: { type: "integer" },
+            unsupportedNodes: { type: "integer" },
+            models: {
+              type: "array",
+              items: { $ref: "#/components/schemas/AgentModelEntry" },
+            },
+          },
+        },
       },
     },
   };
@@ -2988,6 +3144,7 @@ function buildOpenApiSpec(
 
 export interface AgentClusterSource {
   getLastSnapshot(): ClusterSnapshot;
+  getModelInventories?(): ReadonlyMap<string, NodeModelInventory>;
 }
 
 export function createAgentApiRouter(
@@ -3142,6 +3299,13 @@ export function createAgentApiRouter(
             "activeOnly",
             "includeSidecars",
           ],
+        },
+        {
+          method: "GET",
+          path: "/api/agent/models",
+          description:
+            "Unified catalog of opt-in on-disk cached models and live-served engine models with independent cached/catalog/loaded/active states.",
+          queryParams: ["model", "format", "node", "state"],
         },
       ],
     };
@@ -3526,6 +3690,69 @@ export function createAgentApiRouter(
     }
   });
 
+  // 7. GET /api/agent/models — unified opt-in cached + live-served model inventory
+  router.get("/models", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const allowed = new Set(["model", "format", "node", "state"]);
+      const query = req.query as Record<string, unknown>;
+      const unknown = Object.keys(query).filter((k) => !allowed.has(k));
+      if (unknown.length > 0) {
+        throw new AgentApiValidationError(
+          `Unknown query parameter(s): ${unknown.join(", ")} (allowed: model, format, node, state)`,
+        );
+      }
+
+      const modelFilter = extractSingleQueryValue(query.model, "model");
+      const nodeFilter = extractSingleQueryValue(query.node, "node");
+      const rawFormat = extractSingleQueryValue(query.format, "format");
+      let formatFilter: ModelArtifactFormat | undefined;
+      if (rawFormat !== undefined) {
+        const lower = rawFormat.toLowerCase() as ModelArtifactFormat;
+        if (!VALID_MODEL_FORMATS.has(lower)) {
+          throw new AgentApiValidationError(
+            `Invalid format '${rawFormat}' (allowed: gguf, mlx, safetensors, ollama, pytorch, unknown)`,
+          );
+        }
+        formatFilter = lower;
+      }
+
+      const rawState = extractSingleQueryValue(query.state, "state");
+      let stateFilter: AgentModelState | undefined;
+      if (rawState !== undefined) {
+        const lower = rawState.toLowerCase() as AgentModelState;
+        if (!VALID_MODEL_STATES.has(lower)) {
+          throw new AgentApiValidationError(
+            `Invalid state '${rawState}' (allowed: cached, catalog, loaded, active)`,
+          );
+        }
+        stateFilter = lower;
+      }
+
+      const now = Date.now();
+      const snapshot = clusterManager.getLastSnapshot();
+      const configs = configStore.getNodes();
+      const inventories = clusterManager.getModelInventories
+        ? clusterManager.getModelInventories()
+        : new Map<string, NodeModelInventory>();
+
+      const payload = buildAgentModelsResponse(snapshot, inventories, configs, {
+        model: modelFilter,
+        format: formatFilter,
+        node: nodeFilter,
+        state: stateFilter,
+        nowMs: now,
+      });
+      res.json(payload);
+    } catch (err) {
+      if (err instanceof AgentApiValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+  });
+
   // Router-level JSON parse / body limit error handler
   router.use(
     (
@@ -3614,6 +3841,7 @@ ${authLine}
 - \`GET ${baseUrl}/api/agent/nodes/:id\`: Single node lookup (matches \`id\`, \`name\` with/without \`.local\`, or \`sshHost\`, case-insensitive; returns \`409\` on ambiguous case-folded IDs or aliases) + optional requirement check (\`minAvailableMemoryGiB\`, \`minAvailableStorageGiB\`, \`mount\`, \`requireFree\`, \`maxGpuUtilPct\`, \`maxActiveRequests\`, \`requireDocker\`, \`requireRdma\`)
 - \`GET ${baseUrl}/api/agent/placement\` & \`POST ${baseUrl}/api/agent/placement\`: Workload placement solver for single nodes or multi-node connected RoCEv2 / TB5 RDMA peer groups (\`minNodes\`, \`requireRdma\`, \`requireDocker\`, \`minAvailableMemoryGiB\`, \`minAvailableStorageGiB\`, \`mount\`, \`requireFree\`, \`maxGpuUtilPct\`, \`maxActiveRequests\`, \`platform\`, \`exclude\`, \`prefer\`)
 - \`GET ${baseUrl}/api/agent/endpoints\`: Live inference endpoint catalog; filters: \`model\`, \`backend\`, \`node\`, \`reachableOnly\`, \`activeOnly\`, \`includeSidecars\`
+- \`GET ${baseUrl}/api/agent/models\`: Unified opt-in on-disk cached and live-served model inventory (independent \`cached\`/\`catalog\`/\`loaded\`/\`active\` flags); filters: \`model\`, \`format\`, \`node\`, \`state\`
 
 ## Quick Examples
 
@@ -3622,6 +3850,7 @@ ${authLine}
 - Placement (>=100 GiB RAM, >=500 GiB disk, Docker): \`curl -s${authHeaderExample} '${baseUrl}/api/agent/placement?minAvailableMemoryGiB=100&minAvailableStorageGiB=500&requireDocker=true'\`
 - 2-node RDMA pair: \`curl -s${authHeaderExample} '${baseUrl}/api/agent/placement?minNodes=2&requireRdma=true'\`
 - Reachable model endpoints: \`curl -s${authHeaderExample} '${baseUrl}/api/agent/endpoints?reachableOnly=true'\`
+- Cached & loaded models: \`curl -s${authHeaderExample} '${baseUrl}/api/agent/models?state=cached'\`
 `;
 }
 
@@ -3898,7 +4127,17 @@ Returns live inference endpoints across the lab.
 }
 \`\`\`
 
-### 6. \`GET /api/agent/openapi.json\`
+### 6. \`GET /api/agent/models\`
+
+Returns a unified catalog of on-disk cached models (strictly from nodes opted in via \`scanModelCaches: true\`) and live-served engine models with 4 independent boolean state flags (\`cached\`, \`catalog\`, \`loaded\`, \`active\`). Raw home directories and configured filesystem paths are never exposed (only safe logical \`rootLabel\` identifiers such as \`hf-cache\`, \`ollama\`, \`lmstudio\`, \`mlx-cache\`, \`custom-1\`).
+
+**Query parameters (all optional):**
+- \`model\`: case-insensitive substring match against \`modelId\`, \`displayName\`, and \`servedModel\`
+- \`format\`: \`gguf\` | \`mlx\` | \`safetensors\` | \`ollama\` | \`pytorch\` | \`unknown\`
+- \`node\`: match by node \`id\`, \`name\` (with/without \`.local\`), or \`sshHost\`
+- \`state\`: \`cached\` | \`catalog\` | \`loaded\` | \`active\`
+
+### 7. \`GET /api/agent/openapi.json\`
 
 Returns the complete OpenAPI 3.1.0 JSON specification for all \`/api/agent/*\` routes.
 
@@ -3968,6 +4207,11 @@ curl -s${authFlag} '${baseUrl}/api/agent/endpoints?reachableOnly=true' \\
 curl -s${authFlag} '${baseUrl}/api/agent/endpoints?model=qwen&reachableOnly=true' | jq .
 \`\`\`
 
+### Query opt-in cached and live-served models
+\`\`\`bash
+curl -s${authFlag} '${baseUrl}/api/agent/models?state=cached' | jq '.models[] | {nodeId, displayName, format, quantization, rootLabel, states}'
+\`\`\`
+
 ### Fetch single-node time-series history (2h or 24h)
 \`\`\`bash
 curl -s${authFlag} '${baseUrl}/api/nodes/spark-1/history?range=2h' | jq '{nodeId, range, count: (.points | length)}'
@@ -4016,6 +4260,9 @@ curl -s${authFlag} -X POST '${baseUrl}/api/agent/placement' -H 'Content-Type: ap
 
 # Live network-reachable inference endpoints across 22 backends (including lucebox)
 curl -s${authFlag} '${baseUrl}/api/agent/endpoints?reachableOnly=true' | jq '.endpoints[] | {nodeId, backend, model, endpoint, slotsAvailable}'
+
+# Unified opt-in on-disk cached + live-served models across nodes
+curl -s${authFlag} '${baseUrl}/api/agent/models?state=cached' | jq '.models[] | {nodeId, displayName, format, quantization, rootLabel, states}'
 \`\`\`
 
 ## Discovery & Full Reference
@@ -4092,6 +4339,7 @@ export function createAgentDiscoveryRouter(
         "docker-readiness",
         "rdma-topology-placement",
         "inference-endpoint-discovery",
+        "opt-in-model-library",
       ],
       docs: {
         llmsTxt: `${baseUrl}/llms.txt`,
@@ -4143,6 +4391,13 @@ export function createAgentDiscoveryRouter(
           path: "/api/agent/endpoints",
           url: `${baseUrl}/api/agent/endpoints`,
           description: "Live inference endpoint catalog across all nodes.",
+        },
+        {
+          method: "GET",
+          path: "/api/agent/models",
+          url: `${baseUrl}/api/agent/models`,
+          description:
+            "Unified catalog of opt-in on-disk cached models and live-served engine models.",
         },
       ],
     });

@@ -45,6 +45,10 @@ export interface NodeConfig {
   apiKey?: string;
   hasApiKey?: boolean;
   sleepTolerant?: boolean;
+  /** Strictly opt-in on-disk model cache scanning (defaults to false/omitted). */
+  scanModelCaches?: boolean;
+  /** Optional validated absolute local directories to scan when scanModelCaches is true (max 16). */
+  modelDirs?: string[];
   enabled: boolean;
   order: number;
   tags?: string[];
@@ -2233,4 +2237,145 @@ export interface StorageOverviewResponse {
   networkShares: DetectedNetworkShareSummary[];
   /** Fleet-level network aggregate across multiple shares; `null` when >1 share exists or pool identity is ambiguous. */
   networkAggregateBytes: StorageCapacityBytesSummary | null;
+  /** Opt-in on-disk model library and duplicate candidate summary across matching nodes. */
+  modelInventory?: ModelInventoryOverview;
+}
+
+// ---------------------------------------------------------------------------
+// Opt-In On-Disk Model Library & Duplicate Candidates (PR 2)
+// ---------------------------------------------------------------------------
+
+export type ModelArtifactFormat =
+  | "gguf"
+  | "mlx"
+  | "safetensors"
+  | "ollama"
+  | "pytorch"
+  | "unknown";
+
+export type ModelCacheRootKind =
+  | "hf-cache"
+  | "ollama"
+  | "lmstudio"
+  | "mlx-cache"
+  | "custom";
+
+export interface ModelEntryStates {
+  cached: boolean;
+  catalog: boolean;
+  loaded: boolean;
+  active: boolean;
+}
+
+export interface ModelInventoryEntry {
+  id: string;
+  modelId: string;
+  displayName: string;
+  format: ModelArtifactFormat;
+  quantization: string | null;
+  rootKind: ModelCacheRootKind;
+  rootLabel: string;
+  logicalBytes: number;
+  allocatedBytes: number | null;
+  incompleteBytes: number;
+  complete: boolean;
+  auxiliary: boolean;
+  contentDigest: string | null;
+  revision: string | null;
+  shardCount: number | null;
+  states: ModelEntryStates;
+}
+
+export type NodeModelInventoryStatus =
+  | "ok"
+  | "partial"
+  | "truncated"
+  | "disabled"
+  | "unsupported"
+  | "offline"
+  | "error";
+
+export interface NodeModelInventory {
+  nodeId: string;
+  nodeName: string;
+  platform: PlatformType;
+  status: NodeModelInventoryStatus;
+  scannedAt: number | null;
+  truncated: boolean;
+  rootsScanned: number;
+  rootsSkippedUnsafe: number;
+  totalLogicalBytes: number | null;
+  totalAllocatedBytes: number | null;
+  incompleteBytes: number;
+  /** Populated ONLY on complete, non-truncated Ollama scans (`status === "ok" && !truncated`). */
+  orphanBlobCandidateBytes: number | null;
+  models: ModelInventoryEntry[] | null;
+}
+
+export type DuplicateConfidence = "verified" | "probable" | "possible";
+
+export interface DuplicateCandidateCopy {
+  nodeId: string;
+  nodeName: string;
+  rootLabel: string;
+  logicalBytes: number;
+  allocatedBytes: number | null;
+  states: ModelEntryStates;
+}
+
+export interface DuplicateCandidateGroup {
+  id: string;
+  canonicalModel: string;
+  format: ModelArtifactFormat;
+  quantization: string | null;
+  confidence: DuplicateConfidence;
+  evidence: string;
+  copies: DuplicateCandidateCopy[];
+  copyCount: number;
+  totalLogicalBytes: number;
+  excessLogicalBytes: number;
+}
+
+export interface ModelInventoryOverview {
+  enabledNodes: number;
+  scannedNodes: number;
+  disabledNodes: number;
+  unsupportedNodes: number;
+  totalLogicalBytes: number;
+  totalAllocatedBytes: number | null;
+  totalIncompleteBytes: number;
+  duplicateCandidates: DuplicateCandidateGroup[];
+  nodes: NodeModelInventory[];
+}
+
+export type AgentModelState = "cached" | "catalog" | "loaded" | "active";
+
+export interface AgentModelEntry {
+  nodeId: string;
+  nodeName: string;
+  platform: PlatformType;
+  modelId: string;
+  displayName: string;
+  servedModel?: string | null;
+  format: ModelArtifactFormat;
+  quantization: string | null;
+  rootKind: ModelCacheRootKind | null;
+  rootLabel: string | null;
+  logicalBytes: number | null;
+  allocatedBytes: number | null;
+  incompleteBytes: number | null;
+  complete: boolean | null;
+  auxiliary: boolean;
+  backend: EngineBackend | null;
+  endpoint: string | null;
+  states: ModelEntryStates;
+}
+
+export interface AgentModelsResponse {
+  generatedAt: number;
+  count: number;
+  scannedNodes: number;
+  disabledNodes: number;
+  unsupportedNodes: number;
+  models: AgentModelEntry[];
 }

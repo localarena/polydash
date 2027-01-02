@@ -104,6 +104,8 @@ const ALLOWED_NODE_KEYS = new Set<string>([
   "webUiPort",
   "apiKey",
   "sleepTolerant",
+  "scanModelCaches",
+  "modelDirs",
   "enabled",
   "order",
   "tags",
@@ -118,6 +120,9 @@ const SAFE_NODE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const SAFE_SSH_HOSTNAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/;
 const SAFE_SSH_USER_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const UNSAFE_MODEL_DIR_CHARS_RE = /[\x00-\x1f\x7f`$;|&<>'"\\]/;
+const MAX_MODEL_DIRS_PER_NODE = 16;
+const MAX_MODEL_DIR_LENGTH = 256;
 
 export class ConfigValidationError extends Error {
   constructor(message: string) {
@@ -415,6 +420,59 @@ function validateOptionalTags(val: unknown): string[] | undefined {
   return result;
 }
 
+function validateOptionalModelDirs(val: unknown): string[] | undefined {
+  if (val === undefined || val === null) return undefined;
+  if (!Array.isArray(val)) {
+    throw new ConfigValidationError(
+      "modelDirs must be an array of absolute directory paths",
+    );
+  }
+  if (val.length > MAX_MODEL_DIRS_PER_NODE) {
+    throw new ConfigValidationError(
+      `modelDirs cannot exceed ${MAX_MODEL_DIRS_PER_NODE} paths`,
+    );
+  }
+  const result: string[] = [];
+  for (const item of val) {
+    if (typeof item !== "string") {
+      throw new ConfigValidationError("Each modelDirs entry must be a string");
+    }
+    if (UNSAFE_MODEL_DIR_CHARS_RE.test(item)) {
+      throw new ConfigValidationError(
+        "Invalid modelDirs entry: contains control characters or disallowed shell metacharacters",
+      );
+    }
+    const trimmed = item.trim();
+    if (!trimmed) {
+      throw new ConfigValidationError(
+        "Invalid modelDirs entry: path must not be empty or whitespace-only",
+      );
+    }
+    if (trimmed.length > MAX_MODEL_DIR_LENGTH) {
+      throw new ConfigValidationError(
+        `Invalid modelDirs entry: path cannot exceed ${MAX_MODEL_DIR_LENGTH} characters`,
+      );
+    }
+    if (!trimmed.startsWith("/")) {
+      throw new ConfigValidationError(
+        "Invalid modelDirs entry: must be an absolute path starting with '/'",
+      );
+    }
+    const segments = trimmed.split("/");
+    if (trimmed.includes("..") || segments.includes("..")) {
+      throw new ConfigValidationError(
+        "Invalid modelDirs entry: path traversal ('..') is forbidden",
+      );
+    }
+    const normalized =
+      trimmed.length > 1 ? trimmed.replace(/\/+$/, "") || "/" : trimmed;
+    if (!result.includes(normalized)) {
+      result.push(normalized);
+    }
+  }
+  return result.length > 0 ? result : undefined;
+}
+
 function assertAllowedKeys(
   raw: Record<string, unknown>,
   strictUnknownKeys: boolean,
@@ -611,6 +669,17 @@ export function validateNodeConfig(
   }
   const sleepTolerant = raw.sleepTolerant === true ? true : undefined;
 
+  if (
+    raw.scanModelCaches !== undefined &&
+    raw.scanModelCaches !== null &&
+    typeof raw.scanModelCaches !== "boolean"
+  ) {
+    throw new ConfigValidationError("scanModelCaches must be a boolean");
+  }
+  const scanModelCaches = raw.scanModelCaches === true ? true : undefined;
+
+  const modelDirs = validateOptionalModelDirs(raw.modelDirs);
+
   if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
     throw new ConfigValidationError("enabled must be a boolean");
   }
@@ -666,6 +735,8 @@ export function validateNodeConfig(
   if (webUiPort !== undefined) node.webUiPort = webUiPort;
   if (apiKey !== undefined) node.apiKey = apiKey;
   if (sleepTolerant === true) node.sleepTolerant = true;
+  if (scanModelCaches === true) node.scanModelCaches = true;
+  if (modelDirs !== undefined) node.modelDirs = modelDirs;
 
   const tags = validateOptionalTags(raw.tags);
   if (tags !== undefined) node.tags = tags;
@@ -1472,6 +1543,8 @@ export class ConfigStore {
       webUiPort: current.webUiPort,
       apiKey: current.apiKey,
       sleepTolerant: current.sleepTolerant,
+      scanModelCaches: current.scanModelCaches,
+      modelDirs: current.modelDirs,
       enabled: current.enabled,
       order: current.order,
       tags: current.tags,

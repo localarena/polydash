@@ -14,6 +14,10 @@ import {
   type PerModelTokenUsage,
 } from "../../shared/types.ts";
 import {
+  isAuxiliaryGgufBasename,
+  normalizeGgufFilename,
+} from "../../shared/gguf.ts";
+import {
   classifyDestinationHost,
   isLoopbackHost,
   isPlainObject,
@@ -2184,16 +2188,6 @@ function isGenericKaiLlmModelId(id: string | null | undefined): boolean {
   return typeof id === "string" && id.trim().toLowerCase() === "kaillm";
 }
 
-function normalizeGgufFilename(rawPath: string): string | null {
-  const cleaned = stripOuterQuotes(rawPath.trim());
-  if (!cleaned || !/\.gguf$/i.test(cleaned)) return null;
-  const base = cleaned.split(/[\\/]/).pop() ?? "";
-  const withoutExt = base.replace(/\.gguf$/i, "");
-  const withoutShard = withoutExt.replace(/[-.]\d{3,6}-of-\d{3,6}$/i, "");
-  const result = withoutShard.trim();
-  return result.length > 0 ? result : null;
-}
-
 /**
  * Extract a clean human-readable model name from a `.gguf` argument in a
  * verified `kaillm serve` / `vllm` command line, stripping directory paths,
@@ -2316,13 +2310,6 @@ const TUNDRA_PRIMARY_MODEL_FLAGS = new Set([
   "-m",
   "--model-path",
 ]);
-
-function isAuxiliaryGgufBasename(name: string): boolean {
-  const lower = name.trim().toLowerCase();
-  return /^(?:mmproj|draft|dflash|cvec|steering|control[-_]?vector|tokenizer|lora|adapter)(?:$|[-_.0-9])/i.test(
-    lower,
-  );
-}
 
 /**
  * Extract a clean human-readable model name from an explicit primary model

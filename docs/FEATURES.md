@@ -165,7 +165,8 @@ All routes are client-side routed in `web/src/lib/router.tsx` (preserving `?vend
 | `GET /api/energy` | Read | Bounded UTC energy consumption, coverage, meter/node/vendor drill-downs, and aligned historical AI economics (`?period=today\|yesterday\|7d\|30d\|month\|custom&from=&to=&vendor=`) |
 | `GET /api/comparisons` | Read | Bounded UTC passive inference performance cohorts, matched engine-version pair suggestions, and capacity/truncation metadata (`?period=today\|7d\|30d\|90d\|custom&from=&to=&vendor=&model=&engine=&minSamples=`; `Cache-Control: no-store`) |
 | `GET /api/achievements` | Read | Cluster-wide 80-badge achievements report (10 per category) with derived XP/rank/tier counts, lifetime & peak stats, and per-badge `currentValue`/`bestValue` progress (`Cache-Control: no-store`) |
-| `GET /api/storage` | Read | Live derived local-first cluster storage overview (conservatively deduplicated local capacity, tightest mount headroom, live disk I/O, honest unsupported/offline/stale states, and optional detected network shares; `?vendor=all\|nvidia\|apple\|amd`, `Cache-Control: no-store`) |
+| `GET /api/storage` | Read | Live derived local-first cluster storage overview (conservatively deduplicated local capacity, tightest mount headroom, live disk I/O, honest unsupported/offline/stale states, optional detected network shares, and opt-in on-disk model library & duplicate candidates from `server/collectors/modelCacheScanner.ts`, `shared/gguf.ts`, and `shared/modelInventory.ts`; `?vendor=all\|nvidia\|apple\|amd`, `Cache-Control: no-store`) |
+| `POST /api/storage/refresh` | Admin | Rate-limited (10s cooldown) single-flight rescan trigger for opted-in (`scanModelCaches: true`) online nodes (`Cache-Control: no-store`) |
 | `GET /api/pricing` | Read | Current OpenRouter/snapshot pricing state and rate map |
 | `POST /api/pricing/refresh` | Admin | Trigger an immediate OpenRouter pricing refresh |
 | `GET /api/config` | Admin | Redacted node & power-meter configuration (`hasApiKey`/`hasSecret` booleans only) |
@@ -192,6 +193,7 @@ All routes are client-side routed in `web/src/lib/router.tsx` (preserving `?vend
 | `GET /api/agent/nodes/:id` | Single-node lookup (exact ID or unambiguous alias) with optional inline eligibility check |
 | `GET /api/agent/placement` & `POST /api/agent/placement` | Single-node and multi-node confirmed RDMA peer-group placement solver (`minAvailableMemoryGiB`, `minAvailableStorageGiB`, `requireFree`, `requireDocker`, `requireRdma`, `minNodes`, `prefer`) |
 | `GET /api/agent/endpoints` | Live inference endpoint catalog (`?reachableOnly=true`, `?model=`, `?backend=`, `?node=`, `?activeOnly=true`) |
+| `GET /api/agent/models` | Unified opt-in on-disk cached and live-served model catalog (`?model=`, `?format=`, `?node=`, `?state=cached\|catalog\|loaded\|active`; never exposes raw paths or non-opted-in on-disk caches) |
 | `GET /llms.txt` | Concise `llmstxt.org` discovery index |
 | `GET /llms-full.txt` | Self-contained API reference with schemas and `curl` recipes |
 | `GET /AGENTS.md` | Runtime operational manual for lab agents (strictly runtime-only) |
@@ -214,6 +216,7 @@ All routes are client-side routed in `web/src/lib/router.tsx` (preserving `?vend
 | `POLYDASH_TRUST_PROXY` | _(unset)_ | Trust `X-Forwarded-Proto: https` behind a non-loopback TLS reverse proxy for `Secure` cookies | `server/index.ts` |
 | `POLYDASH_DEMO` | _(unset)_ | Launch synthetic 6-node demo fleet without SSH or external network access | `server/index.ts`, `server/store/pricingStore.ts` |
 | `POLYDASH_OPENROUTER_PRICING` | `1` (enabled) | Toggle live 12h OpenRouter pricing sync (`0` for air-gapped environments) | `server/store/pricingStore.ts` |
+| `POLYDASH_MODEL_SCAN_INTERVAL_MS` | `300000` (5m) | Background cadence (clamped 2m–15m) for strictly opt-in (`scanModelCaches: true`) on-disk model cache scans | `server/collectors/modelCacheScanner.ts` |
 
 **Core security controls:** origin-scoped secret persistence (`0600` atomic writes + `0700` new config dirs in `server/config.ts`), strict `Origin`/CSRF checks, session-bound single-use WS tickets with instant logout/rotation/expiry revocation, wildcard/path-traversal/prototype-pollution validation, `redirect: "error"` on outbound probes, and strict `reachableOnly=true` gating.
 

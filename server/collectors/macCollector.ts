@@ -1134,17 +1134,9 @@ function isLikelyJsonStart(line: string, openIdx: number): boolean {
   if (openCh === "{") {
     return nextCh === '"' || nextCh === "}";
   }
-  return (
-    nextCh === "{" ||
-    nextCh === "[" ||
-    nextCh === '"' ||
-    nextCh === "]" ||
-    nextCh === "-" ||
-    (nextCh >= "0" && nextCh <= "9") ||
-    nextCh === "t" ||
-    nextCh === "f" ||
-    nextCh === "n"
-  );
+  // `unwrapMactopParsed` only accepts JSON objects or arrays of JSON objects,
+  // so `[` followed by digits/words (e.g. `[2027-01-02 ...`) is never a valid frame.
+  return nextCh === "{";
 }
 
 /**
@@ -1285,14 +1277,11 @@ export class MactopStreamParser {
 
     // If inside an active multi-line JSON frame, feed into it first
     if (this.frameOpenCh !== null) {
-      // Fast recovery if an earlier unclosed `{...` line was truncated and a
-      // fresh standalone NDJSON object arrives on the next line.
+      // Fast recovery if an earlier frame was truncated (including mid-string or
+      // inside a `[` block) and a complete standalone NDJSON sample arrives.
       if (
-        this.frameOpenCh === "{" &&
-        !this.frameInString &&
-        line.startsWith("{") &&
-        line.endsWith("}") &&
-        isLikelyJsonStart(line, 0)
+        (line.startsWith("{") && line.endsWith("}")) ||
+        (line.startsWith("[") && line.endsWith("]"))
       ) {
         if (this.tryParseFrame(line, out)) {
           this.resetFrame();
@@ -1340,6 +1329,13 @@ export class MactopStreamParser {
           if (rest) {
             this.scanFreshLine(rest, out);
           }
+          return;
+        }
+
+        if (this.frameInString) {
+          // Valid JSON strings cannot contain raw unescaped newlines; reset
+          // immediately so a mid-string truncation never wedges subsequent frames.
+          this.resetFrame();
           return;
         }
 
@@ -1412,13 +1408,18 @@ export class MactopStreamParser {
         this.tryParseFrame(line.slice(i, endIdx + 1), out);
         i = endIdx + 1;
       } else {
+        // Valid JSON strings cannot contain raw unescaped newlines; do not enter
+        // a multi-line frame on a mid-string truncated line.
+        if (inString) {
+          return;
+        }
         const partial = line.slice(i);
         const partialBytes = Buffer.byteLength(partial, "utf8");
         if (partialBytes <= this.maxBufferBytes) {
           this.frameOpenCh = openCh;
           this.frameDepth = depth;
-          this.frameInString = inString;
-          this.frameEscaped = escaped;
+          this.frameInString = false;
+          this.frameEscaped = false;
           this.frameBuf = partial;
           this.frameBytes = partialBytes;
         }

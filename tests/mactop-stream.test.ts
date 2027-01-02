@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { EngineProbe } from "../server/collectors/engineProbe.ts";
 import {
   MACTOP_MISSING_BACKOFF_MS,
@@ -16,6 +20,7 @@ import {
   buildLocalMactopStreamScript,
   buildRemoteMactopStreamScript,
   buildSshMactopStreamArgs,
+  spawnLocalMactopStream,
   spawnSshMactopStream,
   type MactopStreamCallbacks,
   type MactopStreamExitInfo,
@@ -204,10 +209,11 @@ test("MactopStreamParser handles partial chunks, multi-byte UTF-8, multiple line
 test("MactopStreamParser recovers cleanly from warnings, malformed JSON, truncated frames, and oversized lines", () => {
   const parser = new MactopStreamParser(2048);
 
-  // Stray warnings + malformed lines do not wedge parser
+  // Stray warnings (including timestamped `[2027-...` unclosed brackets) + malformed lines do not wedge parser
   const noisy = [
     "[WARN] IOReport channel temporarily busy",
     "[ERROR: unclosed bracket warning",
+    "[2027-01-02 unclosed timestamped warning",
     "{not valid json}",
     '{"broken": }',
     makeSampleJson(19.5, 12),
@@ -216,6 +222,18 @@ test("MactopStreamParser recovers cleanly from warnings, malformed JSON, truncat
   const res1 = parser.push(noisy);
   assert.equal(res1.length, 1);
   assert.equal(res1[0].soc_metrics?.gpu_power, 19.5);
+
+  // Mid-string truncated JSON line recovers immediately on next valid NDJSON object AND pretty-printed object
+  const midStringTrunc = `{"system_info":{"name":"Apple M4\n${makeSampleJson(22.5, 15)}\n`;
+  const resMid = parser.push(midStringTrunc);
+  assert.equal(resMid.length, 1);
+  assert.equal(resMid[0].soc_metrics?.gpu_power, 22.5);
+
+  // Unclosed `[` followed by array-wrapped sample recovers immediately
+  const unclosedArr = `[\n[${makeSampleJson(24.5, 16)}]\n`;
+  const resArr = parser.push(unclosedArr);
+  assert.equal(resArr.length, 1);
+  assert.equal(resArr[0].soc_metrics?.gpu_power, 24.5);
 
   // Truncated unclosed `{` followed by a fresh valid NDJSON object recovers immediately
   const truncated = `{"soc_metrics": {"gpu_power": 1\n${makeSampleJson(28.4, 18)}\n`;
@@ -621,8 +639,11 @@ test("SSH and local mactop stream command builders enforce safe options, stdin-E
 
   const remoteScript = buildRemoteMactopStreamScript(2_000);
   assert.match(remoteScript, /exit 127/);
-  assert.match(remoteScript, /--headless --count 0 -i 2000 <\/dev\/null 2>\/dev\/null &/);
+  assert.match(remoteScript, /exec 3<&0 <\/dev\/null/);
+  assert.match(remoteScript, /--headless --count 0 -i 2000 <\/dev\/null 3<&- 2>\/dev\/null &/);
   assert.match(remoteScript, /while IFS= read -r _;/);
+  assert.match(remoteScript, /<&3 3<&- >\/dev\/null 2>&1 &/);
+  assert.match(remoteScript, /exec 3<&-/);
   assert.match(remoteScript, /kill -TERM "\$mpid"/);
   assert.match(remoteScript, /kill -KILL "\$mpid"/);
   assert.match(remoteScript, /trap /);
@@ -679,4 +700,169 @@ test("spawnSshMactopStream reports invalid target asynchronously via onExit with
   });
   assert.equal(exitInfo.code, 1);
   assert.match(exitInfo.errorMessage ?? "", /Invalid SSH host/);
+});
+
+test("remote watchdog script stays alive with open stdin, kills stub on stdin EOF without orphans, exits 127 when absent, and cleans up exit listeners", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "polydash-mactop-stub-"));
+  const pidFile = path.join(tmpDir, "stub.pid");
+  const stubPath = path.join(tmpDir, "mactop");
+
+  // Tiny POSIX shell stub masquerading as `mactop` (zero real mactop/SSH)
+  const stubScript = [
+    "#!/bin/sh",
+    `printf '%s\\n' "$$" > "${pidFile}"`,
+    "i=1",
+    'while [ "$i" -le 50 ]; do',
+    '  printf \'{"cpu_usage":%d,"soc_metrics":{"gpu_power":%d}}\\n\' "$i" "$i"',
+    "  i=$((i + 1))",
+    "  sleep 0.05",
+    "done",
+  ].join("\n");
+  fs.writeFileSync(stubPath, stubScript, { mode: 0o755 });
+
+  try {
+    // (a) & (b): Remote watchdog script with open stdin emits multiple lines, then exits cleanly on stdin EOF with zero orphan
+    const remoteScript = buildRemoteMactopStreamScript(2_000);
+    const child = spawn("/bin/sh", ["-c", remoteScript], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, PATH: `${tmpDir}:/usr/bin:/bin`, HOME: tmpDir },
+    });
+
+    const parser = new MactopStreamParser();
+    const received: number[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`Timed out waiting for >=3 samples from stub (got ${received.length})`));
+      }, 4_000);
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        for (const s of parser.push(chunk)) {
+          if (typeof s.cpu_usage === "number") {
+            received.push(s.cpu_usage);
+          }
+        }
+        if (received.length >= 3) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      child.on("exit", (code, sig) => {
+        if (received.length < 3) {
+          clearTimeout(timeout);
+          reject(new Error(`Remote script exited prematurely (code=${code}, sig=${sig}) after ${received.length} samples`));
+        }
+      });
+    });
+
+    assert.ok(received.length >= 3, "remote watchdog must keep stub alive across multiple samples while stdin is open");
+    const stubPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.ok(Number.isInteger(stubPid) && stubPid > 0);
+
+    // Close stdin (simulating SSH disconnect / local stop) -> watchdog must terminate stub & shell promptly
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("Remote script did not exit after stdin EOF"));
+      }, 4_000);
+      child.on("close", (code, signal) => {
+        clearTimeout(timeout);
+        resolve({ code, signal });
+      });
+    });
+    child.stdin.end();
+    await closed;
+
+    // Verify zero orphan stub process remains alive
+    let stubAlive = false;
+    try {
+      process.kill(stubPid, 0);
+      stubAlive = true;
+    } catch (err) {
+      assert.equal((err as NodeJS.ErrnoException).code, "ESRCH");
+    }
+    assert.equal(stubAlive, false, "closing stdin must kill remote mactop stub with zero orphans");
+
+    // (c): Absent mactop exits 127 (strip Homebrew paths in test copy so host installs never run real mactop)
+    const absentScript = remoteScript.replace(
+      /^export PATH=.*$/m,
+      `export PATH="/usr/bin:/bin"`,
+    );
+    const absentCode = await new Promise<number | null>((resolve, reject) => {
+      const c = spawn("/bin/sh", ["-c", absentScript], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { PATH: "/usr/bin:/bin", HOME: tmpDir },
+      });
+      const timeout = setTimeout(() => {
+        c.kill("SIGKILL");
+        reject(new Error("Absent mactop test timed out"));
+      }, 3_000);
+      c.on("close", (code) => {
+        clearTimeout(timeout);
+        resolve(code);
+      });
+    });
+    assert.equal(absentCode, 127, "absent mactop must exit 127");
+
+    // (d): spawnLocalMactopStream cleans up child process and process.listenerCount('exit') returns to baseline
+    const baselineExitListeners = process.listenerCount("exit");
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${tmpDir}:/usr/bin:/bin`;
+    const localSamples: number[] = [];
+    const localParser = new MactopStreamParser();
+    let resolveReady!: () => void;
+    let rejectReady!: (err: Error) => void;
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    const localTimeout = setTimeout(
+      () => rejectReady(new Error("Local stub stream timed out")),
+      4_000,
+    );
+    const localHandle = spawnLocalMactopStream({
+      onStdout: (chunk) => {
+        for (const s of localParser.push(chunk)) {
+          if (typeof s.cpu_usage === "number") localSamples.push(s.cpu_usage);
+        }
+        if (localSamples.length >= 2) {
+          clearTimeout(localTimeout);
+          resolveReady();
+        }
+      },
+      onExit: () => {
+        if (localSamples.length < 2) {
+          clearTimeout(localTimeout);
+          rejectReady(new Error("Local stub stream exited before emitting 2 samples"));
+        }
+      },
+    });
+    try {
+      assert.equal(
+        process.listenerCount("exit"),
+        baselineExitListeners + 1,
+        "active stream registers single shared exit hook",
+      );
+      await readyPromise;
+      assert.ok(localSamples.length >= 2);
+      localHandle.stop();
+
+      // Wait briefly for child close to unregister the exit hook
+      const deadline = Date.now() + 2_000;
+      while (process.listenerCount("exit") > baselineExitListeners && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(
+        process.listenerCount("exit"),
+        baselineExitListeners,
+        "process exit listener count must return to baseline after stream stop",
+      );
+    } finally {
+      clearTimeout(localTimeout);
+      localHandle.stop();
+      process.env.PATH = prevPath;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

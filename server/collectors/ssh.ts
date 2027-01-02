@@ -1504,7 +1504,7 @@ export class HostBackoff {
 export { HostBackoff as SshBackoff };
 
 const MACTOP_STREAM_PATH_PREFIX =
-  'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"';
+  'export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"';
 
 function normalizeMactopIntervalMs(intervalMs?: number): number {
   if (typeof intervalMs !== "number" || !Number.isFinite(intervalMs)) {
@@ -1538,6 +1538,10 @@ export function buildLocalMactopStreamScript(
  * with a zero-dependency stdin-EOF watchdog (`read` shell builtin) + signal
  * traps so remote `mactop` always exits cleanly with zero orphans when SSH
  * disconnects, stdin closes, or the server disposes.
+ *
+ * Duplicates stdin to fd 3 before backgrounding so POSIX 2.9.3.1 (which binds
+ * stdin of background lists in non-interactive shells to `/dev/null`) never
+ * triggers premature EOF in the watchdog.
  */
 export function buildRemoteMactopStreamScript(
   intervalMs = DEFAULT_MACTOP_STREAM_INTERVAL_MS,
@@ -1547,10 +1551,12 @@ export function buildRemoteMactopStreamScript(
     MACTOP_STREAM_PATH_PREFIX,
     'mactop_bin="$(command -v mactop 2>/dev/null || true)"',
     '[ -n "$mactop_bin" ] || exit 127',
-    `"$mactop_bin" --headless --count 0 -i ${interval} </dev/null 2>/dev/null &`,
+    "exec 3<&0 </dev/null",
+    `"$mactop_bin" --headless --count 0 -i ${interval} </dev/null 3<&- 2>/dev/null &`,
     "mpid=$!",
-    '( while IFS= read -r _; do :; done; kill -TERM "$mpid" 2>/dev/null || true; sleep 1; kill -KILL "$mpid" 2>/dev/null || true ) >/dev/null 2>&1 &',
+    '( while IFS= read -r _; do :; done; kill -TERM "$mpid" 2>/dev/null || true; sleep 1; kill -KILL "$mpid" 2>/dev/null || true ) <&3 3<&- >/dev/null 2>&1 &',
     "wpid=$!",
+    "exec 3<&-",
     'trap \'kill -TERM "$mpid" 2>/dev/null || true; kill "$wpid" 2>/dev/null || true; sleep 1; kill -KILL "$mpid" 2>/dev/null || true; exit 0\' TERM INT HUP',
     'wait "$mpid"',
     "rc=$?",

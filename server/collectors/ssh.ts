@@ -1,4 +1,8 @@
-import { spawn, type ExecFileException } from "node:child_process";
+import {
+  spawn,
+  type ChildProcess,
+  type ExecFileException,
+} from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { isIP } from "node:net";
@@ -23,11 +27,41 @@ export interface LocalExecOptions {
   signal?: AbortSignal;
 }
 
+export interface MactopStreamExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+  errorMessage?: string;
+}
+
+export interface MactopStreamCallbacks {
+  onStdout: (chunk: Buffer) => void;
+  onExit: (info: MactopStreamExitInfo) => void;
+}
+
+export interface MactopStreamOptions {
+  intervalMs?: number;
+}
+
+export interface MactopStreamHandle {
+  stop: () => void;
+}
+
+export type MactopStreamFactory = (
+  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort" | "connection" | "isLocal">,
+  callbacks: MactopStreamCallbacks,
+  options?: MactopStreamOptions,
+) => MactopStreamHandle;
+
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const KILL_GRACE_MS = 1_000;
 const FINAL_SETTLE_GRACE_MS = 500;
 const MIN_RETRY_BUDGET_MS = 1_500;
 const MAX_UNIX_SOCKET_PATH = 94;
+const DEFAULT_MACTOP_STREAM_INTERVAL_MS = 2_000;
+const MIN_MACTOP_STREAM_INTERVAL_MS = 500;
+const MAX_MACTOP_STREAM_INTERVAL_MS = 10_000;
+const STREAM_STDERR_MAX_BYTES = 4_096;
 
 const MUX_ERROR_RE =
   /ControlSocket|mux_client|muxserver|Broken pipe|Connection reset|Connection closed|cannot listen|already exists|kex_exchange_identification|shared connection/i;
@@ -300,7 +334,7 @@ export function getControlSocketPath(
 ): string {
   const { target, sshPort } = validateSshTarget(node);
   const dir = ensureControlSocketDir();
-  const key = `${target}:${sshPort ?? 22}:${channel}`;
+  const key = `${target}:${sshPort ?? "inherited"}:${channel}`;
   const hash = createHash("sha1").update(key).digest("hex").slice(0, 14);
   const prefix = channel === "optional" ? "o" : "s";
   const sockPath = path.join(dir, `${prefix}-${hash}`);
@@ -1468,3 +1502,362 @@ export class HostBackoff {
 }
 
 export { HostBackoff as SshBackoff };
+
+const MACTOP_STREAM_PATH_PREFIX =
+  'export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"';
+
+function normalizeMactopIntervalMs(intervalMs?: number): number {
+  if (typeof intervalMs !== "number" || !Number.isFinite(intervalMs)) {
+    return DEFAULT_MACTOP_STREAM_INTERVAL_MS;
+  }
+  return Math.max(
+    MIN_MACTOP_STREAM_INTERVAL_MS,
+    Math.min(MAX_MACTOP_STREAM_INTERVAL_MS, Math.round(intervalMs)),
+  );
+}
+
+/**
+ * Build the local POSIX shell script that locates `mactop` and `exec`s it in
+ * continuous headless NDJSON mode (`--count 0`) so `mactop` itself owns the
+ * isolated process group PID (or exits 127 when absent).
+ */
+export function buildLocalMactopStreamScript(
+  intervalMs = DEFAULT_MACTOP_STREAM_INTERVAL_MS,
+): string {
+  const interval = normalizeMactopIntervalMs(intervalMs);
+  return [
+    MACTOP_STREAM_PATH_PREFIX,
+    'mactop_bin="$(command -v mactop 2>/dev/null || true)"',
+    '[ -n "$mactop_bin" ] || exit 127',
+    `exec "$mactop_bin" --headless --count 0 -i ${interval}`,
+  ].join("\n");
+}
+
+/**
+ * Build the remote POSIX shell script for persistent SSH streaming `mactop`
+ * with a zero-dependency stdin-EOF watchdog (`read` shell builtin) + signal
+ * traps so remote `mactop` always exits cleanly with zero orphans when SSH
+ * disconnects, stdin closes, or the server disposes.
+ *
+ * Duplicates stdin to fd 3 before backgrounding so POSIX 2.9.3.1 (which binds
+ * stdin of background lists in non-interactive shells to `/dev/null`) never
+ * triggers premature EOF in the watchdog.
+ */
+export function buildRemoteMactopStreamScript(
+  intervalMs = DEFAULT_MACTOP_STREAM_INTERVAL_MS,
+): string {
+  const interval = normalizeMactopIntervalMs(intervalMs);
+  return [
+    MACTOP_STREAM_PATH_PREFIX,
+    'mactop_bin="$(command -v mactop 2>/dev/null || true)"',
+    '[ -n "$mactop_bin" ] || exit 127',
+    "exec 3<&0 </dev/null",
+    `"$mactop_bin" --headless --count 0 -i ${interval} </dev/null 3<&- 2>/dev/null &`,
+    "mpid=$!",
+    '( while IFS= read -r _; do :; done; kill -TERM "$mpid" 2>/dev/null || true; sleep 1; kill -KILL "$mpid" 2>/dev/null || true ) <&3 3<&- >/dev/null 2>&1 &',
+    "wpid=$!",
+    "exec 3<&-",
+    'trap \'kill -TERM "$mpid" 2>/dev/null || true; kill "$wpid" 2>/dev/null || true; sleep 1; kill -KILL "$mpid" 2>/dev/null || true; exit 0\' TERM INT HUP',
+    'wait "$mpid"',
+    "rc=$?",
+    'kill "$wpid" 2>/dev/null || true',
+    'wait "$wpid" 2>/dev/null || true',
+    'exit "$rc"',
+  ].join("\n");
+}
+
+/**
+ * Build validated OpenSSH CLI arguments for a dedicated non-multiplexed,
+ * non-PTY persistent `mactop` stream (`ControlMaster=no`, `ControlPath=none`,
+ * `RequestTTY=no`, `ServerAliveInterval=10`, `ServerAliveCountMax=2`).
+ */
+export function buildSshMactopStreamArgs(
+  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
+  intervalMs = DEFAULT_MACTOP_STREAM_INTERVAL_MS,
+): string[] {
+  const { target, sshPort } = validateSshTarget(node);
+  const remoteScript = buildRemoteMactopStreamScript(intervalMs);
+  const remoteCmd = `sh -c ${shellSingleQuote(remoteScript)}`;
+  const args: string[] = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=5",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=2",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "RequestTTY=no",
+    "-o",
+    "StdinNull=no",
+    "-o",
+    "ForkAfterAuthentication=no",
+    "-o",
+    "LogLevel=ERROR",
+  ];
+  if (sshPort) {
+    args.push("-p", String(sshPort));
+  }
+  args.push("--", target, remoteCmd);
+  return args;
+}
+
+let nextStreamToken = 1;
+const activeStreamKillers = new Map<number, () => void>();
+let processExitHookAttached = false;
+
+function onProcessExitCleanupStreams(): void {
+  for (const killFn of activeStreamKillers.values()) {
+    try {
+      killFn();
+    } catch {
+      // Ignore cleanup errors during process exit
+    }
+  }
+  activeStreamKillers.clear();
+}
+
+function registerActiveStream(killFn: () => void): number {
+  const token = nextStreamToken++;
+  activeStreamKillers.set(token, killFn);
+  if (!processExitHookAttached) {
+    processExitHookAttached = true;
+    process.on("exit", onProcessExitCleanupStreams);
+  }
+  return token;
+}
+
+function unregisterActiveStream(token: number): void {
+  activeStreamKillers.delete(token);
+  if (processExitHookAttached && activeStreamKillers.size === 0) {
+    processExitHookAttached = false;
+    process.removeListener("exit", onProcessExitCleanupStreams);
+  }
+}
+
+function spawnManagedStreamProcess(
+  file: string,
+  args: string[],
+  callbacks: MactopStreamCallbacks,
+  opts: { useProcessGroup: boolean; keepStdinOpen: boolean },
+): MactopStreamHandle {
+  const isolateGroup = opts.useProcessGroup && process.platform !== "win32";
+  const child: ChildProcess = spawn(file, args, {
+    stdio: [opts.keepStdinOpen ? "pipe" : "ignore", "pipe", "pipe"],
+    detached: isolateGroup,
+  });
+
+  let stopped = false;
+  let exited = false;
+  let groupKillSent = false;
+  let killTimer: NodeJS.Timeout | null = null;
+  let stderrBytes = 0;
+  const stderrChunks: Buffer[] = [];
+
+  const signalProcessGroup = (sig: NodeJS.Signals): boolean => {
+    if (!isolateGroup || typeof child.pid !== "number" || child.pid <= 0) {
+      return false;
+    }
+    try {
+      process.kill(-child.pid, sig);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const hasLivingProcessGroup = (): boolean => {
+    if (!isolateGroup || typeof child.pid !== "number" || child.pid <= 0) {
+      return false;
+    }
+    try {
+      process.kill(-child.pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+    }
+  };
+
+  const signalChild = (sig: NodeJS.Signals): void => {
+    if (signalProcessGroup(sig)) {
+      return;
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // Already exited
+    }
+  };
+
+  const streamToken = registerActiveStream(() => {
+    signalChild("SIGKILL");
+  });
+
+  const cleanupTimers = (preserveGroupKill: boolean) => {
+    if (killTimer && !preserveGroupKill) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+    if (!preserveGroupKill) {
+      unregisterActiveStream(streamToken);
+    }
+  };
+
+  const finishExit = (
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    errorMessage?: string,
+  ) => {
+    if (exited) return;
+    exited = true;
+    const preserveGroupKill =
+      isolateGroup && stopped && !groupKillSent && hasLivingProcessGroup();
+    cleanupTimers(preserveGroupKill);
+    if (stopped) return;
+    const stderr = Buffer.concat(stderrChunks).toString("utf8");
+    callbacks.onExit({
+      code,
+      signal,
+      stderr,
+      ...(errorMessage ? { errorMessage } : {}),
+    });
+  };
+
+  // Prevent uncaught EPIPE if remote SSH exits while stdin is being closed
+  child.stdin?.on("error", () => {
+    // Ignore pipe close errors
+  });
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (stopped || exited) return;
+    callbacks.onStdout(chunk);
+  });
+
+  // Always drain stderr so the child can never deadlock on a full pipe,
+  // while keeping buffered bytes strictly bounded.
+  child.stderr?.on("data", (chunk: Buffer) => {
+    if (stderrBytes >= STREAM_STDERR_MAX_BYTES) return;
+    const remaining = STREAM_STDERR_MAX_BYTES - stderrBytes;
+    const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+    stderrChunks.push(slice);
+    stderrBytes += slice.length;
+  });
+
+  child.on("error", (err: NodeJS.ErrnoException) => {
+    finishExit(
+      typeof err.code === "number" ? err.code : 1,
+      null,
+      err.message || "stream spawn failed",
+    );
+  });
+
+  child.on("close", (code, signal) => {
+    finishExit(code, signal);
+  });
+
+  return {
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      try {
+        child.stdin?.end();
+      } catch {
+        // Ignore
+      }
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // Ignore
+      }
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // Ignore
+      }
+      if (exited) {
+        if (!hasLivingProcessGroup()) {
+          cleanupTimers(false);
+        }
+        return;
+      }
+      signalChild("SIGTERM");
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          groupKillSent = true;
+          signalChild("SIGKILL");
+          unregisterActiveStream(streamToken);
+        }, KILL_GRACE_MS);
+        killTimer.unref?.();
+      }
+    },
+  };
+}
+
+/**
+ * Spawn a persistent local `mactop --headless --count 0` process in its own
+ * POSIX process group (`exec "$mactop_bin"`).
+ */
+export function spawnLocalMactopStream(
+  callbacks: MactopStreamCallbacks,
+  options?: MactopStreamOptions,
+): MactopStreamHandle {
+  const script = buildLocalMactopStreamScript(options?.intervalMs);
+  return spawnManagedStreamProcess("/bin/sh", ["-c", script], callbacks, {
+    useProcessGroup: true,
+    keepStdinOpen: false,
+  });
+}
+
+/**
+ * Spawn a persistent remote `mactop --headless --count 0` stream over a
+ * dedicated non-multiplexed SSH session (`ssh` via PATH, honoring container
+ * wrappers) with a remote stdin-EOF watchdog for zero-orphan cleanup.
+ */
+export function spawnSshMactopStream(
+  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
+  callbacks: MactopStreamCallbacks,
+  options?: MactopStreamOptions,
+): MactopStreamHandle {
+  let args: string[];
+  try {
+    args = buildSshMactopStreamArgs(node, options?.intervalMs);
+  } catch (err) {
+    let stopped = false;
+    const msg = err instanceof Error ? err.message : "Invalid SSH target";
+    queueMicrotask(() => {
+      if (stopped) return;
+      callbacks.onExit({ code: 1, signal: null, stderr: "", errorMessage: msg });
+    });
+    return {
+      stop() {
+        stopped = true;
+      },
+    };
+  }
+  return spawnManagedStreamProcess("ssh", args, callbacks, {
+    useProcessGroup: false,
+    keepStdinOpen: true,
+  });
+}
+
+/**
+ * Unified persistent `mactop` stream launcher (local process group vs SSH).
+ */
+export function spawnMactopStream(
+  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort" | "connection" | "isLocal">,
+  callbacks: MactopStreamCallbacks,
+  options?: MactopStreamOptions,
+): MactopStreamHandle {
+  if (node.isLocal || node.connection === "local") {
+    return spawnLocalMactopStream(callbacks, options);
+  }
+  return spawnSshMactopStream(node, callbacks, options);
+}

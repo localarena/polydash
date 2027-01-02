@@ -104,10 +104,23 @@ function fleetOfOne(
     order: 0,
     tags: [],
   };
+  const mactopStream: import('../server/collectors/ssh.ts').MactopStreamFactory = (
+    _node,
+    callbacks,
+  ) => {
+    attempts.push({ kind: 'mactop', at: now - start });
+    const error = fail(now - start);
+    if (error) {
+      queueMicrotask(() => {
+        callbacks.onExit({ code: 255, signal: null, stderr: error });
+      });
+    }
+    return { stop: () => {} };
+  };
   const collector =
     platform === 'dgx-spark'
       ? new DgxCollector(config, probe, exec)
-      : new MacCollector(config, probe, exec);
+      : new MacCollector(config, probe, exec, mactopStream);
   return {
     attempts,
     /** Returns the time of the first poll that reports `status`. */

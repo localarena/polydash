@@ -908,6 +908,14 @@ test('MacCollector prefers mactop soc_metrics.total_power for systemPowerW & pac
     };
   };
 
+  const streamFactory: import('../server/collectors/ssh.ts').MactopStreamFactory = (
+    _node,
+    callbacks,
+  ) => {
+    callbacks.onStdout(Buffer.from(`${mactopPayload}\n`, 'utf8'));
+    return { stop: () => {} };
+  };
+
   const collector = new MacCollector(
     {
       id: 'studio-1',
@@ -920,6 +928,7 @@ test('MacCollector prefers mactop soc_metrics.total_power for systemPowerW & pac
     },
     new EngineProbe(),
     execFn,
+    streamFactory,
   );
   try {
     const snap = await collector.poll();

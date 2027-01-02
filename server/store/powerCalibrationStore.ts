@@ -129,7 +129,7 @@ export function computeMeterBindingHash(
       connection: n.connection ?? "ssh",
       host: n.host,
       sshUser: n.sshUser ?? "",
-      sshPort: n.sshPort ?? 22,
+      sshPort: n.sshPort ?? null,
       apiPort:
         n.apiPort ??
         (n.platform === "http-endpoint"

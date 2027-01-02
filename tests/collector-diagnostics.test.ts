@@ -1103,7 +1103,18 @@ test("DgxCollector, MacCollector, and LuceboxCollector derive collectorSource fr
     enabled: true,
     order: 1,
   };
-  const mac = new MacCollector(macCfg, macProbe, macExec);
+  const macStream: import("../server/collectors/ssh.ts").MactopStreamFactory = (
+    _node,
+    callbacks,
+  ) => {
+    if (macShouldFail) {
+      callbacks.onExit({ code: 255, signal: null, stderr: "ssh connect ECONNREFUSED 192.0.2.41" });
+    } else {
+      callbacks.onExit({ code: 127, signal: null, stderr: "" });
+    }
+    return { stop: () => {} };
+  };
+  const mac = new MacCollector(macCfg, macProbe, macExec, macStream);
   assert.equal(mac.getLastSnapshot().collectorSource, "unknown");
 
   // 3 consecutive failures from boot -> offline with collectorSource="unknown" (NOT native-fallback!)

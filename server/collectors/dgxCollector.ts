@@ -997,7 +997,7 @@ function isTargetChanged(a: NodeConfig, b: NodeConfig): boolean {
     a.connection !== b.connection ||
     Boolean(a.isLocal) !== Boolean(b.isLocal) ||
     (a.sshUser ?? "") !== (b.sshUser ?? "") ||
-    (a.sshPort ?? 22) !== (b.sshPort ?? 22)
+    (a.sshPort ?? null) !== (b.sshPort ?? null)
   );
 }
 

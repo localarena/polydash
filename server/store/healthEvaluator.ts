@@ -66,16 +66,15 @@ export class HealthEvaluator {
     }
 
     // Build an observation fingerprint so hysteresis ONLY advances on distinct
-    // observations (and re-evaluates immediately when sleepTolerant toggles).
+    // observations (and re-evaluates offline status immediately when sleepTolerant toggles).
     const rawObs =
       observationKey !== undefined
         ? observationKey
         : (node.sampleSeq ?? node.observedAt ?? node.lastSeenTs);
-    const sleepFlag = node.sleepTolerant === true ? "st1" : "st0";
     const obsFingerprint =
       node.status === "offline"
-        ? `offline|${sleepFlag}|${rawObs ?? "none"}|${typeof node.error === "string" ? node.error : ""}`
-        : `${node.status}|${sleepFlag}|${rawObs ?? "none"}`;
+        ? `offline|${node.sleepTolerant === true ? "st1" : "st0"}|${rawObs ?? "none"}|${typeof node.error === "string" ? node.error : ""}`
+        : `${node.status}|${rawObs ?? "none"}`;
 
     if (
       rawObs !== null &&

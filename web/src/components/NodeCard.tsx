@@ -328,7 +328,15 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                   {telemetryStale && observedAt !== null ? (
                     <>
                       <span>·</span>
-                      <span style={{ color: offline ? 'var(--status-danger)' : 'var(--status-warning)' }}>
+                      <span
+                        style={{
+                          color: offline
+                            ? isSleepTolerant
+                              ? 'var(--status-info)'
+                              : 'var(--status-danger)'
+                            : 'var(--status-warning)',
+                        }}
+                      >
                         last seen {fmtRelativeTime(observedAt)}
                       </span>
                     </>
@@ -361,9 +369,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                   {stale && <Pill tone="warning">STALE</Pill>}
                   {initializing && <Pill tone="info">INIT</Pill>}
                   {isSleepTolerant && (
-                    <Pill tone={offline ? 'info' : 'neutral'}>
-                      {offline ? 'ASLEEP?' : 'SLEEP-OK'}
-                    </Pill>
+                    <Pill tone={offline ? 'info' : 'neutral'}>SLEEP-OK</Pill>
                   )}
                   <RoleBadge role={node.role} tpSize={node.tpSize} />
                 </div>
@@ -441,7 +447,13 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                       <span>·</span>
                       <span
                         className="shrink-0"
-                        style={{ color: offline ? 'var(--status-danger)' : 'var(--status-warning)' }}
+                        style={{
+                          color: offline
+                            ? isSleepTolerant
+                              ? 'var(--status-info)'
+                              : 'var(--status-danger)'
+                            : 'var(--status-warning)',
+                        }}
                       >
                         last seen {fmtRelativeTime(observedAt)}
                       </span>

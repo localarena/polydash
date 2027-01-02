@@ -4835,7 +4835,7 @@ test('Splash idle / weights-released state empties residentModels and reports 0 
   assert.equal(eng.extra?.weightsReleased, true);
 });
 
-test('Splash auth-gated 401 on /metrics & /v1/models with public /health 200 stays online with authRequired and skips /status', async (t) => {
+test('Splash auth-gated 401 on /metrics & /v1/models with public /health 200 degrades inference reachability with authRequired and skips /status; metrics-only 401 preserves online inference', async (t) => {
   const probe = new EngineProbe();
   const node = {
     id: 'mac-auth-1',
@@ -4848,12 +4848,19 @@ test('Splash auth-gated 401 on /metrics & /v1/models with public /health 200 sta
   } as const;
 
   let statusProbed = false;
+  let modelsAuthorized = false;
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     const pathname = new URL(url).pathname;
     if (pathname === '/health') {
       return Response.json({ status: 'ok' }, { status: 200, headers: { server: 'Splash' } });
     }
-    if (pathname === '/v1/models' || pathname === '/metrics') {
+    if (pathname === '/v1/models') {
+      if (modelsAuthorized) {
+        return Response.json({ object: 'list', data: [{ id: 'splash-qwen3', owned_by: 'splash' }] });
+      }
+      return Response.json({ error: { message: 'unauthorized' } }, { status: 401 });
+    }
+    if (pathname === '/metrics') {
       return Response.json({ error: { message: 'unauthorized' } }, { status: 401 });
     }
     if (pathname === '/status') {
@@ -4872,16 +4879,34 @@ test('Splash auth-gated 401 on /metrics & /v1/models with public /health 200 sta
   assert.equal(engines.length, 1);
   const eng = engines[0];
   assert.equal(eng.backend, 'splash');
-  assert.equal(eng.status, 'online');
+  assert.equal(eng.status, 'degraded');
   assert.equal(eng.httpReachable, true);
+  assert.equal(eng.directHttpReachable, false);
   assert.equal(eng.extra?.authRequired, true);
   assert.equal(eng.extra?.authStatusCode, 401);
+  assert.equal(eng.extra?.authScope, 'inference');
   assert.equal(eng.decodeTps, null);
   assert.equal(eng.prefillTps, null);
   assert.equal(eng.activeRequests, null);
   assert.equal(eng.promptTokensTotal, null);
   assert.equal(eng.outputTokensTotal, null);
   assert.equal(statusProbed, false, 'must skip /status probe when /metrics and /v1/models return 401');
+
+  // Protected optional telemetry only (/v1/models 200, /metrics 401): preserve online inference
+  modelsAuthorized = true;
+  const telemetryOnly = await probe.probeNodeEngines(
+    node,
+    node.host,
+    [{ port: 8001, process: 'splash-server', bind: '0.0.0.0', pid: 6101 }],
+    [],
+  );
+  assert.equal(telemetryOnly.length, 1);
+  assert.equal(telemetryOnly[0].status, 'online');
+  assert.equal(telemetryOnly[0].directHttpReachable, true);
+  assert.equal(telemetryOnly[0].extra?.authRequired, true);
+  assert.equal(telemetryOnly[0].extra?.authStatusCode, 401);
+  assert.equal(telemetryOnly[0].extra?.authScope, 'telemetry');
+  assert.equal(telemetryOnly[0].decodeTps, null);
 });
 
 test('Splash detection does not misclassify plain vLLM or openai-compat servers and skips /status on them', async (t) => {
@@ -5406,7 +5431,7 @@ test('MTPLX auth-gated 401 on /metrics & /v1/models with mtplx process hint skip
     return new Response('', { status: 404 });
   });
 
-  // Case 1: public /health 200 + 401 on /metrics & /v1/models
+  // Case 1: public /health 200 + 401 on /metrics & /v1/models -> degraded & non-reachable for inference
   const res1 = await probe.probeNodeEngines(
     node,
     node.host,
@@ -5415,10 +5440,12 @@ test('MTPLX auth-gated 401 on /metrics & /v1/models with mtplx process hint skip
   );
   assert.equal(res1.length, 1);
   assert.equal(res1[0].backend, 'mtplx');
-  assert.equal(res1[0].status, 'online');
+  assert.equal(res1[0].status, 'degraded');
   assert.equal(res1[0].httpReachable, true);
+  assert.equal(res1[0].directHttpReachable, false);
   assert.equal(res1[0].extra?.authRequired, true);
   assert.equal(res1[0].extra?.authStatusCode, 401);
+  assert.equal(res1[0].extra?.authScope, 'inference');
   assert.equal(res1[0].decodeTps, null);
   assert.equal(res1[0].prefillTps, null);
   assert.equal(res1[0].promptTokensTotal, null);
@@ -5437,8 +5464,10 @@ test('MTPLX auth-gated 401 on /metrics & /v1/models with mtplx process hint skip
   assert.equal(res2[0].backend, 'mtplx');
   assert.equal(res2[0].status, 'degraded');
   assert.equal(res2[0].httpReachable, true);
+  assert.equal(res2[0].directHttpReachable, false);
   assert.equal(res2[0].extra?.authRequired, true);
   assert.equal(res2[0].extra?.authStatusCode, 401);
+  assert.equal(res2[0].extra?.authScope, 'inference');
   assert.equal(res2[0].decodeTps, null);
   assert.equal(res2[0].activeRequests, null);
   assert.equal(snapshotProbed, false, 'must skip /v1/mtplx/snapshot when all routes return 401');
@@ -7537,4 +7566,122 @@ tundra:live_state{model_name="qwen4",state="unloaded"} 1
   assert.deepEqual(unloadedWithImageModel.currentlyActiveModels, []);
   assert.deepEqual(unloadedWithImageModel.residentModels, ['image-model']);
   assert.equal(unloadedWithImageModel.decodeTps, 0);
+});
+
+test('P2 #4: parseTensorFold separates catalog, loaded (residentModels), and active (currentlyActiveModels) using explicit loading evidence', () => {
+  const probe = new EngineProbe();
+  const parseTensorFold = (
+    probe as unknown as {
+      parseTensorFold: (
+        engineId: string,
+        nodeId: string,
+        port: number,
+        via: 'direct' | 'ssh-tunnel',
+        health: Record<string, unknown> | null,
+        modelsJson: Record<string, unknown> | null,
+        prom: ReturnType<typeof parsePrometheusText> | null,
+        containerName: string | null,
+        now: number,
+      ) => import('../shared/types.ts').EngineSnapshot;
+    }
+  ).parseTensorFold.bind(probe);
+
+  const now = 1_750_000_000_000;
+  const multiCatalog = {
+    data: [
+      { id: 'catalog-a', owned_by: 'localfrontier' },
+      { id: 'catalog-b', owned_by: 'localfrontier' },
+      { id: 'catalog-c', owned_by: 'localfrontier' },
+    ],
+  };
+
+  // 1. Multi-model catalog with single positive model_info -> only that model is resident & active (never catalog[0])
+  const subsetLoaded = parseTensorFold(
+    'phone-1:tensorfold:8080',
+    'phone-1',
+    8080,
+    'direct',
+    { status: 'ok' },
+    multiCatalog,
+    parsePrometheusText(`
+tensorfold:model_loaded 1
+tensorfold:model_info{model="catalog-a",backend="metal"} 0
+tensorfold:model_info{model="catalog-b",backend="metal"} 1
+tensorfold:requests_running 1
+`),
+    null,
+    now,
+  );
+  assert.deepEqual(subsetLoaded.models, ['catalog-a', 'catalog-b', 'catalog-c']);
+  assert.equal(subsetLoaded.model, 'catalog-b');
+  assert.deepEqual(subsetLoaded.residentModels, ['catalog-b']);
+  assert.deepEqual(subsetLoaded.currentlyActiveModels, ['catalog-b']);
+  assert.deepEqual(subsetLoaded.activeModels, ['catalog-b']);
+
+  // 2. Multi-model catalog with 2 positive model_info entries and no health.model ->
+  //    marks only those 2 resident (not catalog-c) and avoids guessing active model
+  const twoLoaded = parseTensorFold(
+    'phone-1:tensorfold:8081',
+    'phone-1',
+    8081,
+    'direct',
+    { status: 'ok' },
+    multiCatalog,
+    parsePrometheusText(`
+tensorfold:model_loaded 1
+tensorfold:model_info{model="catalog-a",backend="metal"} 1
+tensorfold:model_info{model="catalog-b",backend="metal"} 1
+tensorfold:requests_running 1
+`),
+    null,
+    now,
+  );
+  assert.deepEqual(twoLoaded.models, ['catalog-a', 'catalog-b', 'catalog-c']);
+  assert.deepEqual(twoLoaded.residentModels, ['catalog-a', 'catalog-b']);
+  assert.deepEqual(twoLoaded.currentlyActiveModels, []);
+  assert.deepEqual(twoLoaded.activeModels, []);
+
+  // 3. Multi-model catalog with zero loading evidence (no model_info, no health.model) ->
+  //    never marks entire catalog resident or active
+  const noEvidence = parseTensorFold(
+    'phone-1:tensorfold:8082',
+    'phone-1',
+    8082,
+    'direct',
+    { status: 'ok' },
+    multiCatalog,
+    parsePrometheusText(`
+tensorfold:up 1
+tensorfold:requests_running 1
+`),
+    null,
+    now,
+  );
+  assert.deepEqual(noEvidence.models, ['catalog-a', 'catalog-b', 'catalog-c']);
+  assert.deepEqual(noEvidence.residentModels, []);
+  assert.deepEqual(noEvidence.currentlyActiveModels, []);
+  assert.deepEqual(noEvidence.activeModels, []);
+
+  // 4. tensorfold:model_loaded === 0 -> BOTH residentModels AND currentlyActiveModels are empty
+  //    even if requests_running / http_requests_active / live decode_tokens_per_second are non-zero
+  const unloadedWithActivity = parseTensorFold(
+    'phone-1:tensorfold:8083',
+    'phone-1',
+    8083,
+    'direct',
+    { status: 'ok', model: 'catalog-b', live: { decode_tokens_per_second: 18.5 } },
+    multiCatalog,
+    parsePrometheusText(`
+tensorfold:model_loaded 0
+tensorfold:model_info{model="catalog-b",backend="metal"} 1
+tensorfold:requests_running 1
+tensorfold:http_requests_active 2
+`),
+    null,
+    now,
+  );
+  assert.deepEqual(unloadedWithActivity.models, ['catalog-a', 'catalog-b', 'catalog-c']);
+  assert.deepEqual(unloadedWithActivity.residentModels, []);
+  assert.deepEqual(unloadedWithActivity.currentlyActiveModels, []);
+  assert.deepEqual(unloadedWithActivity.activeModels, []);
 });

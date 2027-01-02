@@ -108,16 +108,10 @@ export function resolveHttpEndpointPorts(cfg: NodeConfig): number[] {
       ports.push(p);
     }
   };
-  const hasExplicitConfig =
-    cfg.apiPort !== undefined ||
-    (cfg.llmPorts?.length ?? 0) > 0 ||
-    (cfg.extraPorts?.length ?? 0) > 0;
-  if (cfg.apiPort !== undefined) add(cfg.apiPort);
+  const effectiveApiPort = cfg.apiPort ?? DEFAULT_HTTP_ENDPOINT_API_PORT;
+  add(effectiveApiPort);
   for (const p of cfg.llmPorts ?? []) add(p);
   for (const p of cfg.extraPorts ?? []) add(p);
-  if (!hasExplicitConfig && !ignored.has(DEFAULT_HTTP_ENDPOINT_API_PORT)) {
-    ports.push(DEFAULT_HTTP_ENDPOINT_API_PORT);
-  }
   return ports.slice(0, MAX_CONFIGURED_PORTS);
 }
 
@@ -276,14 +270,20 @@ export class HttpInferenceCollector implements NodeCollector {
     if (JSON.stringify(this.config) === JSON.stringify(nextCfg)) {
       return;
     }
+    const prevId = this.config.id;
     const changed = isTargetChanged(this.config, nextCfg);
     this.config = nextCfg;
 
     if (changed) {
       this.configGen += 1;
+      // Invalidate EngineProbe generation BEFORE aborting in-flight requests so
+      // any synchronous abort listener or late completion cannot touch shared state.
+      this.engineProbe.removeNode(prevId);
+      if (nextCfg.id !== prevId) {
+        this.engineProbe.removeNode(nextCfg.id);
+      }
       this.abortInFlight();
       this.backoff = new HostBackoff();
-      this.engineProbe.removeNode(nextCfg.id);
       this.lastSnapshot = this.makeInitialSnapshot(nextCfg);
     } else {
       const nextSnap: NodeSnapshot = {
@@ -303,8 +303,10 @@ export class HttpInferenceCollector implements NodeCollector {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     this.configGen += 1;
+    this.engineProbe.removeNode(this.config.id);
     this.abortInFlight();
   }
 
@@ -467,7 +469,10 @@ export class HttpInferenceCollector implements NodeCollector {
     const hasOnlineEngine = engines.some(
       (e) => e.status === "online" || e.status === "warming",
     );
-    const authEngine = engines.find((e) => e.extra?.authRequired === true);
+    const authEngine =
+      engines.find(
+        (e) => e.status === "degraded" && e.extra?.authRequired === true,
+      ) ?? engines.find((e) => e.extra?.authRequired === true);
     const authCode =
       authEngine?.extra?.authStatusCode === 401 ||
       authEngine?.extra?.authStatusCode === 403

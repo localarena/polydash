@@ -5,18 +5,27 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import type { Socket } from "node:net";
 import {
   DEFAULT_HTTP_ENDPOINT_API_PORT,
   HttpInferenceCollector,
   resolveHttpEndpointPorts,
 } from "../server/collectors/httpInferenceCollector.ts";
-import { EngineProbe } from "../server/collectors/engineProbe.ts";
+import {
+  canonicalizeReachableHost,
+  EngineProbe,
+} from "../server/collectors/engineProbe.ts";
 import type { HttpProbeResponse, directHttpGet } from "../server/collectors/ssh.ts";
 import {
   ConfigStore,
   ConfigValidationError,
 } from "../server/config.ts";
-import { createAgentApiRouter } from "../server/routes/agentApi.ts";
+import {
+  createAgentApiRouter,
+  createAgentDiscoveryRouter,
+  type AgentClusterSource,
+} from "../server/routes/agentApi.ts";
 import {
   ClusterManager,
   collectorIdentityChanged,
@@ -1444,4 +1453,572 @@ test("http-endpoint identity normalization: apiPort undefined === 8080 and webUi
   assert.equal(snap.status, "online");
   assert.equal(snap.name, "Phone Updated");
   collector.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// 5. Hardening regression tests (P1 #1, P1 #2, P2 #2, P2 #5, Lower #1, Lower #3)
+// ---------------------------------------------------------------------------
+
+function makeFakeClusterSource(nodes: NodeSnapshot[]): AgentClusterSource {
+  const now = Date.now();
+  return {
+    getLastSnapshot: () => ({
+      version: "0.1.0",
+      generatedAt: now,
+      pollIntervalMs: 2500,
+      nodes,
+      powerMeters: [],
+      summary: {
+        nodesOnline: nodes.filter((n) => n.status === "online").length,
+        nodesTotal: nodes.length,
+        enginesOnline: nodes.reduce(
+          (acc, n) => acc + n.engines.filter((e) => e.status === "online").length,
+          0,
+        ),
+        totalDecodeTps: 0,
+        totalPrefillTps: 0,
+        totalPowerW: null,
+        totalMemoryBytes: 0,
+        usedMemoryBytes: 0,
+        availableMemoryBytes: 0,
+        activeRequests: 0,
+        waitingRequests: 0,
+        totalOutputTokens: 0,
+        totalPromptTokens: 0,
+        totalRoceThroughputMBps: 0,
+        alertCounts: { critical: 0, warning: 0, info: 0 },
+        recentHistory: [],
+      },
+      topology: { nodes: [], links: [], tpGroups: [] },
+      alerts: [],
+      tokenTotals: [],
+      activity: [],
+    }),
+  };
+}
+
+async function invokeExpressInMemory(
+  app: express.Express,
+  url: string,
+): Promise<{ status: number; text: string; json: () => unknown }> {
+  return await new Promise((resolve, reject) => {
+    const reqStream = new PassThrough();
+    const req = new http.IncomingMessage(reqStream as unknown as Socket);
+    req.method = "GET";
+    req.url = url;
+    req.headers = { host: "192.0.2.10:5555" };
+    req.push(null);
+
+    const resSink = new PassThrough();
+    const chunks: Buffer[] = [];
+    resSink.on("data", (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    const res = new http.ServerResponse(req);
+    res.assignSocket(resSink as unknown as Socket);
+    res.on("finish", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const sep = raw.indexOf("\r\n\r\n");
+      const text = sep >= 0 ? raw.slice(sep + 4) : raw;
+      resolve({
+        status: res.statusCode,
+        text,
+        json: () => JSON.parse(text),
+      });
+    });
+    res.on("error", reject);
+    app(req, res);
+  });
+}
+
+test("P2 #2: resolveHttpEndpointPorts includes effective apiPort (8080) with omitted apiPort + extraPorts/llmPorts unless 8080 is ignored", async () => {
+  // Matches collectorIdentityChanged / isTargetChanged equivalence with explicit apiPort: 8080
+  assert.deepEqual(
+    resolveHttpEndpointPorts(
+      makeHttpNodeConfig({ apiPort: undefined, extraPorts: [9000] }),
+    ),
+    [8080, 9000],
+  );
+  assert.deepEqual(
+    resolveHttpEndpointPorts(
+      makeHttpNodeConfig({ apiPort: 8080, extraPorts: [9000] }),
+    ),
+    [8080, 9000],
+  );
+  assert.deepEqual(
+    resolveHttpEndpointPorts(
+      makeHttpNodeConfig({ apiPort: undefined, llmPorts: [9001] }),
+    ),
+    [8080, 9001],
+  );
+  assert.deepEqual(
+    resolveHttpEndpointPorts(
+      makeHttpNodeConfig({
+        apiPort: undefined,
+        extraPorts: [9000],
+        ignoredPorts: [8080],
+      }),
+    ),
+    [9000],
+  );
+
+  // Verify HttpInferenceCollector probes BOTH 8080 (with Bearer key) and 9000 (without Bearer key)
+  const seen = new Map<number, string | undefined>();
+  const collector = new HttpInferenceCollector(
+    makeHttpNodeConfig({
+      apiPort: undefined,
+      extraPorts: [9000],
+      apiKey: FAKE_HTTP_KEY,
+    }),
+    new EngineProbe(),
+    {
+      httpGet: async (_h, port, urlPath, _t, headers) => {
+        if (urlPath === "/v1/models") {
+          seen.set(port, headers?.Authorization);
+          return {
+            status: 200,
+            contentType: "application/json",
+            body: makeModelsBody(`model-${port}`),
+          };
+        }
+        return null;
+      },
+    },
+  );
+  const snap = await collector.poll();
+  assert.equal(snap.status, "online");
+  assert.deepEqual(
+    snap.engines.map((e) => e.port).sort((a, b) => (a ?? 0) - (b ?? 0)),
+    [8080, 9000],
+  );
+  assert.equal(seen.get(8080), `Bearer ${FAKE_HTTP_KEY}`);
+  assert.equal(seen.get(9000), undefined);
+  collector.dispose();
+});
+
+test("P1 #1: HttpInferenceCollector dispose/updateConfig invalidates EngineProbe generation so late responses cannot poison replacement rate cache", async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now });
+
+  const sharedProbe = new EngineProbe();
+  let releaseOld!: () => void;
+  const oldGate = new Promise<void>((resolve) => {
+    releaseOld = resolve;
+  });
+  let oldCalls = 0;
+
+  const oldCollector = new HttpInferenceCollector(
+    makeHttpNodeConfig({ id: "phone-gen" }),
+    sharedProbe,
+    {
+      // Intentionally ignore AbortSignal to verify EngineProbe generation isolation
+      httpGet: async (_h, _p, urlPath) => {
+        oldCalls += 1;
+        await oldGate;
+        if (urlPath === "/v1/models") {
+          return { status: 200, contentType: "application/json", body: makeModelsBody() };
+        }
+        if (urlPath === "/metrics") {
+          return {
+            status: 200,
+            contentType: "text/plain",
+            body: "generation_tokens_total 900000\n",
+          };
+        }
+        return null;
+      },
+    },
+  );
+
+  const oldPoll = oldCollector.poll();
+  for (let i = 0; i < 20 && oldCalls < 3; i += 1) {
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(oldCalls, 3);
+
+  // Dispose old collector (increments EngineProbe generation)
+  oldCollector.dispose();
+
+  let freshTokens = 100;
+  const newCollector = new HttpInferenceCollector(
+    makeHttpNodeConfig({ id: "phone-gen", host: FAKE_TABLET_IP }),
+    sharedProbe,
+    {
+      httpGet: async (_h, _p, urlPath) => {
+        if (urlPath === "/v1/models") {
+          return { status: 200, contentType: "application/json", body: makeModelsBody() };
+        }
+        if (urlPath === "/metrics") {
+          return {
+            status: 200,
+            contentType: "text/plain",
+            body: `generation_tokens_total ${freshTokens}\n`,
+          };
+        }
+        return null;
+      },
+    },
+  );
+
+  const s1 = await newCollector.poll();
+  assert.equal(s1.status, "online");
+  assert.equal(s1.engines[0].outputTokensTotal, 100);
+
+  // Late response from disposed collector completes with 900,000 tokens
+  releaseOld();
+  await oldPoll;
+
+  // Replacement collector next poll (+60 tokens over 2s -> 30 tok/s) must be uncontaminated
+  freshTokens = 160;
+  now += 2_000;
+  t.mock.timers.setTime(now);
+  const s2 = await newCollector.poll();
+  assert.equal(s2.engines[0].decodeTps, 30);
+  newCollector.dispose();
+});
+
+test("P1 #2: partial auth failures (TensorFold public /metrics + 401/403 /v1/models, LiteLLM fast path) degrade inference & block reachableOnly, while metrics-only 401 preserves inference availability", async () => {
+  // 1. Public TensorFold /metrics (200) + /v1/models (401 and 403)
+  for (const code of [401, 403] as const) {
+    const tfCollector = new HttpInferenceCollector(
+      makeHttpNodeConfig({ id: `tf-auth-${code}` }),
+      new EngineProbe(),
+      {
+        httpGet: async (_h, _p, urlPath) => {
+          if (urlPath === "/metrics") {
+            return {
+              status: 200,
+              contentType: "text/plain; version=0.0.4",
+              body: [
+                'tensorfold:model_info{model="qwen4-35b",backend="metal"} 1',
+                "tensorfold:model_loaded 1",
+                "tensorfold:requests_running 0",
+              ].join("\n"),
+            };
+          }
+          if (urlPath === "/v1/models") {
+            return {
+              status: code,
+              contentType: "application/json",
+              body: JSON.stringify({ error: "auth required" }),
+            };
+          }
+          if (urlPath === "/health") {
+            return {
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({ status: "ok", backend: "tensorfold" }),
+            };
+          }
+          return null;
+        },
+      },
+    );
+    const snap = await tfCollector.poll();
+    assert.equal(snap.status, "degraded");
+    assert.equal(snap.engines.length, 1);
+    assert.equal(snap.engines[0].backend, "tensorfold");
+    assert.equal(snap.engines[0].status, "degraded");
+    assert.equal(snap.engines[0].directHttpReachable, false);
+    assert.equal(snap.engines[0].extra?.authRequired, true);
+    assert.equal(snap.engines[0].extra?.authStatusCode, code);
+    assert.equal(snap.engines[0].extra?.authScope, "inference");
+    tfCollector.dispose();
+  }
+
+  // 2. LiteLLM fast path (:4000): /health/readiness 200 + /v1/models 401/403
+  for (const code of [401, 403] as const) {
+    const liteCollector = new HttpInferenceCollector(
+      makeHttpNodeConfig({ id: `litellm-auth-${code}`, apiPort: 4000 }),
+      new EngineProbe(),
+      {
+        httpGet: async (_h, _p, urlPath) => {
+          if (urlPath === "/health/readiness") {
+            return {
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                status: "healthy",
+                litellm_version: "1.55.0",
+                db: "connected",
+              }),
+            };
+          }
+          if (urlPath === "/v1/models") {
+            return {
+              status: code,
+              contentType: "application/json",
+              body: JSON.stringify({ error: "invalid api key" }),
+            };
+          }
+          return null;
+        },
+      },
+    );
+    const snap = await liteCollector.poll();
+    assert.equal(snap.status, "degraded");
+    assert.equal(snap.engines.length, 1);
+    assert.equal(snap.engines[0].backend, "litellm");
+    assert.equal(snap.engines[0].status, "degraded");
+    assert.equal(snap.engines[0].directHttpReachable, false);
+    assert.equal(snap.engines[0].extra?.authRequired, true);
+    assert.equal(snap.engines[0].extra?.authStatusCode, code);
+    assert.equal(snap.engines[0].extra?.authScope, "inference");
+    assert.equal(snap.engines[0].extra?.authProtected, true);
+    liteCollector.dispose();
+  }
+
+  // 3. Protected optional telemetry only: /v1/models 200 + /metrics 401 ->
+  //    preserves online status & directHttpReachable while surfacing authRequired & honest null metrics
+  const telemetryCollector = new HttpInferenceCollector(
+    makeHttpNodeConfig({ id: "phone-metrics-401" }),
+    new EngineProbe(),
+    {
+      httpGet: async (_h, _p, urlPath) => {
+        if (urlPath === "/v1/models") {
+          return {
+            status: 200,
+            contentType: "application/json",
+            body: makeModelsBody("public-inference-model"),
+          };
+        }
+        if (urlPath === "/metrics") {
+          return { status: 401, contentType: "text/plain", body: "unauthorized" };
+        }
+        return null;
+      },
+    },
+  );
+  const telSnap = await telemetryCollector.poll();
+  assert.equal(telSnap.status, "online");
+  assert.equal(telSnap.engines.length, 1);
+  assert.equal(telSnap.engines[0].status, "online");
+  assert.equal(telSnap.engines[0].directHttpReachable, true);
+  assert.equal(telSnap.engines[0].extra?.authRequired, true);
+  assert.equal(telSnap.engines[0].extra?.authStatusCode, 401);
+  assert.equal(telSnap.engines[0].extra?.authScope, "telemetry");
+  assert.equal(telSnap.engines[0].outputTokensTotal, null);
+  assert.equal(telSnap.engines[0].decodeTps, null);
+  telemetryCollector.dispose();
+
+  // 4. Agent API /api/agent/endpoints?reachableOnly=true filtering (in-memory Express)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "polydash-auth-api-"));
+  try {
+    const configStore = new ConfigStore({ filePath: path.join(tmpDir, "nodes.json") });
+    configStore.addNode({
+      id: "phone-metrics-401",
+      name: "Phone Metrics 401",
+      platform: "http-endpoint",
+      host: FAKE_PHONE_IP,
+      apiPort: 8080,
+    });
+    configStore.addNode({
+      id: "phone-inf-401",
+      name: "Phone Inf 401",
+      platform: "http-endpoint",
+      host: FAKE_TABLET_IP,
+      apiPort: 8080,
+    });
+
+    const now = Date.now();
+    // Defense-in-depth: even if a synthetic online engine claims directHttpReachable: true
+    // with authRequired: true (non-telemetry), reachableOnly=true MUST exclude it.
+    const syntheticInfAuthNode: NodeSnapshot = makeOfflineSnapshot("phone-inf-401", {
+      host: FAKE_TABLET_IP,
+      status: "online",
+      stale: false,
+      initializing: false,
+      error: null,
+      lastSeenTs: now,
+      observedAt: now,
+      engines: [
+        {
+          ...telSnap.engines[0],
+          id: "phone-inf-401:8080",
+          nodeId: "phone-inf-401",
+          endpoint: `http://${FAKE_TABLET_IP}:8080`,
+          bindAddress: FAKE_TABLET_IP,
+          status: "online",
+          directHttpReachable: true,
+          extra: { authRequired: true, authStatusCode: 401 },
+        },
+      ],
+    });
+
+    const fakeCluster = makeFakeClusterSource([telSnap, syntheticInfAuthNode]);
+
+    const app = express();
+    app.use("/api/agent", createAgentApiRouter(fakeCluster, configStore));
+    const res = await invokeExpressInMemory(app, "/api/agent/endpoints?reachableOnly=true");
+    assert.equal(res.status, 200);
+    const body = res.json() as { count: number; endpoints: Array<{ nodeId: string }> };
+    assert.equal(body.count, 1);
+    assert.equal(body.endpoints[0].nodeId, "phone-metrics-401");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P2 #5: explicit port 8188 falls through to OpenAI/engine discovery when ComfyUI fingerprint is absent while preserving ComfyUI fast path", async () => {
+  // 1. Non-ComfyUI OpenAI server on explicit port 8188 (via HttpInferenceCollector)
+  const pathsSeen: string[] = [];
+  const oai8188 = new HttpInferenceCollector(
+    makeHttpNodeConfig({ id: "phone-8188", apiPort: 8188 }),
+    new EngineProbe(),
+    {
+      httpGet: async (_h, port, urlPath) => {
+        pathsSeen.push(`${port}${urlPath}`);
+        if (urlPath === "/system_stats" || urlPath === "/queue") {
+          return { status: 404, contentType: "application/json", body: '{"error":"not found"}' };
+        }
+        if (urlPath === "/v1/models") {
+          return {
+            status: 200,
+            contentType: "application/json",
+            body: makeModelsBody("model-on-8188"),
+          };
+        }
+        return null;
+      },
+    },
+  );
+  const snap = await oai8188.poll();
+  assert.equal(snap.status, "online");
+  assert.equal(snap.engines.length, 1);
+  assert.equal(snap.engines[0].port, 8188);
+  assert.equal(snap.engines[0].backend, "openai-compat");
+  assert.equal(snap.engines[0].model, "model-on-8188");
+  assert.equal(snap.engines[0].directHttpReachable, true);
+  assert.ok(pathsSeen.includes("8188/v1/models"));
+  oai8188.dispose();
+
+  // 2. Real ComfyUI on port 8188 still matches ComfyUI and skips /v1/models
+  const comfyPaths: string[] = [];
+  const comfyProbe = new EngineProbe();
+  const comfyEngines = await comfyProbe.probeNodeEngines(
+    makeHttpNodeConfig({ id: "comfy-8188", apiPort: 8188, llmPorts: [8188] }),
+    FAKE_PHONE_IP,
+    [{ port: 8188, bind: FAKE_PHONE_IP, process: "comfyui", pid: 42 }],
+    [],
+    FAKE_PHONE_IP,
+    {
+      directHttpGetFn: async (_h, _p, urlPath) => {
+        comfyPaths.push(urlPath);
+        if (urlPath === "/system_stats") {
+          return {
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ system: { comfyui_version: "0.3.10" }, devices: [] }),
+          };
+        }
+        if (urlPath === "/queue") {
+          return {
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ queue_running: [], queue_pending: [] }),
+          };
+        }
+        return null;
+      },
+    },
+  );
+  assert.equal(comfyEngines.length, 1);
+  assert.equal(comfyEngines[0].backend, "comfyui");
+  assert.equal(comfyPaths.includes("/v1/models"), false);
+});
+
+test("Lower #1: IPv6 expanded vs compressed normalization preserves directHttpReachable while rejecting expanded IPv6 loopback", async () => {
+  assert.equal(
+    canonicalizeReachableHost("2001:0db8:0000:0000:0000:0000:0000:0001"),
+    "2001:db8::1",
+  );
+  assert.equal(
+    canonicalizeReachableHost("[2001:DB8::0001]"),
+    "2001:db8::1",
+  );
+  assert.equal(
+    canonicalizeReachableHost("0000:0000:0000:0000:0000:0000:0000:0001"),
+    "::1",
+  );
+
+  // Expanded IPv6 host probed directly against compressed/WHATWG-normalized endpoint URL
+  const expandedIpv6 = "2001:0db8:0000:0000:0000:0000:0000:0001";
+  const collector = new HttpInferenceCollector(
+    makeHttpNodeConfig({ id: "phone-v6", host: expandedIpv6, apiPort: 8080 }),
+    new EngineProbe(),
+    {
+      httpGet: async (_h, _p, urlPath) => {
+        if (urlPath === "/v1/models") {
+          return { status: 200, contentType: "application/json", body: makeModelsBody("v6-model") };
+        }
+        return null;
+      },
+    },
+  );
+  const v6Snap = await collector.poll();
+  assert.equal(v6Snap.status, "online");
+  assert.equal(v6Snap.engines.length, 1);
+  assert.equal(
+    v6Snap.engines[0].directHttpReachable,
+    true,
+    "Expanded IPv6 directHost must match WHATWG-compressed IPv6 endpoint hostname",
+  );
+  collector.dispose();
+
+  // Expanded IPv6 loopback MUST remain directHttpReachable: false
+  const loopbackV6 = new HttpInferenceCollector(
+    makeHttpNodeConfig({
+      id: "phone-v6-loopback",
+      host: "0000:0000:0000:0000:0000:0000:0000:0001",
+      apiPort: 8080,
+    }),
+    new EngineProbe(),
+    {
+      httpGet: async (_h, _p, urlPath) => {
+        if (urlPath === "/v1/models") {
+          return { status: 200, contentType: "application/json", body: makeModelsBody("v6-loop") };
+        }
+        return null;
+      },
+    },
+  );
+  const loopSnap = await loopbackV6.poll();
+  assert.equal(loopSnap.status, "online");
+  assert.equal(loopSnap.engines[0].directHttpReachable, false);
+  loopbackV6.dispose();
+
+  // Mismatched IPv6 endpoint host MUST stay directHttpReachable: false
+  const probe = new EngineProbe();
+  const mismatch = await probe.probeNodeEngines(
+    makeHttpNodeConfig({ id: "v6-mismatch", host: "2001:db8::1", llmPorts: [8080] }),
+    "2001:0db8::0001",
+    [{ port: 8080, bind: "2001:db8::2", process: null, pid: null }],
+    [],
+    "2001:db8::2",
+    {
+      directHttpGetFn: async (_h, _p, urlPath) => {
+        if (urlPath === "/v1/models") {
+          return { status: 200, contentType: "application/json", body: makeModelsBody("v6-m") };
+        }
+        return null;
+      },
+    },
+  );
+  assert.equal(mismatch.length, 1);
+  assert.equal(mismatch[0].directHttpReachable, false);
+});
+
+test("Lower #3: runtime GET /AGENTS.md, /llms.txt, and /llms-full.txt document sleepTolerant cleanly", async () => {
+  const fakeCluster = makeFakeClusterSource([]);
+
+  const app = express();
+  app.use("/", createAgentDiscoveryRouter(fakeCluster, { readAuthRequired: false }));
+
+  for (const route of ["/AGENTS.md", "/llms.txt", "/llms-full.txt"] as const) {
+    const res = await invokeExpressInMemory(app, route);
+    assert.equal(res.status, 200);
+    assert.match(
+      res.text,
+      /sleepTolerant/,
+      `Expected runtime ${route} to document sleepTolerant`,
+    );
+  }
 });

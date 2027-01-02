@@ -1775,13 +1775,25 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* Storage Volumes & Disk I/O */}
         <div className="panel rounded-xl p-4 xl:col-span-5">
-          <PanelHeader title="Storage & Disk I/O" icon={<HardDrive className="h-3.5 w-3.5" />} />
+          <PanelHeader
+            title="Storage & Disk I/O"
+            icon={<HardDrive className="h-3.5 w-3.5" />}
+            right={
+              <Link
+                to="/storage"
+                className="text-[11px] font-medium transition-colors hover:underline"
+                style={{ color: 'var(--accent)' }}
+              >
+                All Storage →
+              </Link>
+            }
+          />
 
           <div className="space-y-2.5">
             {node.storage.length > 0 ? (
               node.storage.map((vol) => (
                 <div
-                  key={vol.mount}
+                  key={`${vol.mount}:${vol.fsId ?? vol.device}`}
                   className="rounded-lg p-2.5"
                   style={{
                     backgroundColor: 'var(--bg-inset)',
@@ -1789,11 +1801,12 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
                   }}
                 >
                   <div className="flex items-baseline justify-between gap-2 text-[11.5px]">
-                    <div className="min-w-0">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span className="mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
                         {vol.mount}
                       </span>
-                      <span className="mono-num ml-2 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      {vol.scope === 'network' && <Pill tone="violet">NAS</Pill>}
+                      <span className="mono-num text-[10px]" style={{ color: 'var(--text-muted)' }}>
                         {vol.device} {vol.fsType ? `(${vol.fsType})` : ''}
                       </span>
                     </div>

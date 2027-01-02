@@ -20,6 +20,7 @@ import { KioskPage } from './pages/KioskPage';
 import { MissionsPage } from './pages/MissionsPage';
 import { NodeDetailPage } from './pages/NodeDetailPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { StoragePage } from './pages/StoragePage';
 import { TokensPage } from './pages/TokensPage';
 import { TopologyPage } from './pages/TopologyPage';
 
@@ -54,6 +55,8 @@ function PageSwitch() {
       return <EfficiencyPage />;
     case ROUTES.energy:
       return <EnergyPage />;
+    case ROUTES.storage:
+      return <StoragePage />;
     case ROUTES.compare:
       return <ComparePage />;
     case ROUTES.missions:

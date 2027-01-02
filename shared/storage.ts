@@ -20,6 +20,10 @@ import {
 } from "./types.ts";
 import { detectNodeEnergyVendor } from "./energyAccounting.ts";
 
+/** Canonical freshness windows shared across collectors, placement, and /api/storage. */
+export const STORAGE_LOCAL_MAX_AGE_MS = 60_000;
+export const STORAGE_NETWORK_MAX_AGE_MS = 180_000;
+
 const NETWORK_FS_TYPES = new Set([
   "nfs",
   "nfs3",
@@ -58,6 +62,7 @@ const SAFE_HOST_PORT_PATH_RE =
   /^(?:(?:\[[0-9A-Fa-f:]+\])|(?:[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?))(?::\d{1,5})?(?:\/[^\s?#]*)?$/;
 const SAFE_SCP_HOST_PATH_RE =
   /^((?:\[[0-9A-Fa-f:]+\])|(?:[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?))(?::(\d{1,5}))?:(\/[^\s?#]*)?$/;
+const PRIVATE_HOME_SEGMENT_RE = /(^|\/)(Users|home)\/([^/\s]+)/gi;
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -68,9 +73,41 @@ export function isNetworkFsType(fsType: string | null | undefined): boolean {
   return NETWORK_FS_TYPES.has(fsType.trim().toLowerCase());
 }
 
+function redactHomeSegmentsInString(input: string): string {
+  return input.replace(
+    PRIVATE_HOME_SEGMENT_RE,
+    (_m, prefix: string, dir: string, user: string) =>
+      user === "<redacted>"
+        ? `${prefix}${dir}/${user}`
+        : `${prefix}${dir}/<redacted>`,
+  );
+}
+
+/**
+ * Returns true if the path contains a per-user home directory segment
+ * (`/Users/<name>` or `/home/<name>`) anywhere inside the path (including nested
+ * paths like `/System/Volumes/Data/Users/alice/Models` or `/mnt/home/bob/data`).
+ */
+export function isPrivateHomePath(mount: string): boolean {
+  if (typeof mount !== "string") return false;
+  PRIVATE_HOME_SEGMENT_RE.lastIndex = 0;
+  return PRIVATE_HOME_SEGMENT_RE.test(mount.trim());
+}
+
+/**
+ * Returns true if a mount string is already redacted (`<redacted>`) or contains
+ * a private user home segment that would collapse under redaction.
+ */
+export function isRedactedOrPrivateMount(mount: string): boolean {
+  if (typeof mount !== "string") return false;
+  return mount.includes("<redacted>") || isPrivateHomePath(mount);
+}
+
 /**
  * Redacts private home-directory usernames (`/Users/<name>` or `/home/<name>`)
- * while preserving bare `/home` and normal mount paths like `/` or `/Volumes/Models`.
+ * ANYWHERE inside a path (including `/System/Volumes/Data/Users/alice/Models`
+ * and `/mnt/Users/bob/Models`) while preserving bare `/home`, `/Users`, `/`,
+ * and normal mount paths like `/Volumes/Models`.
  * Also strips control chars and any embedded credentials if accidentally present.
  */
 export function redactMountForDisplay(mount: string): string {
@@ -80,18 +117,7 @@ export function redactMountForDisplay(mount: string): string {
   if (cleaned.length > 1 && cleaned.endsWith("/")) {
     cleaned = cleaned.replace(/\/+$/, "") || "/";
   }
-  // Redact `/Users/<username>` or `/Users/<username>/...`
-  cleaned = cleaned.replace(
-    /^\/Users\/([^/]+)(\/.*)?$/i,
-    (_m, _user: string, rest: string | undefined) =>
-      `/Users/<redacted>${rest ?? ""}`,
-  );
-  // Redact `/home/<username>` or `/home/<username>/...` (keep bare `/home`)
-  cleaned = cleaned.replace(
-    /^\/home\/([^/]+)(\/.*)?$/i,
-    (_m, _user: string, rest: string | undefined) =>
-      `/home/<redacted>${rest ?? ""}`,
-  );
+  cleaned = redactHomeSegmentsInString(cleaned);
   // Defense-in-depth: strip any credential-like segment if someone mounted a weird path
   if (cleaned.includes("@") || CREDENTIAL_PARAM_RE.test(cleaned)) {
     cleaned = cleaned.replace(/\/\/[^/\s]+@/g, "//");
@@ -104,31 +130,9 @@ export function redactMountForDisplay(mount: string): string {
 }
 
 /**
- * Returns true if the path resides under a per-user home directory (`/Users/<name>` or `/home/<name>`).
- */
-export function isPrivateHomePath(mount: string): boolean {
-  if (typeof mount !== "string") return false;
-  const trimmed = mount.trim();
-  return /^\/Users\/[^/]+/i.test(trimmed) || /^\/home\/[^/]+/i.test(trimmed);
-}
-
-function redactHomeSegmentsInString(input: string): string {
-  return input
-    .replace(
-      /\/Users\/([^/\s]+)(\/[^\s]*)?/gi,
-      (_m, _user: string, rest: string | undefined) =>
-        `/Users/<redacted>${rest ?? ""}`,
-    )
-    .replace(
-      /\/home\/([^/\s]+)(\/[^\s]*)?/gi,
-      (_m, _user: string, rest: string | undefined) =>
-        `/home/<redacted>${rest ?? ""}`,
-    );
-}
-
-/**
  * Strips credentials from mount device strings BEFORE `NodeSnapshot` construction:
  * - `//user:pass@192.0.2.50/models` -> `//192.0.2.50/models`
+ * - `//user:pass@nas-1._smb._tcp.local/Models` -> `//nas-1._smb._tcp.local/Models`
  * - `smb://user:pass@192.0.2.50/models?token=x` -> `smb://192.0.2.50/models`
  * - `https://user:pass@dav.example.com/path` -> `https://dav.example.com/path`
  * - `user@192.0.2.50:/export` or `user:pass@192.0.2.50:/export` -> `192.0.2.50:/export`
@@ -233,21 +237,21 @@ export function makeOpaqueFsId(seed: string): string {
     h1 = Math.imul(h1, 0x01000193) >>> 0;
     h2 ^= c + ((i * 31) & 0xff);
     h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
-    h3 = (Math.imul(h3 ^ (c + 0x9e3779b9), 0xc2b2ae35) >>> 0);
+    h3 = Math.imul(h3 ^ (c + 0x9e3779b9), 0xc2b2ae35) >>> 0;
   }
-  // Final avalanche mix
-  h1 ^= h1 >>> 16;
+  // Final avalanche mix (always coerce to unsigned 32-bit before hex formatting!)
+  h1 = (h1 ^ (h1 >>> 16)) >>> 0;
   h1 = Math.imul(h1, 0x85ebca6b) >>> 0;
-  h1 ^= h1 >>> 13;
-  h2 ^= h2 >>> 15;
+  h1 = (h1 ^ (h1 >>> 13)) >>> 0;
+  h2 = (h2 ^ (h2 >>> 15)) >>> 0;
   h2 = Math.imul(h2, 0xc2b2ae35) >>> 0;
-  h2 ^= h2 >>> 16;
-  h3 ^= h3 >>> 16;
+  h2 = (h2 ^ (h2 >>> 16)) >>> 0;
+  h3 = (h3 ^ (h3 >>> 16)) >>> 0;
   h3 = Math.imul(h3, 0x27d4eb2d) >>> 0;
-  h3 ^= h3 >>> 15;
+  h3 = (h3 ^ (h3 >>> 15)) >>> 0;
 
   const hex =
-    h1.toString(16).padStart(8, "0") +
+    (h1 >>> 0).toString(16).padStart(8, "0") +
     ((h2 ^ h3) >>> 0).toString(16).padStart(8, "0");
   return `fs-${hex.slice(0, 12)}`;
 }
@@ -315,7 +319,12 @@ export function classifyMount(
   }
 
   let proto = normFs ?? "network";
-  if (proto === "smbfs" || proto === "cifs" || proto === "smb3" || proto === "smb2") {
+  if (
+    proto === "smbfs" ||
+    proto === "cifs" ||
+    proto === "smb3" ||
+    proto === "smb2"
+  ) {
     proto = "smb";
   } else if (proto === "nfs4" || proto === "nfs3") {
     proto = "nfs";
@@ -323,8 +332,18 @@ export function classifyMount(
     proto = "afp";
   } else if (proto === "fuse.sshfs") {
     proto = "sshfs";
-  } else if (proto === "davfs" || proto === "fuse.davfs" || proto === "webdavfs") {
+  } else if (
+    proto === "davfs" ||
+    proto === "fuse.davfs" ||
+    proto === "webdavfs"
+  ) {
     proto = "webdav";
+  } else if (proto === "fuse.glusterfs") {
+    proto = "glusterfs";
+  } else if (proto === "fuse.ceph") {
+    proto = "ceph";
+  } else if (proto === "fuse.rclone") {
+    proto = "rclone";
   }
 
   let poolLabel: string;
@@ -346,6 +365,42 @@ export function classifyMount(
 }
 
 /**
+ * Normalizes ONLY protocol and hostname to lowercase while preserving the exact
+ * case of remote export paths (so `nfs:nas.local:/Models` !== `nfs:nas.local:/models`).
+ */
+export function canonicalizeNetworkShareGroupKey(label: string): string {
+  const trimmed = label.trim();
+  // Form 1: scheme://host[:port]/path... (e.g. smb://NAS-1._SMB._TCP.local/Models, https://DAV.local/Path)
+  const urlMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/]+)(\/.*)?$/.exec(
+    trimmed,
+  );
+  if (urlMatch) {
+    const scheme = urlMatch[1].toLowerCase();
+    const hostPort = urlMatch[2].toLowerCase();
+    const exportPath = urlMatch[3] ?? "";
+    return `${scheme}://${hostPort}${exportPath}`;
+  }
+  // Form 2: proto:host[:port]:/path... (e.g. nfs:NAS.Local:/Models)
+  const protoHostPath =
+    /^([a-zA-Z][a-zA-Z0-9+.-]*):((?:\[[0-9A-Fa-f:]+\]|[^:/]+)(?::\d{1,5})?):(\/.*)?$/.exec(
+      trimmed,
+    );
+  if (protoHostPath) {
+    const proto = protoHostPath[1].toLowerCase();
+    const hostPort = protoHostPath[2].toLowerCase();
+    const exportPath = protoHostPath[3] ?? "";
+    return `${proto}:${hostPort}:${exportPath}`;
+  }
+  // Form 3: host[:port]:/path... (bare NFS/SSHFS)
+  const bareHostPath =
+    /^((?:\[[0-9A-Fa-f:]+\]|[^:/]+)(?::\d{1,5})?):(\/.*)?$/.exec(trimmed);
+  if (bareHostPath) {
+    return `${bareHostPath[1].toLowerCase()}:${bareHostPath[2] ?? ""}`;
+  }
+  return trimmed;
+}
+
+/**
  * Checks whether a storage volume is network-backed.
  * - Explicit `scope === "network"` -> true
  * - Explicit `scope === "local"` -> false
@@ -364,6 +419,71 @@ export function isNetworkStorageVolume(
     return true;
   }
   return false;
+}
+
+/**
+ * Checks whether `StorageObservationMeta` authorizes trusting live capacity/placement
+ * for the requested `scope` (`"local"` or `"network"`) at `nowMs`.
+ * - Legacy snapshots without `storageObservation` (`obs === undefined`) return `true`.
+ * - Modern snapshots require `status === "ok" | "partial"` (NEVER `"unavailable"`, `"none"`,
+ *   or `"unsupported"`) AND a fresh non-null `observedAt` within the scope max age window.
+ */
+export function isStorageObservationUsable(
+  obs: StorageObservationMeta | undefined,
+  scope: StorageVolumeScope,
+  nowMs: number,
+): boolean {
+  if (!obs) return true;
+  if (scope === "local") {
+    if (obs.localStatus !== "ok" && obs.localStatus !== "partial") {
+      return false;
+    }
+    if (
+      typeof obs.localObservedAt !== "number" ||
+      !Number.isFinite(obs.localObservedAt) ||
+      obs.localObservedAt <= 0
+    ) {
+      return false;
+    }
+    return nowMs - obs.localObservedAt <= STORAGE_LOCAL_MAX_AGE_MS;
+  }
+  if (obs.networkStatus !== "ok" && obs.networkStatus !== "partial") {
+    return false;
+  }
+  if (
+    typeof obs.networkObservedAt !== "number" ||
+    !Number.isFinite(obs.networkObservedAt) ||
+    obs.networkObservedAt <= 0
+  ) {
+    return false;
+  }
+  return nowMs - obs.networkObservedAt <= STORAGE_NETWORK_MAX_AGE_MS;
+}
+
+/**
+ * Checks whether a specific `StorageVolume` is trustworthy for capacity accounting
+ * or workload placement at `nowMs`:
+ * - On modern snapshots (`obs !== undefined`), requires an explicit verified `vol.scope`
+ *   (`"local"` or `"network"` — rejecting display-only `scope: undefined` fallbacks such as
+ *   macOS `mactop.volumes`) AND `isStorageObservationUsable(obs, vol.scope, nowMs)`.
+ * - On legacy snapshots (`obs === undefined`), accepts volumes whose scope/classification
+ *   is valid (preserving backward compatibility with legacy test fixtures).
+ */
+export function isVolumeUsableForCapacity(
+  vol: Pick<StorageVolume, "scope"> & {
+    fsType?: string | null;
+    device?: string;
+  },
+  obs: StorageObservationMeta | undefined,
+  nowMs: number,
+): boolean {
+  if (obs) {
+    if (vol.scope !== "local" && vol.scope !== "network") {
+      return false;
+    }
+    return isStorageObservationUsable(obs, vol.scope, nowMs);
+  }
+  return true;
 }
 
 /**
@@ -421,6 +541,8 @@ export interface NodeLocalCapacitySummary {
  * - Deduplicates ONLY when two mounts share the exact same non-empty `fsId`
  *   (e.g. Linux `mountinfo` `major:minor` bind mounts or macOS APFS container `diskX`).
  * - NEVER deduplicates by equal `totalBytes`, so two equal-size independent SSDs remain separate!
+ * - When `fsId` is absent, preserves distinct volumes using `volumeId` (never collapsing
+ *   two distinct redacted home mounts like `/home/<redacted>/models`).
  */
 export function computeNodeLocalCapacity(
   volumes: readonly StorageVolume[],
@@ -442,11 +564,20 @@ export function computeNodeLocalCapacity(
 
   const primary = selectPrimaryStorageVolume(localVols, platform);
 
-  // Deduplicate strictly by explicit `fsId`, or by exact `mount` when `fsId` is absent.
+  // Deduplicate strictly by explicit `fsId`, falling back to `volumeId` or unique index for redacted mounts.
   const byKey = new Map<string, StorageVolume>();
-  for (const vol of localVols) {
+  for (let i = 0; i < localVols.length; i += 1) {
+    const vol = localVols[i];
     const hasFsId = typeof vol.fsId === "string" && vol.fsId.trim().length > 0;
-    const key = hasFsId ? `fs:${vol.fsId!.trim()}` : `mount:${vol.mount}`;
+    const hasVolId =
+      typeof vol.volumeId === "string" && vol.volumeId.trim().length > 0;
+    const key = hasFsId
+      ? `fs:${vol.fsId!.trim()}`
+      : hasVolId
+        ? `vol:${vol.volumeId!.trim()}`
+        : isRedactedOrPrivateMount(vol.mount)
+          ? `mount:${vol.mount}#${i}`
+          : `mount:${vol.mount}`;
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, vol);
@@ -534,11 +665,23 @@ function isNodeStale(
   return nowMs - observedAt > thresholdMs;
 }
 
+function isNodeFreshOnline(
+  node: NodeSnapshot,
+  nowMs: number,
+  pollIntervalMs: number,
+): boolean {
+  return (
+    node.status === "online" &&
+    !isNodeInitializing(node) &&
+    !isNodeStale(node, nowMs, pollIntervalMs)
+  );
+}
+
 function resolveNodeStorageState(
   node: NodeSnapshot,
   nowMs: number,
   pollIntervalMs: number,
-  hasLocalVolumes: boolean,
+  hasUsableLocalVolumes: boolean,
 ): NodeStorageHealthState {
   if (
     isNodeInitializing(node) ||
@@ -551,24 +694,42 @@ function resolveNodeStorageState(
     return "stale";
   }
   const obs = node.storageObservation;
-  if (obs) {
-    return obs.localStatus;
-  }
   if (
+    obs?.localStatus === "unsupported" ||
     node.collectorSource === "lucebox-http" ||
     node.collectorSource === "http-inference"
   ) {
     return "unsupported";
   }
-  return hasLocalVolumes ? "ok" : "unavailable";
+  if (node.status !== "online") {
+    return "unavailable";
+  }
+  if (obs) {
+    if (
+      (obs.localStatus === "ok" || obs.localStatus === "partial") &&
+      !isStorageObservationUsable(obs, "local", nowMs)
+    ) {
+      return "unavailable";
+    }
+    return obs.localStatus;
+  }
+  return hasUsableLocalVolumes ? "ok" : "unavailable";
 }
 
 function resolveNetworkStatus(
   node: NodeSnapshot,
+  nowMs: number,
   hasNetworkVolumes: boolean,
 ): StorageNetworkStatus {
-  if (node.storageObservation) {
-    return node.storageObservation.networkStatus;
+  const obs = node.storageObservation;
+  if (obs) {
+    if (
+      (obs.networkStatus === "ok" || obs.networkStatus === "partial") &&
+      !isStorageObservationUsable(obs, "network", nowMs)
+    ) {
+      return "unavailable";
+    }
+    return obs.networkStatus;
   }
   if (
     node.collectorSource === "lucebox-http" ||
@@ -579,22 +740,30 @@ function resolveNetworkStatus(
   return hasNetworkVolumes ? "ok" : "none";
 }
 
-function sanitizeVolumeForOverview(vol: StorageVolume): StorageVolume {
+function sanitizeVolumeForOverview(
+  vol: StorageVolume,
+  hasStorageObs: boolean,
+): StorageVolume {
   const classified = classifyMount(vol.device, vol.fsType);
-  const scope = vol.scope ?? classified.scope;
+  // Preserve `scope: undefined` for display-only fallback volumes (e.g. macOS mactop.volumes)
+  // on modern snapshots so they are never promoted to authoritative `scope: "local"`.
+  const scope =
+    vol.scope !== undefined
+      ? vol.scope
+      : hasStorageObs
+        ? undefined
+        : classified.scope;
   const safeMount = redactMountForDisplay(vol.mount);
   return {
     ...vol,
     mount: safeMount,
     device: classified.sanitizedDevice,
-    scope,
+    ...(scope !== undefined ? { scope } : {}),
     poolLabel: scope === "network" ? classified.poolLabel : null,
   };
 }
 
-function sumOptionalDiskIo(
-  node: NodeSnapshot,
-): {
+function sumOptionalDiskIo(node: NodeSnapshot): {
   readBytesPerSec: number | null;
   writeBytesPerSec: number | null;
   readIops: number | null;
@@ -653,17 +822,21 @@ export interface BuildStorageOverviewOptions {
 /**
  * Pure vendor-aware aggregation returning `StorageOverviewResponse` for `GET /api/storage`
  * and `/storage` UI.
- * - Counts ONLY fresh-online covered nodes (`localStatus === "ok" | "partial"`).
+ * - Uses request-time `now` by default (`options?.nowMs ?? Date.now()`) and aligns strictly
+ *   with `isNodeFreshOnline()` semantics.
+ * - Counts ONLY fresh-online covered nodes with usable local observations (`localStatus === "ok" | "partial"`
+ *   within freshness window and verified `scope`).
  * - Preserves honest `"unsupported"` (HTTP-only), `"unavailable"`, `"offline"`, and `"stale"` states.
  * - Returns `networkShares: []` on local-only clusters; when network mounts are detected,
- *   keeps `aggregateBytes: null` whenever underlying pool identity is ambiguous.
+ *   keeps `aggregateBytes: null` whenever network observations are unavailable/stale,
+ *   pool identity is opaque/ambiguous, or totals/headroom conflict across nodes.
  */
 export function buildStorageOverview(
   snapshot: ClusterSnapshot,
   options?: BuildStorageOverviewOptions,
 ): StorageOverviewResponse {
   const vendor: StorageVendorFilter = options?.vendor ?? "all";
-  const nowMs = options?.nowMs ?? snapshot.generatedAt ?? Date.now();
+  const nowMs = options?.nowMs ?? Date.now();
   const pollIntervalMs = snapshot.pollIntervalMs || 2500;
 
   const matchedNodes = snapshot.nodes.filter((node) => {
@@ -690,6 +863,7 @@ export function buildStorageOverview(
     key: string;
     label: string;
     opaqueSource: boolean;
+    hasUnavailableObs: boolean;
     fsType: string | null;
     mounts: DetectedNetworkShareNodeMount[];
   }
@@ -697,9 +871,10 @@ export function buildStorageOverview(
 
   for (const node of matchedNodes) {
     const nodeVendor = detectNodeEnergyVendor(node);
-    const sanitizedVolumes = (Array.isArray(node.storage) ? node.storage : []).map(
-      sanitizeVolumeForOverview,
-    );
+    const hasStorageObs = node.storageObservation !== undefined;
+    const sanitizedVolumes = (
+      Array.isArray(node.storage) ? node.storage : []
+    ).map((vol) => sanitizeVolumeForOverview(vol, hasStorageObs));
     const localVolumes = sanitizedVolumes.filter(
       (v) => !isNetworkStorageVolume(v),
     );
@@ -707,22 +882,35 @@ export function buildStorageOverview(
       isNetworkStorageVolume(v),
     );
 
+    const usableLocalVolumes = localVolumes.filter((v) =>
+      isVolumeUsableForCapacity(v, node.storageObservation, nowMs),
+    );
+    const isFreshOnline = isNodeFreshOnline(node, nowMs, pollIntervalMs);
     const storageState = resolveNodeStorageState(
       node,
       nowMs,
       pollIntervalMs,
-      localVolumes.length > 0,
+      usableLocalVolumes.length > 0,
     );
-    const networkStatus = resolveNetworkStatus(node, networkVolumes.length > 0);
-    const isFreshOnline =
-      storageState !== "offline" && storageState !== "stale";
+    const networkStatus = resolveNetworkStatus(
+      node,
+      nowMs,
+      networkVolumes.length > 0,
+    );
+    const networkUsable = isStorageObservationUsable(
+      node.storageObservation,
+      "network",
+      nowMs,
+    );
 
     const localCap =
-      isFreshOnline && (storageState === "ok" || storageState === "partial")
-        ? computeNodeLocalCapacity(localVolumes, node.platform)
+      isFreshOnline &&
+      (storageState === "ok" || storageState === "partial") &&
+      usableLocalVolumes.length > 0
+        ? computeNodeLocalCapacity(usableLocalVolumes, node.platform)
         : null;
 
-    if (!isFreshOnline) {
+    if (storageState === "offline" || storageState === "stale") {
       offlineOrStaleNodes += 1;
     } else if (storageState === "unsupported") {
       unsupportedNodes += 1;
@@ -732,8 +920,12 @@ export function buildStorageOverview(
       fleetLocalUsed += localCap.usedBytes;
       fleetLocalAvail += localCap.availBytes;
 
-      for (const vol of localVolumes) {
-        if (!Number.isFinite(vol.usedPct) || !Number.isFinite(vol.totalBytes) || vol.totalBytes <= 0) {
+      for (const vol of usableLocalVolumes) {
+        if (
+          !Number.isFinite(vol.usedPct) ||
+          !Number.isFinite(vol.totalBytes) ||
+          vol.totalBytes <= 0
+        ) {
           continue;
         }
         if (
@@ -781,15 +973,17 @@ export function buildStorageOverview(
       }
     }
 
-    // Collect detected network shares ONLY from fresh-online nodes
+    // Collect detected network shares ONLY from fresh-online nodes.
+    // Retain cached rows for visibility even when networkStatus is unavailable/stale,
+    // but mark `hasUnavailableObs` so aggregateBytes stays strictly `null`.
     if (isFreshOnline && networkVolumes.length > 0) {
       for (const vol of networkVolumes) {
         const isOpaqueSource =
           vol.device === "network-share" || vol.device === "unknown";
         const label = vol.poolLabel || vol.device || "network-share";
         const groupKey = isOpaqueSource
-          ? `opaque:${node.id}:${vol.mount}`
-          : label.toLowerCase();
+          ? `opaque:${node.id}:${vol.volumeId ?? vol.mount}`
+          : canonicalizeNetworkShareGroupKey(label);
 
         let group = shareGroups.get(groupKey);
         if (!group) {
@@ -797,10 +991,17 @@ export function buildStorageOverview(
             key: groupKey,
             label,
             opaqueSource: isOpaqueSource,
+            hasUnavailableObs: false,
             fsType: vol.fsType ?? null,
             mounts: [],
           };
           shareGroups.set(groupKey, group);
+        }
+        if (
+          !networkUsable ||
+          !isVolumeUsableForCapacity(vol, node.storageObservation, nowMs)
+        ) {
+          group.hasUnavailableObs = true;
         }
         group.mounts.push({
           nodeId: node.id,
@@ -816,7 +1017,10 @@ export function buildStorageOverview(
       }
     }
 
-    const primaryVol = selectPrimaryStorageVolume(localVolumes, node.platform);
+    const primaryVol = selectPrimaryStorageVolume(
+      usableLocalVolumes.length > 0 ? usableLocalVolumes : localVolumes,
+      node.platform,
+    );
     const diskAlerts = (Array.isArray(node.alerts) ? node.alerts : [])
       .filter((a) => a.category === "disk")
       .map((a) => ({
@@ -841,7 +1045,11 @@ export function buildStorageOverview(
       status: node.status,
       stale: isNodeStale(node, nowMs, pollIntervalMs),
       storageState,
-      localObservedAt: node.storageObservation?.localObservedAt ?? (isFreshOnline && localVolumes.length > 0 ? getNodeObservedAt(node) : null),
+      localObservedAt:
+        node.storageObservation?.localObservedAt ??
+        (isFreshOnline && localVolumes.length > 0
+          ? getNodeObservedAt(node)
+          : null),
       localSeq: node.storageObservation?.localSeq ?? 0,
       networkObservedAt: node.storageObservation?.networkObservedAt ?? null,
       networkStatus,
@@ -868,7 +1076,10 @@ export function buildStorageOverview(
     let aggregateBytes: StorageCapacityBytesSummary | null = null;
     let aggregateAmbiguousReason: string | null = null;
 
-    if (group.opaqueSource) {
+    if (group.hasUnavailableObs) {
+      aggregateAmbiguousReason =
+        "Network share capacity observation is stale or unavailable; cached rows shown for display only.";
+    } else if (group.opaqueSource) {
       aggregateAmbiguousReason =
         "Share source was redacted or ambiguous; pooled capacity cannot be verified.";
     } else if (group.mounts.length === 1) {
@@ -880,13 +1091,25 @@ export function buildStorageOverview(
         usedPct: m.usedPct,
       };
     } else {
-      // Check whether every node mounting this canonical share reports consistent totalBytes (within 2%)
+      // Require BOTH consistent totalBytes AND consistent headroom/availBytes (within 2% of total)
       const totals = group.mounts.map((m) => m.totalBytes);
+      const avails = group.mounts.map((m) => m.availBytes);
+      const useds = group.mounts.map((m) => m.usedBytes);
       const minTotal = Math.min(...totals);
       const maxTotal = Math.max(...totals);
-      const consistent =
+      const minAvail = Math.min(...avails);
+      const maxAvail = Math.max(...avails);
+      const minUsed = Math.min(...useds);
+      const maxUsed = Math.max(...useds);
+
+      const totalsMatch =
         minTotal > 0 && (maxTotal - minTotal) / maxTotal <= 0.02;
-      if (consistent) {
+      const headroomMatches =
+        maxTotal > 0 &&
+        (maxAvail - minAvail) / maxTotal <= 0.02 &&
+        (maxUsed - minUsed) / maxTotal <= 0.02;
+
+      if (totalsMatch && headroomMatches) {
         const rep = group.mounts[0];
         aggregateBytes = {
           totalBytes: rep.totalBytes,
@@ -894,9 +1117,12 @@ export function buildStorageOverview(
           availBytes: rep.availBytes,
           usedPct: rep.usedPct,
         };
-      } else {
+      } else if (!totalsMatch) {
         aggregateAmbiguousReason =
           "Mounting nodes reported different totals for this share; underlying pool capacity is ambiguous.";
+      } else {
+        aggregateAmbiguousReason =
+          "Mounting nodes reported conflicting available headroom for this share; quota or subtree identity is ambiguous.";
       }
     }
 
@@ -913,7 +1139,7 @@ export function buildStorageOverview(
 
   networkShares.sort((a, b) => a.label.localeCompare(b.label));
 
-  // Fleet-level network aggregate: ONLY unambiguous when exactly 1 verified share exists
+  // Fleet-level network aggregate: ONLY unambiguous when exactly 1 verified fresh share exists
   const networkAggregateBytes: StorageCapacityBytesSummary | null =
     networkShares.length === 1 && networkShares[0].aggregateBytes !== null
       ? { ...networkShares[0].aggregateBytes }

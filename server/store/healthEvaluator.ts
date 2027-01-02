@@ -123,9 +123,18 @@ export class HealthEvaluator {
       this.lastObsKey.delete(node.id);
       this.lastDiskSeq.delete(node.id);
       const prefix = `${node.id}:`;
+      const diskPrefix = `${node.id}:disk-full`;
       for (const key of Array.from(this.missingDiskStreak.keys())) {
         if (key.startsWith(prefix)) {
           this.missingDiskStreak.delete(key);
+        }
+      }
+      // On target-swap reinitialization, retire any pre-swap disk alert states silently
+      // so ClusterManager does not emit bogus "resolved" recovery activity for the old host.
+      for (const key of Array.from(this.states.keys())) {
+        if (key === diskPrefix || key.startsWith(`${diskPrefix}:`)) {
+          this.states.delete(key);
+          this.markAlertRetired(node.id, key);
         }
       }
       this.lastAlerts.set(node.id, []);
@@ -476,9 +485,13 @@ export class HealthEvaluator {
 
     // 3. Local storage usage > 92% (keyed on independent storageObservation.localSeq!)
     // - Primary local volume uses alert ID `${node.id}:disk-full`
-    // - Secondary local mounts use opaque ID `${node.id}:disk-full:<opaqueFsId>`
+    // - Secondary local mounts use opaque per-volume ID `${node.id}:disk-full:<opaqueVolId>`
+    //   (evaluating independently constrained APFS sibling volumes even when sharing container `fsId`,
+    //    while skipping exact same-device+same-fsId Linux bind mounts)
     // - Network volumes (`scope === "network"`) NEVER raise disk alerts in PR 1
     // - Same `localSeq` or failed/partial storage polls HOLD active disk alerts
+    // - Positive observation during a `partial` poll resets `missingDiskStreak` so a
+    //   present removable disk cannot be prematurely retired
     // - Confirmed absent removable secondary mounts retire cleanly after 2 successful
     //   local inventories without emitting bogus "resolved" recovery activity
     const diskPrefix = `${node.id}:disk-full`;
@@ -506,6 +519,25 @@ export class HealthEvaluator {
         value: vol.usedPct,
       };
     };
+    const secondaryAlertOpaqueId = (vol: StorageVolume): string => {
+      if (typeof vol.volumeId === "string" && vol.volumeId.trim().length > 0) {
+        return vol.volumeId.trim();
+      }
+      if (typeof vol.fsId === "string" && vol.fsId.trim().length > 0) {
+        return vol.fsId.trim();
+      }
+      return makeOpaqueFsId(`${node.id}:${vol.mount}`);
+    };
+    const isExactBindDuplicate = (
+      vol: StorageVolume,
+      seenFsDevices: Set<string>,
+    ): boolean => {
+      if (!vol.fsId || !vol.device) return false;
+      const key = `${vol.fsId}::${vol.device}`;
+      if (seenFsDevices.has(key)) return true;
+      seenFsDevices.add(key);
+      return false;
+    };
 
     const storageList = Array.isArray(node.storage) ? node.storage : [];
     const localVolumes = storageList.filter((v) => !isNetworkStorageVolume(v));
@@ -521,34 +553,31 @@ export class HealthEvaluator {
       } else if (storageObs.localStatus !== "ok") {
         // Failed (`unavailable`) or `partial` storage poll: hold all existing disk alerts
         // without advancing clear streaks or emitting false "resolved" activity.
-        // If `partial` still observed a local mount >= 92%, raise/refresh its alert while holding others.
+        // For `partial`, reset `missingDiskStreak` for EVERY positively observed local volume
+        // and raise/refresh alerts for any positively observed volume >= 92%.
         const touchedKeys = new Set<string>();
         if (storageObs.localStatus === "partial" && localVolumes.length > 0) {
           const primaryVol = selectPrimaryStorageVolume(
             localVolumes,
             node.platform,
           );
-          if (
-            primaryVol &&
-            isFiniteNum(primaryVol.usedPct) &&
-            primaryVol.usedPct >= 92
-          ) {
-            checkRule("disk-full", makeDiskCondition(primaryVol), 2);
-            touchedKeys.add(diskPrefix);
+          const seenFsDevices = new Set<string>();
+          if (primaryVol) {
+            isExactBindDuplicate(primaryVol, seenFsDevices);
+            this.missingDiskStreak.delete(diskPrefix);
+            if (isFiniteNum(primaryVol.usedPct) && primaryVol.usedPct >= 92) {
+              checkRule("disk-full", makeDiskCondition(primaryVol), 2);
+              touchedKeys.add(diskPrefix);
+            }
           }
-          const primaryFsId =
-            primaryVol?.fsId && primaryVol.fsId.trim()
-              ? primaryVol.fsId.trim()
-              : null;
           for (const vol of localVolumes) {
             if (vol === primaryVol) continue;
-            const volFsId =
-              vol.fsId && vol.fsId.trim()
-                ? vol.fsId.trim()
-                : makeOpaqueFsId(`${node.id}:${vol.mount}`);
-            if (primaryFsId && volFsId === primaryFsId) continue;
-            const ruleKey = `disk-full:${volFsId}`;
+            if (isExactBindDuplicate(vol, seenFsDevices)) continue;
+            const opaqueId = secondaryAlertOpaqueId(vol);
+            const ruleKey = `disk-full:${opaqueId}`;
             const fullKey = `${node.id}:${ruleKey}`;
+            // Positive presence invalidates any prior absence streak even if < 92%!
+            this.missingDiskStreak.delete(fullKey);
             if (
               !touchedKeys.has(fullKey) &&
               isFiniteNum(vol.usedPct) &&
@@ -577,6 +606,10 @@ export class HealthEvaluator {
             localVolumes,
             node.platform,
           );
+          const seenFsDevices = new Set<string>();
+          if (primaryVol) {
+            isExactBindDuplicate(primaryVol, seenFsDevices);
+          }
 
           if (!primaryVol || !isFiniteNum(primaryVol.usedPct)) {
             holdUnknown("disk-full");
@@ -586,18 +619,11 @@ export class HealthEvaluator {
             checkRule("disk-full", null, 2);
           }
 
-          const primaryFsId =
-            primaryVol?.fsId && primaryVol.fsId.trim()
-              ? primaryVol.fsId.trim()
-              : null;
           const seenSecondaryFullKeys = new Set<string>();
           for (const vol of localVolumes) {
             if (vol === primaryVol) continue;
-            const opaqueId =
-              vol.fsId && vol.fsId.trim()
-                ? vol.fsId.trim()
-                : makeOpaqueFsId(`${node.id}:${vol.mount}`);
-            if (primaryFsId && opaqueId === primaryFsId) continue;
+            if (isExactBindDuplicate(vol, seenFsDevices)) continue;
+            const opaqueId = secondaryAlertOpaqueId(vol);
             const ruleKey = `disk-full:${opaqueId}`;
             const fullKey = `${node.id}:${ruleKey}`;
             if (seenSecondaryFullKeys.has(fullKey)) continue;
@@ -614,7 +640,7 @@ export class HealthEvaluator {
           }
 
           // Retire secondary removable disk alerts cleanly after 2 consecutive
-          // confirmed successful local inventories where that fsId is absent.
+          // confirmed successful local inventories where that volume is absent.
           for (const fullKey of activeDiskKeys) {
             if (fullKey === diskPrefix || seenSecondaryFullKeys.has(fullKey)) {
               continue;
@@ -638,6 +664,10 @@ export class HealthEvaluator {
         localVolumes,
         node.platform,
       );
+      const seenFsDevices = new Set<string>();
+      if (primaryVol) {
+        isExactBindDuplicate(primaryVol, seenFsDevices);
+      }
       if (!primaryVol || !isFiniteNum(primaryVol.usedPct)) {
         holdUnknown("disk-full");
       } else if (primaryVol.usedPct >= 92) {
@@ -646,18 +676,11 @@ export class HealthEvaluator {
         checkRule("disk-full", null, 2);
       }
 
-      const primaryFsId =
-        primaryVol?.fsId && primaryVol.fsId.trim()
-          ? primaryVol.fsId.trim()
-          : null;
       const seenSecondaryFullKeys = new Set<string>();
       for (const vol of localVolumes) {
         if (vol === primaryVol) continue;
-        const opaqueId =
-          vol.fsId && vol.fsId.trim()
-            ? vol.fsId.trim()
-            : makeOpaqueFsId(`${node.id}:${vol.mount}`);
-        if (primaryFsId && opaqueId === primaryFsId) continue;
+        if (isExactBindDuplicate(vol, seenFsDevices)) continue;
+        const opaqueId = secondaryAlertOpaqueId(vol);
         const ruleKey = `disk-full:${opaqueId}`;
         const fullKey = `${node.id}:${ruleKey}`;
         if (seenSecondaryFullKeys.has(fullKey)) continue;

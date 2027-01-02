@@ -181,7 +181,7 @@ All numeric resource thresholds (`minAvailableMemoryGiB`, `minAvailableStorageGi
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `minAvailableMemoryGiB` | `number` (`>= 0`) | `null` | Minimum available unified/system memory in GiB (checked against raw `availableBytes`) |
-| `minAvailableStorageGiB` | `number` (`>= 0`) | `null` | Minimum available storage in GiB on target mount (checked against raw `availableBytes`; defaults to primary local volume with `scope !== "network"`) |
+| `minAvailableStorageGiB` | `number` (`>= 0`) | `null` | Minimum available storage in GiB on target mount (checked against raw `availBytes`; defaults to primary local volume with `scope !== "network"`) |
 | `mount` | `string` (starts with `/`) | main local volume | Specific mount to check (`/` on Linux/DGX, `/System/Volumes/Data` or `/` on macOS by default; excludes `scope: "network"` unless explicitly named) |
 | `requireFree` | `boolean` | `true` | Requires online, fresh telemetry, known GPU util `<= maxGpuUtilPct`, active requests `<= maxActiveRequests`, no critical alerts, and no busy TP group |
 | `maxGpuUtilPct` | `number` (`0..100`) | `15` if `requireFree`, else `null` | Maximum allowed GPU utilization percentage (inclusive `<=`) |

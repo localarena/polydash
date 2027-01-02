@@ -1789,14 +1789,22 @@ export class ClusterManager {
     // paths can never enter snapshots, WS frames, alerts, activity, or agent responses.
     for (const node of nodes) {
       if (Array.isArray(node.storage) && node.storage.length > 0) {
+        const hasStorageObs = node.storageObservation !== undefined;
         node.storage = node.storage.map((vol) => {
           const classified = classifyMount(vol.device, vol.fsType);
-          const scope = vol.scope ?? classified.scope;
+          // Preserve `scope: undefined` for display-only fallback volumes (e.g. macOS mactop.volumes)
+          // when `storageObservation` is present so they are never promoted to authoritative `local`.
+          const scope =
+            vol.scope !== undefined
+              ? vol.scope
+              : hasStorageObs
+                ? undefined
+                : classified.scope;
           return {
             ...vol,
             mount: redactMountForDisplay(vol.mount),
             device: classified.sanitizedDevice,
-            scope,
+            ...(scope !== undefined ? { scope } : {}),
             poolLabel: scope === "network" ? classified.poolLabel : null,
           };
         });
@@ -2144,12 +2152,29 @@ export class ClusterManager {
     }
 
     // Emit clean recovery activity events for alerts that cleared (M9)
-    // Skip alerts that were silently retired (e.g. deliberately unmounted removable local disk).
+    // Skip alerts that were silently retired (e.g. deliberately unmounted removable local disk)
+    // and suspend disk alert recovery while a node is offline/sleeping/initializing so going
+    // offline never emits false "resolved — Disk ..." activity before a fresh storage poll confirms it.
+    const offlineOrInitNodeIds = new Set(
+      nodes
+        .filter(
+          (n) =>
+            n.initializing === true ||
+            n.status === "offline" ||
+            n.status === "sleeping",
+        )
+        .map((n) => n.id),
+    );
     for (const [alertId, prev] of this.prevAlerts.entries()) {
       if (currentAlerts.has(alertId)) continue;
       if (retiredAlertIds.has(alertId)) continue;
       if (!activeNodeIds.has(prev.nodeId)) continue;
       if (alertId === `${prev.nodeId}:node-offline`) continue;
+      if (prev.category === "disk" && offlineOrInitNodeIds.has(prev.nodeId)) {
+        // Carry forward suspended disk alert lifecycle state while the node is offline
+        currentAlerts.set(alertId, prev);
+        continue;
+      }
       const activityCategory =
         prev.category === "disk" || prev.category === "gpu"
           ? "node"

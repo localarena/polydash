@@ -177,13 +177,13 @@ const MAC_LOCAL_STORAGE_SCRIPT = `
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 echo "===MOUNT==="
 mount 2>/dev/null || true
-if df -kPY / >/dev/null 2>&1; then
+if LC_ALL=C df -kPY / >/dev/null 2>&1; then
   df_flags="-kPY"
 else
   df_flags="-kP"
 fi
 echo "===DF_LOCAL==="
-df -l $df_flags 2>/dev/null
+LC_ALL=C df -l $df_flags 2>/dev/null
 df_rc=$?
 echo "===DF_LOCAL_RC==="
 echo "$df_rc"
@@ -195,23 +195,23 @@ echo "$df_rc"
  */
 const MAC_NETWORK_STORAGE_SCRIPT = `
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
-if df -kPY / >/dev/null 2>&1; then
+if LC_ALL=C df -kPY / >/dev/null 2>&1; then
   df_flags="-kPY"
 else
   df_flags="-kP"
 fi
 echo "===DF_NET==="
 if command -v timeout >/dev/null 2>&1; then
-  timeout 5 df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  LC_ALL=C timeout 5 df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
   df_rc=$?
 elif command -v gtimeout >/dev/null 2>&1; then
-  gtimeout 5 df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  LC_ALL=C gtimeout 5 df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
   df_rc=$?
 elif command -v perl >/dev/null 2>&1; then
-  perl -e 'alarm 5; exec @ARGV' df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  LC_ALL=C perl -e 'alarm 5; exec @ARGV' df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
   df_rc=$?
 else
-  df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  LC_ALL=C df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
   df_rc=$?
 fi
 echo "===DF_NET_RC==="
@@ -484,6 +484,9 @@ interface MacStorageCache {
   consecutiveLocalFailures: number;
   hasDetectedNetworkMounts: boolean;
   detectedNetworkMountCount: number;
+  authorizedNetworkMounts: Set<string>;
+  netInventoryGen: number;
+  networkVolumesByRawMount: Map<string, StorageVolume>;
   networkVolumes: StorageVolume[];
   networkObservedAt: number | null;
   networkSeq: number;
@@ -505,6 +508,9 @@ function emptyMacStorageCache(): MacStorageCache {
     consecutiveLocalFailures: 0,
     hasDetectedNetworkMounts: false,
     detectedNetworkMountCount: 0,
+    authorizedNetworkMounts: new Set(),
+    netInventoryGen: 0,
+    networkVolumesByRawMount: new Map(),
     networkVolumes: [],
     networkObservedAt: null,
     networkSeq: 0,
@@ -516,11 +522,19 @@ function emptyMacStorageCache(): MacStorageCache {
   };
 }
 
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
 const MAC_MOUNT_LINE_RE = /^(.+?)\s+on\s+(\/.*)\s+\(([^)]+)\)\s*$/;
 const MAC_DF_WITH_TYPE_RE =
-  /^(.*?)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
+  /^(.*?)\s+(\S+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
 const MAC_DF_PLAIN_RE =
-  /^(.*?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
+  /^(.*?)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
 const MAC_VIRTUAL_FS_TYPES = new Set([
   "devfs",
   "autofs",
@@ -630,6 +644,7 @@ export function parseMacDfOutput(
   metaByMount?: ReadonlyMap<string, MacMountMeta>,
 ): {
   volumes: StorageVolume[];
+  rawMounts: string[];
   sawHeader: boolean;
   unparsedLines: number;
 } {
@@ -638,8 +653,8 @@ export function parseMacDfOutput(
   const sawHeader = header.length > 0;
   const hasFsTypeCol = /\bType\b/i.test(header);
 
-  const parsedVols: StorageVolume[] = [];
-  const seenMount = new Set<string>();
+  const parsedEntries: Array<{ rawMount: string; volume: StorageVolume }> = [];
+  const seenRawMount = new Set<string>();
   let unparsedLines = 0;
 
   for (const raw of lines) {
@@ -700,17 +715,19 @@ export function parseMacDfOutput(
       continue;
     }
 
+    if (seenRawMount.has(rawMount)) {
+      continue;
+    }
     const safeMount = redactMountForDisplay(rawMount);
     if (
       !safeMount ||
       !Number.isFinite(totalK) ||
       totalK <= 0 ||
-      !Number.isFinite(availK) ||
-      seenMount.has(safeMount)
+      !Number.isFinite(availK)
     ) {
       continue;
     }
-    seenMount.add(safeMount);
+    seenRawMount.add(rawMount);
 
     const totalBytes = totalK * 1024;
     const availBytes = Math.max(0, availK * 1024);
@@ -720,48 +737,65 @@ export function parseMacDfOutput(
       expectedScope === "local"
         ? computeMacLocalFsId(classified.sanitizedDevice, fsType, rawMount)
         : makeOpaqueFsId(
-            `net:${classified.poolLabel ?? classified.sanitizedDevice}:${safeMount}`,
+            `net:${classified.poolLabel ?? classified.sanitizedDevice}:${rawMount}`,
           );
+    const volumeId = makeOpaqueFsId(`vol:${expectedScope}:${fsId}:${rawMount}`);
 
-    parsedVols.push({
-      mount: safeMount,
-      device: classified.sanitizedDevice,
-      fsType,
-      totalBytes,
-      usedBytes,
-      availBytes,
-      usedPct: round1((usedBytes / totalBytes) * 100),
-      scope: expectedScope,
-      fsId,
-      poolLabel: expectedScope === "network" ? classified.poolLabel : null,
+    parsedEntries.push({
+      rawMount,
+      volume: {
+        mount: safeMount,
+        device: classified.sanitizedDevice,
+        fsType,
+        totalBytes,
+        usedBytes,
+        availBytes,
+        usedPct: round1(Math.min(100, (usedBytes / totalBytes) * 100)),
+        scope: expectedScope,
+        fsId,
+        volumeId,
+        poolLabel: expectedScope === "network" ? classified.poolLabel : null,
+      },
     });
   }
 
   if (expectedScope !== "local") {
-    return { volumes: parsedVols, sawHeader, unparsedLines };
+    return {
+      volumes: parsedEntries.map((e) => e.volume),
+      rawMounts: parsedEntries.map((e) => e.rawMount),
+      sawHeader,
+      unparsedLines,
+    };
   }
 
   // Keep `/System/Volumes/Data` primary over `/`, and deduplicate `/` ONLY when
   // it shares the exact APFS container `fsId` (NEVER equal-capacity heuristics).
-  const dataVol = parsedVols.find((v) => v.mount === "/System/Volumes/Data");
-  const rootVol = parsedVols.find((v) => v.mount === "/");
+  const dataEntry = parsedEntries.find(
+    (e) => e.rawMount === "/System/Volumes/Data",
+  );
+  const rootEntry = parsedEntries.find((e) => e.rawMount === "/");
   const rootSharesDataContainer = Boolean(
-    dataVol &&
-      rootVol &&
-      dataVol.fsId &&
-      rootVol.fsId &&
-      dataVol.fsId === rootVol.fsId,
+    dataEntry &&
+      rootEntry &&
+      dataEntry.volume.fsId &&
+      rootEntry.volume.fsId &&
+      dataEntry.volume.fsId === rootEntry.volume.fsId,
   );
 
-  const ordered: StorageVolume[] = [];
-  if (dataVol) ordered.push(dataVol);
-  for (const vol of parsedVols) {
-    if (vol.mount === "/System/Volumes/Data") continue;
-    if (vol.mount === "/" && rootSharesDataContainer) continue;
-    ordered.push(vol);
+  const orderedEntries: Array<{ rawMount: string; volume: StorageVolume }> = [];
+  if (dataEntry) orderedEntries.push(dataEntry);
+  for (const entry of parsedEntries) {
+    if (entry.rawMount === "/System/Volumes/Data") continue;
+    if (entry.rawMount === "/" && rootSharesDataContainer) continue;
+    orderedEntries.push(entry);
   }
 
-  return { volumes: ordered, sawHeader, unparsedLines };
+  return {
+    volumes: orderedEntries.map((e) => e.volume),
+    rawMounts: orderedEntries.map((e) => e.rawMount),
+    sawHeader,
+    unparsedLines,
+  };
 }
 
 function parseDockerStatus(raw: string): DockerStatus | null {
@@ -2546,11 +2580,46 @@ export class MacCollector implements NodeCollector {
 
     const mountParsed = parseMacMountOutput(mountText);
     if (mountParsed.parsedLines > 0) {
-      this.storageCache.hasDetectedNetworkMounts =
-        mountParsed.networkMounts.length > 0;
-      this.storageCache.detectedNetworkMountCount =
-        mountParsed.networkMounts.length;
-      if (mountParsed.networkMounts.length === 0) {
+      const nextAuthorized = new Set(
+        mountParsed.networkMounts.map((m) => m.mount),
+      );
+      const membershipChanged = !setsEqual(
+        nextAuthorized,
+        this.storageCache.authorizedNetworkMounts,
+      );
+      this.storageCache.hasDetectedNetworkMounts = nextAuthorized.size > 0;
+      this.storageCache.detectedNetworkMountCount = nextAuthorized.size;
+
+      if (membershipChanged) {
+        this.storageCache.netInventoryGen += 1;
+        this.storageCache.authorizedNetworkMounts = nextAuthorized;
+        if (this.netStorageAbort) {
+          this.netStorageAbort.abort();
+          this.netStorageAbort = null;
+        }
+        this.netStorageInFlight = false;
+        for (const rawMount of Array.from(
+          this.storageCache.networkVolumesByRawMount.keys(),
+        )) {
+          if (!nextAuthorized.has(rawMount)) {
+            this.storageCache.networkVolumesByRawMount.delete(rawMount);
+          }
+        }
+        this.storageCache.networkVolumes = Array.from(
+          this.storageCache.networkVolumesByRawMount.values(),
+        );
+        if (nextAuthorized.size === 0) {
+          this.storageCache.networkVolumesByRawMount.clear();
+          this.storageCache.networkVolumes = [];
+          this.storageCache.networkObservedAt = now;
+          this.storageCache.networkStatus = "none";
+          this.storageCache.consecutiveNetFailures = 0;
+          this.storageCache.netNextAttemptAt = 0;
+        } else {
+          this.storageCache.netNextAttemptAt = 0;
+        }
+      } else if (nextAuthorized.size === 0) {
+        this.storageCache.networkVolumesByRawMount.clear();
         this.storageCache.networkVolumes = [];
         this.storageCache.networkObservedAt = now;
         this.storageCache.networkStatus = "none";
@@ -2579,27 +2648,48 @@ export class MacCollector implements NodeCollector {
     }
   }
 
-  private parseNetStoragePoll(stdout: string, now: number): void {
+  private parseNetStoragePoll(
+    stdout: string,
+    now: number,
+    expectedInvGen: number,
+  ): void {
+    if (this.storageCache.netInventoryGen !== expectedInvGen) return;
+
     const sections = splitSections(stdout);
     const dfNetText = sections.get("DF_NET") ?? "";
     const dfRcRaw = (sections.get("DF_NET_RC") ?? "").trim();
     const dfRc = dfRcRaw ? Number(dfRcRaw) : 0;
 
     const parsed = parseMacDfOutput(dfNetText, "network");
-    if (parsed.volumes.length > 0) {
+    const authorized = this.storageCache.authorizedNetworkMounts;
+    const filteredMap = new Map<string, StorageVolume>();
+    for (let i = 0; i < parsed.volumes.length; i += 1) {
+      const rawMount = parsed.rawMounts[i];
+      if (authorized.size > 0 && !authorized.has(rawMount)) continue;
+      filteredMap.set(rawMount, parsed.volumes[i]);
+    }
+    const filteredVolumes = Array.from(filteredMap.values());
+
+    if (filteredVolumes.length > 0) {
       const isPartial =
         (Number.isFinite(dfRc) && dfRc !== 0) ||
         parsed.unparsedLines > 0 ||
-        (this.storageCache.detectedNetworkMountCount > 0 &&
-          parsed.volumes.length < this.storageCache.detectedNetworkMountCount);
-      this.storageCache.networkVolumes = parsed.volumes;
+        (authorized.size > 0 && filteredMap.size < authorized.size);
+      this.storageCache.networkVolumesByRawMount = filteredMap;
+      this.storageCache.networkVolumes = filteredVolumes;
       this.storageCache.networkObservedAt = now;
       this.storageCache.netLastSuccessAt = now;
       this.storageCache.networkSeq += 1;
-      this.storageCache.networkStatus = isPartial ? "partial" : "ok";
-      this.storageCache.consecutiveNetFailures = 0;
-      this.storageCache.netNextAttemptAt = now + NET_STORAGE_POLL_INTERVAL_MS;
+      if (isPartial) {
+        this.storageCache.networkStatus = "partial";
+        this.advanceNetStorageBackoff(now);
+      } else {
+        this.storageCache.networkStatus = "ok";
+        this.storageCache.consecutiveNetFailures = 0;
+        this.storageCache.netNextAttemptAt = now + NET_STORAGE_POLL_INTERVAL_MS;
+      }
     } else if (!this.storageCache.hasDetectedNetworkMounts) {
+      this.storageCache.networkVolumesByRawMount.clear();
       this.storageCache.networkVolumes = [];
       this.storageCache.networkObservedAt = now;
       this.storageCache.networkStatus = "none";
@@ -2610,15 +2700,19 @@ export class MacCollector implements NodeCollector {
     }
   }
 
-  private recordNetStorageFailure(now: number): void {
+  private advanceNetStorageBackoff(now: number): void {
     this.storageCache.consecutiveNetFailures += 1;
-    this.storageCache.networkStatus = "unavailable";
     const backoffMs = Math.min(
       NET_STORAGE_MAX_BACKOFF_MS,
       NET_STORAGE_POLL_INTERVAL_MS *
         Math.pow(2, this.storageCache.consecutiveNetFailures - 1),
     );
     this.storageCache.netNextAttemptAt = now + backoffMs;
+  }
+
+  private recordNetStorageFailure(now: number): void {
+    this.storageCache.networkStatus = "unavailable";
+    this.advanceNetStorageBackoff(now);
   }
 
   /**
@@ -2696,6 +2790,7 @@ export class MacCollector implements NodeCollector {
 
     this.netStorageInFlight = true;
     this.storageCache.netLastAttemptAt = attemptNow;
+    const invGen = this.storageCache.netInventoryGen;
     const ctrl = new AbortController();
     this.netStorageAbort = ctrl;
 
@@ -2707,13 +2802,20 @@ export class MacCollector implements NodeCollector {
       ctrl.signal,
     )
       .then((res) => {
-        if (this.disposed || this.netStorageAbort !== ctrl) return;
-        this.parseNetStoragePoll(res.stdout, Date.now());
+        if (
+          this.disposed ||
+          this.netStorageAbort !== ctrl ||
+          this.storageCache.netInventoryGen !== invGen
+        ) {
+          return;
+        }
+        this.parseNetStoragePoll(res.stdout, Date.now(), invGen);
       })
       .catch((err) => {
         if (
           this.disposed ||
           this.netStorageAbort !== ctrl ||
+          this.storageCache.netInventoryGen !== invGen ||
           isAbortError(err)
         ) {
           return;
@@ -3038,6 +3140,7 @@ export class MacCollector implements NodeCollector {
         publishedAt - this.storageCache.netLastSuccessAt >
           NET_STORAGE_MAX_AGE_MS
       ) {
+        this.storageCache.networkVolumesByRawMount.clear();
         this.storageCache.networkVolumes = [];
         this.storageCache.networkStatus = this.storageCache
           .hasDetectedNetworkMounts
@@ -3914,6 +4017,10 @@ export class MacCollector implements NodeCollector {
               : `/Volumes/${v.name}`;
           const mount = redactMountForDisplay(rawMount);
           const classified = classifyMount(v.name, null);
+          // Display-only fallback when isolated `df`/`mount` has not succeeded:
+          // leave `scope` undefined (NEVER mark authoritative `scope: "local"`)
+          // so unverified `mactop.volumes` entries (e.g. a NAS named "Models")
+          // can never satisfy local-only placement or capacity aggregates.
           return {
             mount,
             device: classified.sanitizedDevice,
@@ -3922,9 +4029,9 @@ export class MacCollector implements NodeCollector {
             usedBytes,
             availBytes,
             usedPct: round1(v.used_percent),
-            scope: classified.scope,
-            fsId: makeOpaqueFsId(`mactop:${mount}`),
-            poolLabel: classified.poolLabel,
+            fsId: null,
+            volumeId: makeOpaqueFsId(`mactop:${rawMount}`),
+            poolLabel: null,
           };
         });
     }

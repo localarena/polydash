@@ -1,28 +1,35 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import type { Socket } from "node:net";
+import net, { type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import type {
   ClusterSnapshot,
   NodeConfig,
   NodeSnapshot,
+  StorageOverviewResponse,
   StorageVolume,
 } from "../shared/types.ts";
 import {
   buildStorageOverview,
+  canonicalizeNetworkShareGroupKey,
   classifyMount,
   computeNodeLocalCapacity,
+  isStorageObservationUsable,
+  isVolumeUsableForCapacity,
   makeOpaqueFsId,
   redactMountForDisplay,
   sanitizeMountDevice,
   selectPrimaryStorageVolume,
+  STORAGE_LOCAL_MAX_AGE_MS,
+  STORAGE_NETWORK_MAX_AGE_MS,
 } from "../shared/storage.ts";
-import { isValidEnergyVendorFilter } from "../shared/energyAccounting.ts";
 import {
   applyClusterSnapshotDelta,
   diffClusterSnapshot,
@@ -50,6 +57,10 @@ import {
   createAgentApiRouter,
   createAgentDiscoveryRouter,
 } from "../server/routes/agentApi.ts";
+import { createStorageApiHandler } from "../server/routes/storageApi.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
 
 const GiB = 1024 ** 3;
 const TiB = 1024 ** 4;
@@ -919,6 +930,14 @@ test("agentApi.ts: missing root + available NAS cannot satisfy default local sto
         poolLabel: "nfs:192.0.2.50:/export/models",
       },
     ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "ok",
+    },
   });
 
   // Verify shared selector directly
@@ -1425,24 +1444,12 @@ test("Demo mode performs zero filesystem scans or remote commands, and GET /api/
     }
   }
 
-  // Verify HTTP endpoint semantics matching server/index.ts
+  // Verify real production Express route handler (`createStorageApiHandler` used by server/index.ts)
   const app = express();
-  app.get("/api/storage", (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
-    const rawVendor = req.query.vendor;
-    let vendor: "all" | "nvidia" | "apple" | "amd" = "all";
-    if (rawVendor !== undefined) {
-      if (
-        typeof rawVendor !== "string" ||
-        !isValidEnergyVendorFilter(rawVendor.trim().toLowerCase())
-      ) {
-        res.status(400).json({ error: "Invalid vendor" });
-        return;
-      }
-      vendor = rawVendor.trim().toLowerCase() as "all" | "nvidia" | "apple" | "amd";
-    }
-    res.json(buildStorageOverview(clusterManager.getLastSnapshot(), { vendor }));
-  });
+  app.get(
+    "/api/storage",
+    createStorageApiHandler(() => clusterManager.getLastSnapshot()),
+  );
 
   // All vendors (in-process Express check — zero TCP sockets)
   const allRes = await invokeExpress(app, { url: "/api/storage" });
@@ -1645,6 +1652,14 @@ test("Audit regressions: Bonjour _ hostnames, single-call macOS df probe, Linux 
         poolLabel: "smb://alice:s3cr3t@nas-1._smb._tcp.local/Models/Users/alice/leak",
       },
     ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "ok",
+    },
   });
   const n2 = makeNodeSnapshot({
     id: "studio-2",
@@ -1664,6 +1679,14 @@ test("Audit regressions: Bonjour _ hostnames, single-call macOS df probe, Linux 
         poolLabel: "smb://bob:otherPass@nas-1._smb._tcp.local/Models",
       },
     ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "ok",
+    },
   });
   const bonjourOverview = buildStorageOverview(
     makeClusterSnapshot([n1, n2], now),
@@ -1715,9 +1738,9 @@ test("Audit regressions: Bonjour _ hostnames, single-call macOS df probe, Linux 
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   macCol.dispose();
-  assert.ok(macScripts["storage-local"]?.includes("if df -kPY / >/dev/null 2>&1; then"));
+  assert.ok(macScripts["storage-local"]?.includes("if LC_ALL=C df -kPY / >/dev/null 2>&1; then"));
   assert.equal(macScripts["storage-local"]?.includes("|| df -l -kP"), false);
-  assert.ok(macScripts["storage-network"]?.includes("if df -kPY / >/dev/null 2>&1; then"));
+  assert.ok(macScripts["storage-network"]?.includes("if LC_ALL=C df -kPY / >/dev/null 2>&1; then"));
   assert.equal(macScripts["storage-network"]?.includes("|| timeout 5 df -kP"), false);
   assert.equal(macScripts["storage-network"]?.includes("|| df -kP"), false);
 
@@ -1887,4 +1910,1139 @@ test("Audit regressions: Bonjour _ hostnames, single-call macOS df probe, Linux 
     afterResetAlerts.some((a) => a.id === "spark-1:disk-full"),
     "localSeq < prevSeq reset must advance evaluation instead of freezing disk alerts",
   );
+});
+
+// ===========================================================================
+// Adversarial Review Regressions (P0 #1–#4, P1 #5–#9, P2 #1–#6, Concurrency & Live Auth)
+// ===========================================================================
+
+test("P0 #1: unavailable and stale storage observations are rejected by placement, prefer:storage ranking, group summaries, and fleet/network aggregates", async () => {
+  const now = Date.now();
+  const staleLocalNode = makeNodeSnapshot({
+    id: "spark-stale-storage",
+    name: "Spark Stale Storage",
+    observedAt: now,
+    lastSeenTs: now,
+    storage: [
+      {
+        mount: "/",
+        device: "/dev/nvme0n1p2",
+        fsType: "ext4",
+        totalBytes: 10 * TiB,
+        usedBytes: 1 * TiB,
+        availBytes: 9 * TiB,
+        usedPct: 10,
+        scope: "local",
+        fsId: makeOpaqueFsId("linux:259:2"),
+      },
+    ],
+    storageObservation: {
+      localObservedAt: now - STORAGE_LOCAL_MAX_AGE_MS - 5_000,
+      localSeq: 4,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 0,
+      networkStatus: "none",
+    },
+  });
+
+  const unavailableLocalNode = makeNodeSnapshot({
+    id: "spark-unavail-storage",
+    name: "Spark Unavail Storage",
+    observedAt: now,
+    lastSeenTs: now,
+    storage: [
+      {
+        mount: "/",
+        device: "/dev/nvme0n1p2",
+        fsType: "ext4",
+        totalBytes: 10 * TiB,
+        usedBytes: 1 * TiB,
+        availBytes: 9 * TiB,
+        usedPct: 10,
+        scope: "local",
+        fsId: makeOpaqueFsId("linux:259:2"),
+      },
+      {
+        mount: "/mnt/nas",
+        device: "192.0.2.50:/export/models",
+        fsType: "nfs4",
+        totalBytes: 20 * TiB,
+        usedBytes: 2 * TiB,
+        availBytes: 18 * TiB,
+        usedPct: 10,
+        scope: "network",
+        fsId: makeOpaqueFsId("net:nas"),
+        poolLabel: "nfs:192.0.2.50:/export/models",
+      },
+    ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 2,
+      localStatus: "unavailable",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "unavailable",
+    },
+  });
+
+  const freshLocalNode = makeNodeSnapshot({
+    id: "spark-fresh",
+    name: "Spark Fresh",
+    observedAt: now,
+    lastSeenTs: now,
+    storage: [
+      {
+        mount: "/",
+        device: "/dev/nvme0n1p2",
+        fsType: "ext4",
+        totalBytes: 2 * TiB,
+        usedBytes: 1 * TiB,
+        availBytes: 1 * TiB,
+        usedPct: 50,
+        scope: "local",
+        fsId: makeOpaqueFsId("linux:259:2"),
+      },
+    ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 3,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 0,
+      networkStatus: "none",
+    },
+  });
+
+  // Helper checks directly
+  assert.equal(isStorageObservationUsable(staleLocalNode.storageObservation, "local", now), false);
+  assert.equal(isStorageObservationUsable(unavailableLocalNode.storageObservation, "local", now), false);
+  assert.equal(isStorageObservationUsable(unavailableLocalNode.storageObservation, "network", now), false);
+  assert.equal(
+    isStorageObservationUsable(
+      {
+        localObservedAt: now,
+        localSeq: 1,
+        localStatus: "ok",
+        networkObservedAt: now - STORAGE_NETWORK_MAX_AGE_MS - 1_000,
+        networkSeq: 1,
+        networkStatus: "ok",
+      },
+      "network",
+      now,
+    ),
+    false,
+  );
+  assert.equal(isStorageObservationUsable(freshLocalNode.storageObservation, "local", now), true);
+
+  // buildStorageOverview excludes stale/unavailable local from fleet totals & suppresses network aggregate when networkStatus=unavailable
+  const overview = buildStorageOverview(
+    makeClusterSnapshot([staleLocalNode, unavailableLocalNode, freshLocalNode], now),
+    { nowMs: now },
+  );
+  assert.equal(overview.totals.coveredNodes, 1);
+  assert.equal(overview.totals.unavailableNodes, 2);
+  assert.equal(overview.totals.localTotalBytes, 2 * TiB);
+  // Cached network row stays visible for display, but aggregateBytes MUST be null!
+  assert.equal(overview.networkShares.length, 1);
+  assert.equal(overview.networkShares[0].aggregateBytes, null);
+  assert.equal(overview.networkAggregateBytes, null);
+  // Cached local rows remain visible on unavailable node with explicit unavailable state
+  const unavailRow = overview.nodes.find((n) => n.nodeId === "spark-unavail-storage")!;
+  assert.equal(unavailRow.storageState, "unavailable");
+  assert.equal(unavailRow.localVolumes.length, 1);
+  assert.equal(unavailRow.localTotalBytes, null);
+
+  // Agent API: placement rejects stale/unavailable for minAvailableStorageGiB, explicit mount, and prefer=storage ranking
+  const configs: NodeConfig[] = [staleLocalNode, unavailableLocalNode, freshLocalNode].map(
+    (n, i) => ({
+      id: n.id,
+      name: n.name,
+      platform: n.platform,
+      host: n.host,
+      connection: "ssh",
+      enabled: true,
+      order: i,
+    }),
+  );
+  const configStore = new ConfigStore({ pollIntervalMs: 2500, nodes: configs });
+  const app = express();
+  app.use(express.json());
+  app.use(
+    "/api/agent",
+    createAgentApiRouter(
+      {
+        getLastSnapshot: () =>
+          makeClusterSnapshot([staleLocalNode, unavailableLocalNode, freshLocalNode], now),
+      },
+      configStore,
+    ),
+  );
+
+  // Default minAvailableStorageGiB=500 -> ONLY spark-fresh is eligible
+  const placeRes = await invokeExpress(app, {
+    url: "/api/agent/placement?minAvailableStorageGiB=500",
+  });
+  const placeJson = placeRes.json() as {
+    ok: boolean;
+    eligible: Array<{ node: { id: string } }>;
+    ineligible: Array<{ id: string; reasons: string[] }>;
+  };
+  assert.equal(placeJson.ok, true);
+  assert.deepEqual(
+    placeJson.eligible.map((c) => c.node.id),
+    ["spark-fresh"],
+  );
+  assert.equal(placeJson.ineligible.length, 2);
+
+  // Explicit network mount while networkStatus=unavailable -> REJECTED!
+  const netMountRes = await invokeExpress(app, {
+    url: "/api/agent/placement?mount=/mnt/nas&minAvailableStorageGiB=100",
+  });
+  const netMountJson = netMountRes.json() as { ok: boolean; eligible: unknown[] };
+  assert.equal(netMountJson.ok, false);
+  assert.equal(netMountJson.eligible.length, 0);
+
+  // prefer=storage without minAvailableStorageGiB -> spark-fresh (1 TiB usable) MUST outrank 9 TiB stale/unavailable nodes!
+  const preferRes = await invokeExpress(app, {
+    url: "/api/agent/placement?prefer=storage",
+  });
+  const preferJson = preferRes.json() as {
+    recommended: { node: { id: string } };
+  };
+  assert.equal(preferJson.recommended.node.id, "spark-fresh");
+});
+
+test("P0 #2 & P0 #4: distinct home mounts survive parsing with distinct IDs, nested /Users & /home paths redact everywhere, private mount queries never cross-match, and rejections omit available mount lists", async () => {
+  // Nested /Users/<name> and /home/<name> paths redacted ANYWHERE
+  assert.equal(
+    redactMountForDisplay("/System/Volumes/Data/Users/alice/Models"),
+    "/System/Volumes/Data/Users/<redacted>/Models",
+  );
+  assert.equal(
+    redactMountForDisplay("/mnt/Users/bob/Models"),
+    "/mnt/Users/<redacted>/Models",
+  );
+  assert.equal(
+    redactMountForDisplay("/var/chroot/home/ops/cache"),
+    "/var/chroot/home/<redacted>/cache",
+  );
+  assert.equal(redactMountForDisplay("/home"), "/home");
+
+  // Two distinct Linux home mounts (/home/alice/models 900 GiB vs /home/bob/models 0 GiB) BOTH survive!
+  const mountinfo = [
+    "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+    "44 26 259:5 / /home/alice/models rw - ext4 /dev/nvme1n1p1 rw",
+    "45 26 259:6 / /home/bob/models rw - ext4 /dev/nvme2n1p1 rw",
+  ].join("\n");
+  const df = [
+    "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+    "/dev/nvme0n1p2 ext4 1000000000 500000000 500000000 50% /",
+    "/dev/nvme1n1p1 ext4 1000000000 100000000 900000000 10% /home/alice/models",
+    "/dev/nvme2n1p1 ext4 1000000000 1000000000 0 100% /home/bob/models",
+  ].join("\n");
+  const mi = parseLinuxMountinfo(mountinfo);
+  const parsed = parseLinuxDfOutput(df, "local", mi.majorMinorByMount);
+  assert.equal(parsed.volumes.length, 3, "Both distinct home mounts must survive parsing");
+  const homeVols = parsed.volumes.filter((v) => v.mount === "/home/<redacted>/models");
+  assert.equal(homeVols.length, 2);
+  assert.notEqual(homeVols[0].fsId, homeVols[1].fsId);
+  assert.notEqual(homeVols[0].volumeId, homeVols[1].volumeId);
+
+  // Agent API placement MUST NEVER match /home/bob/models or /home/ops/models against alice's 900 GiB mount,
+  // MUST redact echoed constraints.mount, and MUST NOT enumerate available mounts in rejection reasons!
+  const now = Date.now();
+  const node = makeNodeSnapshot({
+    id: "spark-home",
+    name: "Spark Home",
+    observedAt: now,
+    lastSeenTs: now,
+    storage: parsed.volumes,
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 0,
+      networkStatus: "none",
+    },
+  });
+  const configStore = new ConfigStore({
+    pollIntervalMs: 2500,
+    nodes: [
+      {
+        id: "spark-home",
+        name: "Spark Home",
+        platform: "dgx-spark",
+        host: "192.0.2.11",
+        connection: "ssh",
+        enabled: true,
+        order: 0,
+      },
+    ],
+  });
+  const app = express();
+  app.use(express.json());
+  app.use(
+    "/api/agent",
+    createAgentApiRouter(
+      { getLastSnapshot: () => makeClusterSnapshot([node], now) },
+      configStore,
+    ),
+  );
+
+  for (const queryMount of [
+    "/home/bob/models",
+    "/home/ops/models",
+    "/System/Volumes/Data/Users/alice/Models",
+  ]) {
+    const res = await invokeExpress(app, {
+      url: `/api/agent/placement?mount=${encodeURIComponent(queryMount)}&minAvailableStorageGiB=100`,
+    });
+    const text = res.text;
+    const json = res.json() as {
+      ok: boolean;
+      constraints: { mount: string | null };
+      ineligible: Array<{ reasons: string[] }>;
+    };
+    assert.equal(json.ok, false, `Private mount query '${queryMount}' must NOT cross-match redacted volume`);
+    assert.equal(text.includes("alice"), false);
+    assert.equal(text.includes("bob"), false);
+    assert.equal(text.includes("/ops/"), false);
+    assert.equal(text.includes("available:"), false, "Rejection reason must omit available mount list");
+    assert.ok(json.constraints.mount?.includes("<redacted>"));
+  }
+
+  // Missing non-private mount also omits available mount list
+  const missingRes = await invokeExpress(app, {
+    url: "/api/agent/placement?mount=/mnt/nonexistent",
+  });
+  assert.equal(missingRes.text.includes("available:"), false);
+});
+
+test("P0 #3: macOS mactop.volumes fallback is display-only (scope: undefined, localStatus: unavailable) and cannot satisfy local placement", async (t) => {
+  const now = Date.now();
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => []);
+
+  const mactopSample = JSON.stringify({
+    cpu_usage: 5,
+    gpu_usage: 4,
+    memory: { total: 128 * GiB, used: 32 * GiB, available: 96 * GiB, pressure_state: "Nominal" },
+    volumes: [
+      { name: "NAS", total_gb: 20000, used_gb: 2000, used_percent: 10 },
+      { name: "Models", total_gb: 8000, used_gb: 1000, used_percent: 12.5 },
+    ],
+  });
+
+  const macExec: MacExecFn = async (_script, _timeoutMs, kind) => {
+    if (kind === "storage-local") {
+      throw new Error("df failed");
+    }
+    if (kind === "slow") {
+      return {
+        stdout: "===STATIC===\nHOSTNAME|studio-1\n===PERFLEVELS===\n===IFCONFIG===\n===ARP===\n===LSOF===\n===NATIV_PIDS===\n===SPLASH_PIDS===\n===MTPLX_PIDS===\n===STRATA_PIDS===\n===DOCKER_STATUS===\nmissing\n===DOCKER===\n",
+        stderr: "",
+        durationMs: 5,
+      };
+    }
+    return {
+      stdout: [
+        "===IOACCEL===",
+        '    "PerformanceStatistics" = {"Device Utilization %"=4}',
+        "===VMSTAT===",
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+        "Pages free: 200000.",
+        "Pages active: 100000.",
+        "===SWAP===",
+        "total = 0.00M used = 0.00M free = 0.00M",
+        "===PRESSURE===",
+        "1",
+        "===MEMSIZE===",
+        String(128 * GiB),
+        "===LOAD===",
+        "{ 0.5 0.4 0.3 }",
+        "===BOOTTIME===",
+        "{ sec = 1749990000, usec = 0 }",
+        "===PS===",
+        "===PCPU===",
+        "===TOPCPU===",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 5,
+    };
+  };
+
+  const cfg: NodeConfig = {
+    id: "studio-mactop-fallback",
+    name: "Studio Mactop Fallback",
+    platform: "apple-silicon",
+    host: "192.0.2.21",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const col = new MacCollector(cfg, probe, macExec, (_node, cb) => {
+    cb.onStdout(Buffer.from(`${mactopSample}\n`, "utf8"));
+    return { stop: () => {} };
+  });
+  try {
+    const snap = await col.poll();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(snap.storageObservation?.localStatus, "unavailable");
+    assert.equal(snap.storage.length, 2, "Display-only mactop volumes remain visible");
+    for (const v of snap.storage) {
+      assert.equal(v.scope, undefined, "mactop fallback must NOT fabricate scope: local");
+      assert.equal(isVolumeUsableForCapacity(v, snap.storageObservation, now), false);
+    }
+
+    const overview = buildStorageOverview(makeClusterSnapshot([snap], now), { nowMs: now });
+    assert.equal(overview.totals.coveredNodes, 0);
+    assert.equal(overview.totals.localTotalBytes, null);
+
+    const configStore = new ConfigStore({ pollIntervalMs: 2500, nodes: [cfg] });
+    const app = express();
+    app.use(express.json());
+    app.use(
+      "/api/agent",
+      createAgentApiRouter({ getLastSnapshot: () => makeClusterSnapshot([snap], now) }, configStore),
+    );
+    const placeRes = await invokeExpress(app, {
+      url: "/api/agent/placement?minAvailableStorageGiB=100",
+    });
+    const placeJson = placeRes.json() as { ok: boolean; eligible: unknown[] };
+    assert.equal(placeJson.ok, false, "mactop.volumes fallback must NEVER satisfy local placement");
+    assert.equal(placeJson.eligible.length, 0);
+  } finally {
+    col.dispose();
+  }
+});
+
+test("P1 #5, #6, #7: offline never emits false disk recovery; partial poll resets missingDiskStreak; APFS sibling quota volume raises independent alert", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "polydash-p1-alerts-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const cfg: NodeConfig = {
+    id: "studio-p1",
+    name: "Studio P1",
+    platform: "apple-silicon",
+    host: "192.0.2.21",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const configStore = new ConfigStore({ pollIntervalMs: 2500, nodes: [cfg] });
+  const cm = new ClusterManager(configStore, {
+    historyFilePath: path.join(tmpDir, "history.json"),
+    tokensFilePath: path.join(tmpDir, "tokens.json"),
+    activityFilePath: path.join(tmpDir, "activity.json"),
+    pricingFilePath: path.join(tmpDir, "pricing.json"),
+    energyFilePath: path.join(tmpDir, "energy.json"),
+    comparisonsFilePath: path.join(tmpDir, "comparisons.json"),
+    calibrationFilePath: path.join(tmpDir, "calibration.json"),
+    achievementsFilePath: path.join(tmpDir, "achievements.json"),
+  });
+  t.after(async () => {
+    await cm.dispose(1000);
+  });
+
+  const cmInternal = cm as unknown as {
+    assembleSnapshot: (nodes: NodeSnapshot[], isBroadcastTick?: boolean) => ClusterSnapshot;
+  };
+  const push = (snap: NodeSnapshot) =>
+    cmInternal.assembleSnapshot([structuredClone(snap)], true);
+
+  const apfsContainerFsId = makeOpaqueFsId("apfs:disk3");
+  const dataVol: StorageVolume = {
+    mount: "/System/Volumes/Data",
+    device: "/dev/disk3s5",
+    fsType: "apfs",
+    totalBytes: 4 * TiB,
+    usedBytes: 1.8 * TiB,
+    availBytes: 2.2 * TiB,
+    usedPct: 45,
+    scope: "local",
+    fsId: apfsContainerFsId,
+    volumeId: makeOpaqueFsId("vol:local:apfs:disk3:/System/Volumes/Data"),
+  };
+  const quotaModelsVol: StorageVolume = {
+    mount: "/Volumes/Models",
+    device: "/dev/disk3s6",
+    fsType: "apfs",
+    totalBytes: 4 * TiB,
+    usedBytes: 3.96 * TiB,
+    availBytes: 0.04 * TiB,
+    usedPct: 99,
+    scope: "local",
+    fsId: apfsContainerFsId, // Same APFS container fsId!
+    volumeId: makeOpaqueFsId("vol:local:apfs:disk3:/Volumes/Models"),
+  };
+  const usbVol: StorageVolume = {
+    mount: "/Volumes/USB",
+    device: "/dev/disk6s1",
+    fsType: "exfat",
+    totalBytes: 1 * TiB,
+    usedBytes: 0.96 * TiB,
+    availBytes: 0.04 * TiB,
+    usedPct: 96,
+    scope: "local",
+    fsId: makeOpaqueFsId("mac:/dev/disk6s1:/Volumes/USB"),
+    volumeId: makeOpaqueFsId("vol:local:disk6:/Volumes/USB"),
+  };
+
+  // P1 #7: capacity dedup counts disk3 ONCE (4 TiB + 1 TiB USB = 5 TiB),
+  // yet APFS sibling /Volumes/Models (99%) STILL gets its own independent disk alert!
+  const cap = computeNodeLocalCapacity([dataVol, quotaModelsVol, usbVol], "apple-silicon")!;
+  assert.equal(cap.distinctFilesystemCount, 2);
+  assert.equal(cap.totalBytes, 5 * TiB);
+
+  const s1 = push(
+    makeNodeSnapshot({
+      id: "studio-p1",
+      name: "Studio P1",
+      platform: "apple-silicon",
+      sampleSeq: 1,
+      storage: [dataVol, quotaModelsVol, usbVol],
+      storageObservation: {
+        localObservedAt: Date.now(),
+        localSeq: 1,
+        localStatus: "ok",
+        networkObservedAt: Date.now(),
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+  );
+  const modelsAlertId = `studio-p1:disk-full:${quotaModelsVol.volumeId}`;
+  const usbAlertId = `studio-p1:disk-full:${usbVol.volumeId}`;
+  assert.ok(s1.alerts.some((a) => a.id === modelsAlertId), "P1 #7: APFS sibling volume at 99% must alert independently");
+  assert.ok(s1.alerts.some((a) => a.id === usbAlertId));
+
+  // P1 #5: Node goes OFFLINE -> MUST NOT emit false "resolved — Disk ..." recovery activity!
+  const sOffline = push(
+    makeNodeSnapshot({
+      id: "studio-p1",
+      name: "Studio P1",
+      platform: "apple-silicon",
+      status: "offline",
+      error: "Connection refused",
+      sampleSeq: 1,
+      storage: [dataVol, quotaModelsVol, usbVol],
+      storageObservation: {
+        localObservedAt: Date.now(),
+        localSeq: 1,
+        localStatus: "ok",
+        networkObservedAt: Date.now(),
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+  );
+  assert.equal(
+    sOffline.activity.some((e) => e.message.includes("resolved")),
+    false,
+    "P1 #5: Going offline must NEVER emit false disk recovery activity",
+  );
+
+  // P1 #6: Node comes back online; USB missing on localSeq=2 (streak=1), then USB POSITIVELY observed on partial localSeq=3 (resets streak to 0!), then missing on localSeq=4 (streak=1 again -> MUST STAY HELD, not prematurely retired!)
+  push(
+    makeNodeSnapshot({
+      id: "studio-p1",
+      name: "Studio P1",
+      platform: "apple-silicon",
+      sampleSeq: 2,
+      storage: [dataVol, quotaModelsVol],
+      storageObservation: {
+        localObservedAt: Date.now(),
+        localSeq: 2,
+        localStatus: "ok",
+        networkObservedAt: Date.now(),
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+  );
+  // Partial observation positively sees USB (even at healthy 50%) -> must reset missingDiskStreak to 0
+  push(
+    makeNodeSnapshot({
+      id: "studio-p1",
+      name: "Studio P1",
+      platform: "apple-silicon",
+      sampleSeq: 3,
+      storage: [dataVol, quotaModelsVol, { ...usbVol, usedPct: 50 }],
+      storageObservation: {
+        localObservedAt: Date.now(),
+        localSeq: 3,
+        localStatus: "partial",
+        networkObservedAt: Date.now(),
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+  );
+  // Subsequent single absent localSeq=4 -> streak is 1 (not 2!), so USB alert MUST NOT be retired yet!
+  const sAfterPartial = push(
+    makeNodeSnapshot({
+      id: "studio-p1",
+      name: "Studio P1",
+      platform: "apple-silicon",
+      sampleSeq: 4,
+      storage: [dataVol, quotaModelsVol],
+      storageObservation: {
+        localObservedAt: Date.now(),
+        localSeq: 4,
+        localStatus: "ok",
+        networkObservedAt: Date.now(),
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+  );
+  assert.ok(
+    sAfterPartial.alerts.some((a) => a.id === usbAlertId),
+    "P1 #6: Partial positive observation must reset missingDiskStreak so a single subsequent absence does not retire the alert",
+  );
+});
+
+test("P1 #8 & #9 & genuinely pending hung-NAS: network inventory gen prunes removed shares, blocks late results, advances backoff on partial output, and never stalls fast/local/slow polls (Linux & macOS)", async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => []);
+
+  // --- A. Linux DgxCollector: pending hung-NAS promise + 2->1 pruning + late superseded rejection + partial backoff ---
+  let linuxMounts = [
+    "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+    "98 26 0:54 / /mnt/nas-a rw - nfs4 192.0.2.50:/export/a rw",
+    "99 26 0:55 / /mnt/nas-b rw - nfs4 192.0.2.51:/export/b rw",
+  ];
+  const pendingNetJobs: Array<{
+    resolve: (res: { stdout: string; stderr: string; durationMs: number }) => void;
+    signal?: AbortSignal;
+  }> = [];
+  let corePolls = 0;
+  let localPolls = 0;
+  let slowPolls = 0;
+
+  const dgxExec: DgxExecFn = (_script, _timeoutMs, kind, signal) => {
+    if (kind === "core") {
+      corePolls += 1;
+      return Promise.resolve({
+        stdout: "===GPU===\n===GPU_APPS===\n===GPU_PROC_ARGS===\n===AMD_GPU===\n===MEMINFO===\nMemTotal: 1000 kB\n===STAT===\ncpu 1 0 1 10\n===LOAD===\n0.1 0.1 0.1 1/1 1\n===UPTIME===\n10.0 20.0\n===DISKSTATS===\n===NETDEV===\n===HWMON===\n===RDMA===\n",
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    if (kind === "slow") {
+      slowPolls += 1;
+      return Promise.resolve({
+        stdout: "===STATIC===\nHOSTNAME|spark-1\n===IPADDR===\n===LINKS===\n===DOCKER_STATUS===\nrunning|28.1.1|1|1\n===DOCKER===\n===PORTS===\n===PORT_PROC_ARGS===\n",
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    if (kind === "storage-local") {
+      localPolls += 1;
+      return Promise.resolve({
+        stdout: [
+          "===MOUNTINFO===",
+          ...linuxMounts,
+          "===DF_LOCAL===",
+          "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+          "/dev/nvme0n1p2 ext4 2000000 500000 1500000 25% /",
+          "===DF_LOCAL_RC===",
+          "0",
+        ].join("\n"),
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    // Genuinely pending network job!
+    return new Promise((resolve) => {
+      pendingNetJobs.push({ resolve, signal });
+    });
+  };
+
+  const dgx = new DgxCollector(
+    {
+      id: "spark-net",
+      name: "Spark Net",
+      platform: "dgx-spark",
+      host: "192.0.2.11",
+      connection: "ssh",
+      enabled: true,
+      order: 0,
+    },
+    probe,
+    dgxExec,
+  );
+  try {
+    // Poll 1: local completes & spawns pending network job #0 (NEVER resolves yet!)
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pendingNetJobs.length, 1);
+
+    // Multiple fast, slow, and local polls MUST complete while network job #0 stays genuinely pending!
+    for (let i = 0; i < 3; i += 1) {
+      now += 16_000;
+      const snap = await dgx.poll();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(snap.status, "online");
+      assert.equal(snap.dockerStatus?.running, true);
+      assert.equal(snap.storage.some((v) => v.mount === "/"), true);
+    }
+    assert.ok(corePolls >= 4 && slowPolls >= 2 && localPolls >= 2);
+    assert.equal(pendingNetJobs.length, 1, "Hung pending network job stays single-flight");
+
+    // P1 #9: Resolve network job #0 with PARTIAL output (only nas-a returned + df_rc=124 timeout)
+    pendingNetJobs[0].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        "192.0.2.50:/export/a nfs4 10000000 2000000 8000000 20% /mnt/nas-a",
+        "===DF_NET_RC===",
+        "124",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 5000,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 2500;
+    const snapPartial = await dgx.poll();
+    assert.equal(snapPartial.storageObservation?.networkStatus, "partial");
+    assert.equal(snapPartial.storage.filter((v) => v.scope === "network").length, 1);
+
+    // After 60s (1st backoff = 60s), job #1 launches; resolve PARTIAL again -> 2nd backoff MUST be 120s (not reset to 60s!)
+    now += 61_000;
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pendingNetJobs.length, 2);
+    pendingNetJobs[1].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        "192.0.2.50:/export/a nfs4 10000000 2000000 8000000 20% /mnt/nas-a",
+        "===DF_NET_RC===",
+        "124",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 5000,
+    });
+    await new Promise((r) => setImmediate(r));
+    // At +65s (< 120s backoff), job #2 MUST NOT launch!
+    now += 65_000;
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pendingNetJobs.length, 2, "P1 #9: Partial output must advance exponential backoff (120s), not reset to 60s");
+
+    // P1 #8: Unmount nas-a (2->1: only nas-b remains) -> immediately prunes nas-a, bumps netInventoryGen, launches job #2
+    linuxMounts = [
+      "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+      "99 26 0:55 / /mnt/nas-b rw - nfs4 192.0.2.51:/export/b rw",
+    ];
+    now += 16_000;
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pendingNetJobs.length, 3);
+    now += 2500;
+    const snapPruned = await dgx.poll();
+    assert.equal(
+      snapPruned.storage.some((v) => v.mount === "/mnt/nas-a"),
+      false,
+      "P1 #8: Removed share nas-a must be pruned immediately on 2->1 mountinfo change",
+    );
+
+    // Now unmount nas-b too (1->0) while job #2 is still in flight -> aborts job #2 and rejects late resolution!
+    linuxMounts = ["26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw"];
+    now += 16_000;
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pendingNetJobs[2].signal?.aborted, true, "P1 #8: 1->0 unmount must abort in-flight network job");
+    // Late superseded callback resolves after abort -> MUST NOT republish nas-b!
+    pendingNetJobs[2].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        "192.0.2.51:/export/b nfs4 10000000 2000000 8000000 20% /mnt/nas-b",
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 20,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 2500;
+    const snapEmptyNet = await dgx.poll();
+    assert.equal(snapEmptyNet.storage.filter((v) => v.scope === "network").length, 0);
+    assert.equal(snapEmptyNet.storageObservation?.networkStatus, "none");
+  } finally {
+    dgx.dispose();
+  }
+
+  // --- B. macOS MacCollector: network concurrency + metadata updateConfig + target swap + dispose ---
+  const macPendingLocal: Array<{
+    resolve: (res: { stdout: string; stderr: string; durationMs: number }) => void;
+    signal?: AbortSignal;
+  }> = [];
+  const macPendingNet: Array<{
+    resolve: (res: { stdout: string; stderr: string; durationMs: number }) => void;
+    signal?: AbortSignal;
+  }> = [];
+  const macExec: MacExecFn = (_script, _timeoutMs, kind, signal) => {
+    if (kind === "storage-local") {
+      return new Promise((resolve) => {
+        macPendingLocal.push({ resolve, signal });
+      });
+    }
+    if (kind === "storage-network") {
+      return new Promise((resolve) => {
+        macPendingNet.push({ resolve, signal });
+      });
+    }
+    if (kind === "slow") {
+      return Promise.resolve({
+        stdout: "===STATIC===\nHOSTNAME|studio-1\n===PERFLEVELS===\n===IFCONFIG===\n===ARP===\n===LSOF===\n===NATIV_PIDS===\n===SPLASH_PIDS===\n===MTPLX_PIDS===\n===STRATA_PIDS===\n===DOCKER_STATUS===\nmissing\n===DOCKER===\n",
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    return Promise.resolve({
+      stdout: "===IOACCEL===\n===VMSTAT===\nPages free: 100.\n===SWAP===\ntotal = 0.00M used = 0.00M free = 0.00M\n===PRESSURE===\n1\n===MEMSIZE===\n137438953472\n===LOAD===\n{ 0.5 0.4 0.3 }\n===BOOTTIME===\n{ sec = 1749990000, usec = 0 }\n===PS===\n===PCPU===\n===TOPCPU===\n",
+      stderr: "",
+      durationMs: 5,
+    });
+  };
+  const macCfg: NodeConfig = {
+    id: "mac-conc",
+    name: "Mac Conc",
+    platform: "apple-silicon",
+    host: "192.0.2.21",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const mac = new MacCollector(macCfg, probe, macExec);
+  try {
+    await mac.poll();
+    assert.equal(macPendingLocal.length, 1);
+    // Metadata-only updateConfig must NOT abort in-flight Mac local storage job
+    mac.updateConfig({ ...macCfg, name: "Mac Conc Renamed" });
+    assert.equal(macPendingLocal[0].signal?.aborted, false);
+    macPendingLocal[0].resolve({
+      stdout: [
+        "===MOUNT===",
+        "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled)",
+        "//192.0.2.50/models on /Volumes/NAS (smbfs, nodev)",
+        "===DF_LOCAL===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        "/dev/disk3s5 apfs 2000000 500000 1500000 25% /System/Volumes/Data",
+        "===DF_LOCAL_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 5,
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(macPendingNet.length, 1);
+
+    // Target swap aborts in-flight macOS network storage job
+    mac.updateConfig({ ...macCfg, host: "192.0.2.22" });
+    assert.equal(macPendingNet[0].signal?.aborted, true);
+    // Late resolution of aborted macOS network job must NOT publish
+    macPendingNet[0].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        "//192.0.2.50/models smbfs 1000000 200000 800000 20% /Volumes/NAS",
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 5,
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(mac.getLastSnapshot().storage.length, 0);
+  } finally {
+    mac.dispose();
+  }
+});
+
+test("P2 #1–#6: case-sensitive export paths, conflicting headroom -> null aggregate, LC_ALL=C + localized header, negative signed avail blocks, unsigned opaque IDs, and request-time staleness / degraded exclusion", () => {
+  // P2 #1: Preserve case of export path while normalizing protocol + host
+  assert.notEqual(
+    canonicalizeNetworkShareGroupKey("nfs:NAS.Local:/Models"),
+    canonicalizeNetworkShareGroupKey("nfs:nas.local:/models"),
+  );
+  assert.equal(
+    canonicalizeNetworkShareGroupKey("nfs:NAS.Local:/Models"),
+    canonicalizeNetworkShareGroupKey("nfs:nas.local:/Models"),
+  );
+
+  // P2 #2: Same totalBytes (20 TiB) but conflicting availBytes (15 TiB vs 5 TiB) -> aggregateBytes: null!
+  const now = 1_750_000_000_000;
+  const shareNodeA = makeNodeSnapshot({
+    id: "spark-a",
+    name: "Spark A",
+    observedAt: now,
+    storage: [
+      {
+        mount: "/mnt/nas",
+        device: "192.0.2.50:/export/Models",
+        fsType: "nfs4",
+        totalBytes: 20 * TiB,
+        usedBytes: 5 * TiB,
+        availBytes: 15 * TiB,
+        usedPct: 25,
+        scope: "network",
+      },
+    ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "ok",
+    },
+  });
+  const shareNodeB = makeNodeSnapshot({
+    id: "spark-b",
+    name: "Spark B",
+    observedAt: now,
+    storage: [
+      {
+        mount: "/mnt/nas",
+        device: "192.0.2.50:/export/Models",
+        fsType: "nfs4",
+        totalBytes: 20 * TiB,
+        usedBytes: 15 * TiB,
+        availBytes: 5 * TiB,
+        usedPct: 75,
+        scope: "network",
+      },
+    ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "ok",
+    },
+  });
+  const conflictOverview = buildStorageOverview(
+    makeClusterSnapshot([shareNodeA, shareNodeB], now),
+    { nowMs: now },
+  );
+  assert.equal(conflictOverview.networkShares.length, 1);
+  assert.equal(
+    conflictOverview.networkShares[0].aggregateBytes,
+    null,
+    "P2 #2: Conflicting available headroom must yield aggregateBytes: null",
+  );
+  assert.ok(conflictOverview.networkShares[0].aggregateAmbiguousReason);
+
+  // P2 #3 & #4: Localized German df header parses cleanly (0 unparsedLines) AND negative signed availK clamps to 0 instead of dropping row
+  const germanNegativeDf = [
+    "Dateisystem    Typ  1024-Blöcke    Benutzt Verfügbar Kapazität Eingehängt auf",
+    "/dev/nvme0n1p2 ext4  1000000000 1000001024     -1024      101% /",
+  ].join("\n");
+  const parsedNeg = parseLinuxDfOutput(germanNegativeDf, "local");
+  assert.equal(parsedNeg.unparsedLines, 0, "Localized header must not trigger unparsedLines");
+  assert.equal(parsedNeg.volumes.length, 1, "Negative signed available blocks must NOT drop the row");
+  assert.equal(parsedNeg.volumes[0].availBytes, 0);
+  assert.equal(parsedNeg.volumes[0].usedPct, 100);
+
+  // P2 #5: makeOpaqueFsId ALWAYS emits unsigned 12-hex-char IDs (never negative `-`)
+  for (let i = 0; i < 500; i += 1) {
+    const id = makeOpaqueFsId(`seed-${i}-/mnt/disk-${i * 7919}`);
+    assert.match(id, /^fs-[0-9a-f]{12}$/, `Invalid opaque ID '${id}'`);
+  }
+
+  // P2 #6: Request-time `now` marks old snapshot stale AND excludes `degraded` nodes from fleet totals
+  const oldTs = Date.now() - 120_000;
+  const agedNode = makeNodeSnapshot({
+    id: "spark-aged",
+    observedAt: oldTs,
+    lastSeenTs: oldTs,
+    storage: [
+      {
+        mount: "/",
+        device: "/dev/nvme0n1p2",
+        fsType: "ext4",
+        totalBytes: 4 * TiB,
+        usedBytes: 1 * TiB,
+        availBytes: 3 * TiB,
+        usedPct: 25,
+        scope: "local",
+      },
+    ],
+  });
+  const degradedNode = makeNodeSnapshot({
+    id: "spark-degraded",
+    status: "degraded",
+    observedAt: Date.now(),
+    lastSeenTs: Date.now(),
+    storage: [
+      {
+        mount: "/",
+        device: "/dev/nvme0n1p2",
+        fsType: "ext4",
+        totalBytes: 4 * TiB,
+        usedBytes: 1 * TiB,
+        availBytes: 3 * TiB,
+        usedPct: 25,
+        scope: "local",
+      },
+    ],
+  });
+  // Omit options.nowMs -> must use Date.now(), NOT old snapshot.generatedAt!
+  const reqTimeOverview = buildStorageOverview(
+    makeClusterSnapshot([agedNode, degradedNode], oldTs),
+  );
+  assert.equal(reqTimeOverview.totals.coveredNodes, 0);
+  assert.equal(reqTimeOverview.totals.localTotalBytes, null);
+  assert.equal(
+    reqTimeOverview.nodes.find((n) => n.nodeId === "spark-aged")?.storageState,
+    "stale",
+  );
+  assert.equal(
+    reqTimeOverview.nodes.find((n) => n.nodeId === "spark-degraded")?.storageState,
+    "unavailable",
+  );
+});
+
+// ===========================================================================
+// Live Loopback: Real server/index.ts GET /api/storage with POLYDASH_AUTH_READ=1
+// ===========================================================================
+
+async function canLoopbackConnect(): Promise<boolean> {
+  return await new Promise<boolean>((resolve) => {
+    const srv = net.createServer();
+    srv.once("error", () => resolve(false));
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => resolve(false));
+        return;
+      }
+      const sock = net.createConnection({ host: "127.0.0.1", port: addr.port });
+      sock.once("connect", () => {
+        sock.destroy();
+        srv.close(() => resolve(true));
+      });
+      sock.once("error", () => {
+        sock.destroy();
+        srv.close(() => resolve(false));
+      });
+    });
+  });
+}
+
+async function getFreePort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => reject(new Error("Could not allocate port")));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForHealth(child: ChildProcess, port: number): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  let stderrBuf = "";
+  child.stderr?.on("data", (d) => {
+    stderrBuf += d.toString();
+  });
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`Server exited early (${child.exitCode}): ${stderrBuf}`);
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      if (res.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Server did not become healthy in time: ${stderrBuf}`);
+}
+
+test("Live GET /api/storage enforces POLYDASH_AUTH_READ, returns Cache-Control: no-store, and filters by ?vendor=", async (t) => {
+  if (!(await canLoopbackConnect())) {
+    t.skip(
+      "Loopback TCP connect blocked by sandbox; re-run outside sandbox to execute live GET /api/storage auth test",
+    );
+    return;
+  }
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const adminToken = "storage-admin-token-123";
+  const readToken = "storage-read-token-456";
+
+  const child = spawn(process.execPath, ["server/index.ts"], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      BIND_HOST: "127.0.0.1",
+      POLYDASH_DEMO: "1",
+      POLYDASH_TOKEN: adminToken,
+      POLYDASH_READ_TOKEN: readToken,
+      POLYDASH_AUTH_READ: "1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  try {
+    await waitForHealth(child, port);
+
+    // Unauthenticated -> 401
+    const unauth = await fetch(`${baseUrl}/api/storage`);
+    assert.equal(unauth.status, 401);
+
+    // Read-token authenticated -> 200 with Cache-Control: no-store
+    const okRes = await fetch(`${baseUrl}/api/storage`, {
+      headers: { Authorization: `Bearer ${readToken}` },
+    });
+    assert.equal(okRes.status, 200);
+    assert.match(okRes.headers.get("cache-control") ?? "", /no-store/i);
+    const body = (await okRes.json()) as StorageOverviewResponse;
+    assert.equal(body.vendor, "all");
+    assert.equal(body.totals.coveredNodes, 6);
+    assert.deepEqual(body.networkShares, []);
+
+    // Vendor filter
+    const appleRes = await fetch(`${baseUrl}/api/storage?vendor=apple`, {
+      headers: { Authorization: `Bearer ${readToken}` },
+    });
+    assert.equal(appleRes.status, 200);
+    const appleBody = (await appleRes.json()) as StorageOverviewResponse;
+    assert.equal(appleBody.totals.coveredNodes, 2);
+
+    // Invalid vendor -> 400
+    const badRes = await fetch(`${baseUrl}/api/storage?vendor=invalid`, {
+      headers: { Authorization: `Bearer ${readToken}` },
+    });
+    assert.equal(badRes.status, 400);
+    assert.match(badRes.headers.get("cache-control") ?? "", /no-store/i);
+  } finally {
+    child.kill("SIGTERM");
+    await new Promise<void>((resolve) => {
+      if (child.exitCode !== null) resolve();
+      else child.once("exit", () => resolve());
+    });
+  }
 });

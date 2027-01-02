@@ -12,7 +12,6 @@ import type {
   EnergyPeriodPreset,
   EnergyVendorFilter,
   NodeHistoryResponse,
-  StorageVendorFilter,
   WsMessage,
 } from "../shared/types.ts";
 import { NODE_HISTORY_CURSOR_HEADER } from "../shared/types.ts";
@@ -20,7 +19,6 @@ import {
   isValidEnergyPeriodPreset,
   isValidEnergyVendorFilter,
 } from "../shared/energyAccounting.ts";
-import { buildStorageOverview } from "../shared/storage.ts";
 import {
   isWsResyncRequestMessage,
   parseWsProtocolVersion,
@@ -40,6 +38,7 @@ import {
   createAgentApiRouter,
   createAgentDiscoveryRouter,
 } from "./routes/agentApi.ts";
+import { createStorageApiHandler } from "./routes/storageApi.ts";
 import { ClusterManager } from "./store/clusterManager.ts";
 import { historySince } from "./store/historyStore.ts";
 import { WsSnapshotBroadcaster } from "./wsStream.ts";
@@ -895,26 +894,10 @@ app.get("/api/achievements", (_req, res) => {
   res.json(clusterManager.getAchievementsReport());
 });
 
-app.get("/api/storage", (req, res) => {
-  res.setHeader("Cache-Control", "no-store");
-  const rawVendor = req.query.vendor;
-  let vendor: StorageVendorFilter = "all";
-  if (rawVendor !== undefined) {
-    if (
-      typeof rawVendor !== "string" ||
-      !isValidEnergyVendorFilter(rawVendor.trim().toLowerCase())
-    ) {
-      res.status(400).json({
-        error:
-          "Invalid 'vendor' query parameter (expected all, nvidia, apple, or amd)",
-      });
-      return;
-    }
-    vendor = rawVendor.trim().toLowerCase() as StorageVendorFilter;
-  }
-  const snap = clusterManager.getLastSnapshot();
-  res.json(buildStorageOverview(snap, { vendor }));
-});
+app.get(
+  "/api/storage",
+  createStorageApiHandler(() => clusterManager.getLastSnapshot()),
+);
 
 app.get("/api/pricing", (_req, res) => {
   res.setHeader("Cache-Control", "no-store");

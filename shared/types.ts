@@ -268,8 +268,10 @@ export interface StorageVolume {
   usedPct: number;
   /** Explicit local vs. network mount classification (optional for legacy snapshots). */
   scope?: StorageVolumeScope;
-  /** Stable opaque filesystem/container ID (Linux mountinfo major:minor or macOS APFS container diskX hash). */
+  /** Stable opaque filesystem/container ID (Linux mountinfo major:minor or macOS APFS container diskX hash) used for capacity-pool deduplication. */
   fsId?: string | null;
+  /** Stable opaque per-volume mount ID derived from unredacted mount identity (distinct across APFS sibling volumes sharing `fsId` and redacted home mounts). */
+  volumeId?: string | null;
   /** Safe sanitized display label for network mounts (never contains raw credentials or private usernames). */
   poolLabel?: string | null;
 }

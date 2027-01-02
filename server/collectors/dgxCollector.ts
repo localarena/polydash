@@ -366,7 +366,7 @@ const LINUX_LOCAL_STORAGE_SCRIPT = `
 echo "===MOUNTINFO==="
 cat /proc/self/mountinfo 2>/dev/null || true
 echo "===DF_LOCAL==="
-df -l -kP -T -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null
+LC_ALL=C df -l -kP -T -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null
 df_rc=$?
 echo "===DF_LOCAL_RC==="
 echo "$df_rc"
@@ -381,10 +381,10 @@ echo "$df_rc"
 const LINUX_NETWORK_STORAGE_SCRIPT = `
 echo "===DF_NET==="
 if command -v timeout >/dev/null 2>&1; then
-  timeout 5 df -kP -T -t nfs -t nfs3 -t nfs4 -t cifs -t smb -t smb2 -t smb3 -t smbfs -t afpfs -t fuse.sshfs -t sshfs -t webdav -t davfs -t fuse.davfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t fuse.rclone -t rclone 2>/dev/null
+  LC_ALL=C timeout 5 df -kP -T -t nfs -t nfs3 -t nfs4 -t cifs -t smb -t smb2 -t smb3 -t smbfs -t afpfs -t fuse.sshfs -t sshfs -t webdav -t davfs -t fuse.davfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t fuse.rclone -t rclone 2>/dev/null
   df_rc=$?
 else
-  df -kP -T -t nfs -t nfs3 -t nfs4 -t cifs -t smb -t smb2 -t smb3 -t smbfs -t afpfs -t fuse.sshfs -t sshfs -t webdav -t davfs -t fuse.davfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t fuse.rclone -t rclone 2>/dev/null
+  LC_ALL=C df -kP -T -t nfs -t nfs3 -t nfs4 -t cifs -t smb -t smb2 -t smb3 -t smbfs -t afpfs -t fuse.sshfs -t sshfs -t webdav -t davfs -t fuse.davfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t fuse.rclone -t rclone 2>/dev/null
   df_rc=$?
 fi
 echo "===DF_NET_RC==="
@@ -1083,6 +1083,9 @@ interface LinuxStorageCache {
   consecutiveLocalFailures: number;
   hasDetectedNetworkMounts: boolean;
   detectedNetworkMountCount: number;
+  authorizedNetworkMounts: Set<string>;
+  netInventoryGen: number;
+  networkVolumesByRawMount: Map<string, StorageVolume>;
   networkVolumes: StorageVolume[];
   networkObservedAt: number | null;
   networkSeq: number;
@@ -1104,6 +1107,9 @@ function emptyLinuxStorageCache(): LinuxStorageCache {
     consecutiveLocalFailures: 0,
     hasDetectedNetworkMounts: false,
     detectedNetworkMountCount: 0,
+    authorizedNetworkMounts: new Set(),
+    netInventoryGen: 0,
+    networkVolumesByRawMount: new Map(),
     networkVolumes: [],
     networkObservedAt: null,
     networkSeq: 0,
@@ -1113,6 +1119,14 @@ function emptyLinuxStorageCache(): LinuxStorageCache {
     netLastSuccessAt: 0,
     consecutiveNetFailures: 0,
   };
+}
+
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
 }
 
 function unescapeMountinfoField(raw: string): string {
@@ -1183,10 +1197,12 @@ export function parseLinuxMountinfo(text: string): LinuxMountinfoParsed {
 }
 
 const DF_POSIX_WITH_TYPE_RE =
-  /^(.*?)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
+  /^(.*?)\s+(\S+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
 
 /**
- * Parse POSIX `df -kP -T` output safely even when source or mount paths contain spaces.
+ * Parse POSIX `df -kP -T` output safely even when source or mount paths contain spaces,
+ * or when GNU `df` reports negative signed available blocks due to reserved space.
+ * Deduplicates strictly by ORIGINAL unredacted mount path before display redaction.
  */
 export function parseLinuxDfOutput(
   text: string,
@@ -1194,11 +1210,13 @@ export function parseLinuxDfOutput(
   majorMinorByMount?: ReadonlyMap<string, string>,
 ): {
   volumes: StorageVolume[];
+  rawMounts: string[];
   sawHeader: boolean;
   unparsedLines: number;
 } {
   const volumes: StorageVolume[] = [];
-  const seenMount = new Set<string>();
+  const rawMounts: string[] = [];
+  const seenRawMount = new Set<string>();
   let sawHeader = false;
   let unparsedLines = 0;
 
@@ -1211,6 +1229,11 @@ export function parseLinuxDfOutput(
     }
     const match = DF_POSIX_WITH_TYPE_RE.exec(line);
     if (!match) {
+      // Tolerate localized df header line (e.g. German "Dateisystem ...") as header if first line
+      if (!sawHeader && volumes.length === 0 && !line.startsWith("/")) {
+        sawHeader = true;
+        continue;
+      }
       unparsedLines += 1;
       continue;
     }
@@ -1230,8 +1253,11 @@ export function parseLinuxDfOutput(
       continue;
     }
 
+    if (seenRawMount.has(rawMount)) {
+      continue;
+    }
     const safeMount = redactMountForDisplay(rawMount);
-    if (!safeMount || seenMount.has(safeMount)) {
+    if (!safeMount) {
       continue;
     }
 
@@ -1241,7 +1267,7 @@ export function parseLinuxDfOutput(
     if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
       continue;
     }
-    seenMount.add(safeMount);
+    seenRawMount.add(rawMount);
 
     let fsId: string;
     if (expectedScope === "local") {
@@ -1251,10 +1277,12 @@ export function parseLinuxDfOutput(
         : makeOpaqueFsId(`linux-dev:${classified.sanitizedDevice}:${rawMount}`);
     } else {
       fsId = makeOpaqueFsId(
-        `net:${classified.poolLabel ?? classified.sanitizedDevice}:${safeMount}`,
+        `net:${classified.poolLabel ?? classified.sanitizedDevice}:${rawMount}`,
       );
     }
+    const volumeId = makeOpaqueFsId(`vol:${expectedScope}:${fsId}:${rawMount}`);
 
+    rawMounts.push(rawMount);
     volumes.push({
       mount: safeMount,
       device: classified.sanitizedDevice,
@@ -1262,14 +1290,15 @@ export function parseLinuxDfOutput(
       totalBytes,
       usedBytes,
       availBytes,
-      usedPct: round1((usedBytes / totalBytes) * 100),
+      usedPct: round1(Math.min(100, (usedBytes / totalBytes) * 100)),
       scope: expectedScope,
       fsId,
+      volumeId,
       poolLabel: expectedScope === "network" ? classified.poolLabel : null,
     });
   }
 
-  return { volumes, sawHeader, unparsedLines };
+  return { volumes, rawMounts, sawHeader, unparsedLines };
 }
 
 export class DgxCollector implements NodeCollector {
@@ -1579,11 +1608,47 @@ export class DgxCollector implements NodeCollector {
 
     const mountinfo = parseLinuxMountinfo(mountinfoText);
     if (mountinfo.parsedLines > 0) {
-      this.storageCache.hasDetectedNetworkMounts =
-        mountinfo.networkMounts.length > 0;
-      this.storageCache.detectedNetworkMountCount =
-        mountinfo.networkMounts.length;
-      if (mountinfo.networkMounts.length === 0) {
+      const nextAuthorized = new Set(mountinfo.networkMounts.map((m) => m.mount));
+      const membershipChanged = !setsEqual(
+        nextAuthorized,
+        this.storageCache.authorizedNetworkMounts,
+      );
+      this.storageCache.hasDetectedNetworkMounts = nextAuthorized.size > 0;
+      this.storageCache.detectedNetworkMountCount = nextAuthorized.size;
+
+      if (membershipChanged) {
+        this.storageCache.netInventoryGen += 1;
+        this.storageCache.authorizedNetworkMounts = nextAuthorized;
+        // Abort any in-flight network job authorized by the superseded mount inventory
+        if (this.netStorageAbort) {
+          this.netStorageAbort.abort();
+          this.netStorageAbort = null;
+        }
+        this.netStorageInFlight = false;
+        // Immediately prune any cached network volumes no longer mounted
+        for (const rawMount of Array.from(
+          this.storageCache.networkVolumesByRawMount.keys(),
+        )) {
+          if (!nextAuthorized.has(rawMount)) {
+            this.storageCache.networkVolumesByRawMount.delete(rawMount);
+          }
+        }
+        this.storageCache.networkVolumes = Array.from(
+          this.storageCache.networkVolumesByRawMount.values(),
+        );
+        if (nextAuthorized.size === 0) {
+          this.storageCache.networkVolumesByRawMount.clear();
+          this.storageCache.networkVolumes = [];
+          this.storageCache.networkObservedAt = now;
+          this.storageCache.networkStatus = "none";
+          this.storageCache.consecutiveNetFailures = 0;
+          this.storageCache.netNextAttemptAt = 0;
+        } else {
+          // Allow prompt refresh for newly authorized/changed network mount set
+          this.storageCache.netNextAttemptAt = 0;
+        }
+      } else if (nextAuthorized.size === 0) {
+        this.storageCache.networkVolumesByRawMount.clear();
         this.storageCache.networkVolumes = [];
         this.storageCache.networkObservedAt = now;
         this.storageCache.networkStatus = "none";
@@ -1614,27 +1679,49 @@ export class DgxCollector implements NodeCollector {
     }
   }
 
-  private parseNetStoragePoll(stdout: string, now: number): void {
+  private parseNetStoragePoll(
+    stdout: string,
+    now: number,
+    expectedInvGen: number,
+  ): void {
+    if (this.storageCache.netInventoryGen !== expectedInvGen) return;
+
     const sections = splitSections(stdout);
     const dfNetText = sections.get("DF_NET") ?? "";
     const dfRcRaw = (sections.get("DF_NET_RC") ?? "").trim();
     const dfRc = dfRcRaw ? Number(dfRcRaw) : 0;
 
     const parsed = parseLinuxDfOutput(dfNetText, "network");
-    if (parsed.volumes.length > 0) {
+    const authorized = this.storageCache.authorizedNetworkMounts;
+    const filteredMap = new Map<string, StorageVolume>();
+    for (let i = 0; i < parsed.volumes.length; i += 1) {
+      const rawMount = parsed.rawMounts[i];
+      if (authorized.size > 0 && !authorized.has(rawMount)) continue;
+      filteredMap.set(rawMount, parsed.volumes[i]);
+    }
+    const filteredVolumes = Array.from(filteredMap.values());
+
+    if (filteredVolumes.length > 0) {
       const isPartial =
         (Number.isFinite(dfRc) && dfRc !== 0) ||
         parsed.unparsedLines > 0 ||
-        (this.storageCache.detectedNetworkMountCount > 0 &&
-          parsed.volumes.length < this.storageCache.detectedNetworkMountCount);
-      this.storageCache.networkVolumes = parsed.volumes;
+        (authorized.size > 0 && filteredMap.size < authorized.size);
+      this.storageCache.networkVolumesByRawMount = filteredMap;
+      this.storageCache.networkVolumes = filteredVolumes;
       this.storageCache.networkObservedAt = now;
       this.storageCache.netLastSuccessAt = now;
       this.storageCache.networkSeq += 1;
-      this.storageCache.networkStatus = isPartial ? "partial" : "ok";
-      this.storageCache.consecutiveNetFailures = 0;
-      this.storageCache.netNextAttemptAt = now + NET_STORAGE_POLL_INTERVAL_MS;
+      if (isPartial) {
+        // Keep usable partial rows, but advance backoff until a complete inventory succeeds
+        this.storageCache.networkStatus = "partial";
+        this.advanceNetStorageBackoff(now);
+      } else {
+        this.storageCache.networkStatus = "ok";
+        this.storageCache.consecutiveNetFailures = 0;
+        this.storageCache.netNextAttemptAt = now + NET_STORAGE_POLL_INTERVAL_MS;
+      }
     } else if (!this.storageCache.hasDetectedNetworkMounts) {
+      this.storageCache.networkVolumesByRawMount.clear();
       this.storageCache.networkVolumes = [];
       this.storageCache.networkObservedAt = now;
       this.storageCache.networkStatus = "none";
@@ -1645,15 +1732,19 @@ export class DgxCollector implements NodeCollector {
     }
   }
 
-  private recordNetStorageFailure(now: number): void {
+  private advanceNetStorageBackoff(now: number): void {
     this.storageCache.consecutiveNetFailures += 1;
-    this.storageCache.networkStatus = "unavailable";
     const backoffMs = Math.min(
       NET_STORAGE_MAX_BACKOFF_MS,
       NET_STORAGE_POLL_INTERVAL_MS *
         Math.pow(2, this.storageCache.consecutiveNetFailures - 1),
     );
     this.storageCache.netNextAttemptAt = now + backoffMs;
+  }
+
+  private recordNetStorageFailure(now: number): void {
+    this.storageCache.networkStatus = "unavailable";
+    this.advanceNetStorageBackoff(now);
   }
 
   /**
@@ -1731,6 +1822,7 @@ export class DgxCollector implements NodeCollector {
 
     this.netStorageInFlight = true;
     this.storageCache.netLastAttemptAt = attemptNow;
+    const invGen = this.storageCache.netInventoryGen;
     const ctrl = new AbortController();
     this.netStorageAbort = ctrl;
 
@@ -1742,13 +1834,20 @@ export class DgxCollector implements NodeCollector {
       ctrl.signal,
     )
       .then((res) => {
-        if (this.disposed || this.netStorageAbort !== ctrl) return;
-        this.parseNetStoragePoll(res.stdout, Date.now());
+        if (
+          this.disposed ||
+          this.netStorageAbort !== ctrl ||
+          this.storageCache.netInventoryGen !== invGen
+        ) {
+          return;
+        }
+        this.parseNetStoragePoll(res.stdout, Date.now(), invGen);
       })
       .catch((err) => {
         if (
           this.disposed ||
           this.netStorageAbort !== ctrl ||
+          this.storageCache.netInventoryGen !== invGen ||
           isAbortError(err)
         ) {
           return;
@@ -1895,6 +1994,7 @@ export class DgxCollector implements NodeCollector {
         this.storageCache.netLastSuccessAt > 0 &&
         sampleTs - this.storageCache.netLastSuccessAt > NET_STORAGE_MAX_AGE_MS
       ) {
+        this.storageCache.networkVolumesByRawMount.clear();
         this.storageCache.networkVolumes = [];
         this.storageCache.networkStatus = this.storageCache
           .hasDetectedNetworkMounts

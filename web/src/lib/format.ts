@@ -156,6 +156,7 @@ export function fmtShortModelName(model: string | null | undefined): string {
 export function platformShortLabel(platform: string, gpuModel?: string | null): string {
   if (platform === 'dgx-spark') return 'GB10';
   if (platform === 'lucebox') return 'LuceBox';
+  if (platform === 'http-endpoint') return 'HTTP API';
   if (platform === 'apple-silicon') {
     if (gpuModel) {
       const m = gpuModel.match(/M\d+\s*(Ultra|Max|Pro)?/i);

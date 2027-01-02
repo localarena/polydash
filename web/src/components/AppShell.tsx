@@ -51,6 +51,7 @@ const PLATFORM_GROUPS: { platform: PlatformType; title: string }[] = [
   { platform: 'apple-silicon', title: 'Apple Silicon' },
   { platform: 'linux-gpu', title: 'Linux GPU' },
   { platform: 'lucebox', title: 'LuceBox' },
+  { platform: 'http-endpoint', title: 'HTTP Endpoints' },
 ];
 
 function nodeSidebarSublabel(
@@ -92,10 +93,10 @@ function nodeSidebarSublabel(
       color: 'var(--status-success)',
     };
   }
-  if (node.platform === 'lucebox') {
+  if (node.platform === 'lucebox' || node.platform === 'http-endpoint') {
     return node.status === 'degraded'
       ? { text: 'DEGRADED', color: 'var(--status-warning)' }
-      : { text: 'HTTP API', color: 'var(--accent)' };
+      : { text: 'HTTP API', color: node.platform === 'http-endpoint' ? 'var(--status-cyan)' : 'var(--accent)' };
   }
   return { text: 'IDLE', color: 'var(--text-muted)' };
 }

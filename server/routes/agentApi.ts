@@ -51,6 +51,7 @@ const VALID_PLATFORMS = new Set<PlatformType>([
   "apple-silicon",
   "linux-gpu",
   "lucebox",
+  "http-endpoint",
 ]);
 
 const VALID_AVAILABILITIES = new Set<AgentNodeAvailability>([
@@ -1025,7 +1026,7 @@ function parsePlatforms(
     const lower = item.toLowerCase() as PlatformType;
     if (!VALID_PLATFORMS.has(lower)) {
       throw new AgentApiValidationError(
-        `Unsupported platform '${item}' (allowed: dgx-spark, apple-silicon, linux-gpu, lucebox)`,
+        `Unsupported platform '${item}' (allowed: dgx-spark, apple-silicon, linux-gpu, lucebox, http-endpoint)`,
       );
     }
     if (!platforms.includes(lower)) platforms.push(lower);
@@ -1938,7 +1939,7 @@ function buildOpenApiSpec(
       in: "query",
       schema: { type: "string" },
       description:
-        "Platform filter (comma-separated or repeated): dgx-spark, apple-silicon, linux-gpu, lucebox.",
+        "Platform filter (comma-separated or repeated): dgx-spark, apple-silicon, linux-gpu, lucebox, http-endpoint.",
     },
     {
       name: "exclude",
@@ -2043,7 +2044,7 @@ function buildOpenApiSpec(
               in: "query",
               schema: { type: "string" },
               description:
-                "Filter by platform (comma-separated): dgx-spark, apple-silicon, linux-gpu, lucebox.",
+                "Filter by platform (comma-separated): dgx-spark, apple-silicon, linux-gpu, lucebox, http-endpoint.",
             },
             {
               name: "availability",
@@ -2409,7 +2410,13 @@ function buildOpenApiSpec(
             name: { type: "string" },
             platform: {
               type: "string",
-              enum: ["dgx-spark", "apple-silicon", "linux-gpu", "lucebox"],
+              enum: [
+                "dgx-spark",
+                "apple-silicon",
+                "linux-gpu",
+                "lucebox",
+                "http-endpoint",
+              ],
             },
             chip: { type: "string" },
             status: {
@@ -2627,13 +2634,25 @@ function buildOpenApiSpec(
               oneOf: [
                 {
                   type: "string",
-                  enum: ["dgx-spark", "apple-silicon", "linux-gpu", "lucebox"],
+                  enum: [
+                    "dgx-spark",
+                    "apple-silicon",
+                    "linux-gpu",
+                    "lucebox",
+                    "http-endpoint",
+                  ],
                 },
                 {
                   type: "array",
                   items: {
                     type: "string",
-                    enum: ["dgx-spark", "apple-silicon", "linux-gpu", "lucebox"],
+                    enum: [
+                      "dgx-spark",
+                      "apple-silicon",
+                      "linux-gpu",
+                      "lucebox",
+                      "http-endpoint",
+                    ],
                   },
                 },
               ],
@@ -3531,7 +3550,7 @@ Returns discovery metadata and live cluster counts:
 Returns token-efficient summaries for all nodes (no bulky sparkline arrays).
 
 **Query parameters (all optional):**
-- \`platform\`: comma-separated list of \`dgx-spark\`, \`apple-silicon\`, \`linux-gpu\`, \`lucebox\`
+- \`platform\`: comma-separated list of \`dgx-spark\`, \`apple-silicon\`, \`linux-gpu\`, \`lucebox\`, \`http-endpoint\`
 - \`availability\`: comma-separated list of \`free\`, \`active\`, \`busy\`, \`unknown\`, \`offline\`, \`stale\`
 - \`dockerOnly\`: \`true\` | \`false\` — only nodes with \`docker.canHostContainer === true\`
 - \`freeOnly\`: \`true\` | \`false\` — only nodes with \`availability === "free"\`
@@ -3659,7 +3678,7 @@ Evaluates every node against workload constraints (comparing raw bytes for memor
 | \`maxActiveRequests\` | integer (\`0..10000\`) | \`0\` if \`requireFree\`, else \`null\` | Maximum allowed active inference requests |
 | \`requireDocker\` | boolean | \`false\` | Requires \`docker.canHostContainer === true\` |
 | \`requireRdma\` | boolean | \`false\` | Requires active RoCEv2 or TB5 RDMA ports (and confirmed connected RDMA mesh when \`minNodes > 1\`) |
-| \`platform\` | string or string[] | \`null\` | Allowed platforms: \`dgx-spark\`, \`apple-silicon\`, \`linux-gpu\`, \`lucebox\` |
+| \`platform\` | string or string[] | \`null\` | Allowed platforms: \`dgx-spark\`, \`apple-silicon\`, \`linux-gpu\`, \`lucebox\`, \`http-endpoint\` |
 | \`exclude\` | string or string[] | \`[]\` | Node IDs/names/sshHosts to exclude |
 | \`minNodes\` | integer (\`1..16\`) | \`1\` | Number of nodes required; \`> 1\` populates \`recommendedGroup\` |
 | \`prefer\` | enum | \`"balanced"\` | Scoring preference: \`"memory"\`, \`"storage"\`, \`"gpu-headroom"\`, \`"balanced"\` |

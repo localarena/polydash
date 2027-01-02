@@ -406,6 +406,7 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
 
   const s = node.staticInfo;
   const isLucebox = node.platform === 'lucebox';
+  const isHttpEndpoint = node.platform === 'http-endpoint';
   const discreteVram = getDiscreteVramSummary(node);
   const hasStrixHaloApu = Boolean(
     isLucebox ||
@@ -421,7 +422,7 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
       : undefined;
   const hasRealGpuTelemetry = isNum(node.gpu?.utilPct);
   const isHttpOnlyAppliance =
-    isLucebox &&
+    (isLucebox || isHttpEndpoint) &&
     !hasRealGpuTelemetry &&
     !node.memory &&
     !node.cpu &&
@@ -431,18 +432,22 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
   const webUiPortLabel = webUiHref ? webUiPortSuffix(webUiHref) : '';
   const primaryLuceboxEngine = isLucebox
     ? (node.engines.find((e) => e.backend === 'lucebox') ?? node.engines[0] ?? null)
-    : null;
-  const luceboxAuthEngine = isLucebox
-    ? (node.engines.find((e) => e.status === 'degraded' && getLuceboxAuthCode(e) !== null) ?? null)
-    : null;
+    : isHttpEndpoint
+      ? (node.engines[0] ?? null)
+      : null;
+  const luceboxAuthEngine =
+    isLucebox || isHttpEndpoint
+      ? (node.engines.find((e) => e.status === 'degraded' && getLuceboxAuthCode(e) !== null) ??
+        null)
+      : null;
   const luceboxAuthCode: 401 | 403 | null = getLuceboxAuthCode(luceboxAuthEngine);
   const luceboxWebUiReachable =
-    (luceboxAuthEngine ?? primaryLuceboxEngine)?.extra?.webUiReachable === true;
+    isLucebox && (luceboxAuthEngine ?? primaryLuceboxEngine)?.extra?.webUiReachable === true;
   const luceboxAuthDegraded = Boolean(
-    isLucebox && node.status === 'degraded' && luceboxAuthCode !== null,
+    (isLucebox || isHttpEndpoint) && node.status === 'degraded' && luceboxAuthCode !== null,
   );
   const luceboxNonAuthDegraded = Boolean(
-    isLucebox && node.status === 'degraded' && luceboxAuthCode === null,
+    (isLucebox || isHttpEndpoint) && node.status === 'degraded' && luceboxAuthCode === null,
   );
   const luceboxEmaDecodeTps = isLucebox ? getExtraNum(primaryLuceboxEngine, 'emaDecodeTps') : null;
   const luceboxEmaPrefillTps = isLucebox ? getExtraNum(primaryLuceboxEngine, 'emaPrefillTps') : null;
@@ -703,7 +708,11 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
                   color: 'var(--accent)',
                   border: '1px solid var(--accent-border)',
                 }}
-                title={`Open LuceBox Management Web UI (${webUiHref})`}
+                title={
+                  isLucebox
+                    ? `Open LuceBox Management Web UI (${webUiHref})`
+                    : `Open Web UI (${webUiHref})`
+                }
               >
                 <span>Manage{webUiPortLabel ? ` ${webUiPortLabel}` : ''}</span>
                 <ExternalLink className="h-3 w-3" />
@@ -722,7 +731,9 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
               title={
                 isLucebox
                   ? 'Edit LuceBox host, ports, or API key'
-                  : 'Edit or delete node configuration'
+                  : isHttpEndpoint
+                    ? 'Edit HTTP endpoint host, ports, or API key'
+                    : 'Edit or delete node configuration'
               }
             >
               <Pencil className="h-3 w-3" />
@@ -780,7 +791,18 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
             }}
           >
             <span>
-              {luceboxWebUiReachable ? (
+              {isHttpEndpoint ? (
+                <>
+                  HTTP inference endpoint returned{' '}
+                  <strong>
+                    {luceboxAuthCode === 403 ? '403 Forbidden' : '401 Unauthorized'}
+                  </strong>{' '}
+                  — configure or update the Bearer API key to query{' '}
+                  <code className="mono-num">/health</code>,{' '}
+                  <code className="mono-num">/v1/models</code>, and{' '}
+                  <code className="mono-num">/metrics</code>.
+                </>
+              ) : luceboxWebUiReachable ? (
                 <>
                   Inference API returned{' '}
                   <strong>
@@ -818,7 +840,9 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
               color: 'var(--status-warning)',
             }}
           >
-            LuceBox inference API is degraded
+            {isHttpEndpoint
+              ? 'HTTP inference endpoint is degraded'
+              : 'LuceBox inference API is degraded'}
             {node.error ? ` — ${fmtConciseError(node.error, 140)}` : ''}.
           </div>
         )}
@@ -840,7 +864,7 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
         )}
       </header>
 
-      {/* HTTP-Only Appliance Notice (LuceBox over HTTP API) */}
+      {/* HTTP-Only Appliance / Endpoint Notice (LuceBox HTTP API or generic HTTP Endpoint) */}
       {isHttpOnlyAppliance && (
         <section
           className="panel flex flex-wrap items-start justify-between gap-3 rounded-xl p-4"
@@ -859,16 +883,35 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
             </div>
             <div className="min-w-0 space-y-1">
               <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                HTTP-Only Inference Appliance Telemetry
+                {isHttpEndpoint
+                  ? 'HTTP-Only Inference Endpoint Telemetry'
+                  : 'HTTP-Only Inference Appliance Telemetry'}
               </div>
-              <p className="max-w-2xl text-[11.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                This LuceBox node is monitored via its read-only HTTP inference API
-                (<code className="mono-num">/health</code>, <code className="mono-num">/v1/models</code>,
-                and optional <code className="mono-num">/v1/lucebox/thermal</code> &amp;{' '}
-                <code className="mono-num">/v1/residency</code>) plus its management health endpoint
-                (no SSH access required). Host GPU utilization, CPU load, unified memory, thermals,
-                fans, storage, and RDMA counters are not exposed over HTTP and are honestly omitted.
-              </p>
+              {isHttpEndpoint ? (
+                <p
+                  className="max-w-2xl text-[11.5px] leading-relaxed"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  This node is monitored via direct read-only HTTP inference endpoints (
+                  <code className="mono-num">/health</code>,{' '}
+                  <code className="mono-num">/v1/models</code>, and{' '}
+                  <code className="mono-num">/metrics</code>) with no SSH access required. Host GPU
+                  utilization, CPU load, memory, thermals, fans, storage, and RDMA counters are not
+                  exposed over HTTP and are honestly omitted.
+                </p>
+              ) : (
+                <p
+                  className="max-w-2xl text-[11.5px] leading-relaxed"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  This LuceBox node is monitored via its read-only HTTP inference API
+                  (<code className="mono-num">/health</code>, <code className="mono-num">/v1/models</code>,
+                  and optional <code className="mono-num">/v1/lucebox/thermal</code> &amp;{' '}
+                  <code className="mono-num">/v1/residency</code>) plus its management health endpoint
+                  (no SSH access required). Host GPU utilization, CPU load, unified memory, thermals,
+                  fans, storage, and RDMA counters are not exposed over HTTP and are honestly omitted.
+                </p>
+              )}
             </div>
           </div>
           {webUiHref && (
@@ -882,7 +925,11 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
                 color: 'var(--text-inverse)',
               }}
             >
-              <span>Open LuceBox Manage{webUiPortLabel ? ` (${webUiPortLabel})` : ''}</span>
+              <span>
+                {isLucebox
+                  ? `Open LuceBox Manage${webUiPortLabel ? ` (${webUiPortLabel})` : ''}`
+                  : `Open Web UI${webUiPortLabel ? ` (${webUiPortLabel})` : ''}`}
+              </span>
               <ExternalLink className="h-3.5 w-3.5" />
             </a>
           )}

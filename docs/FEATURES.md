@@ -20,6 +20,7 @@ flowchart LR
     DGX["DGX / Linux GPU\n(SSH / local)"]
     MAC["Apple Silicon\n(mactop / fallback)"]
     LUCE["LuceBox\n(HTTP / SSH amdgpu)"]
+    HTTP["HTTP Endpoint\n(zero-SSH direct HTTP)"]
     ENG["EngineProbe\n(23 inference backends)"]
     PWR["PowerMeterCollector\n(5 AC meter drivers)"]
   end
@@ -38,6 +39,7 @@ flowchart LR
   DGX --> CM
   MAC --> CM
   LUCE --> CM
+  HTTP --> CM
   ENG --> CM
   PWR --> CM
   CM --> STORES
@@ -55,6 +57,7 @@ flowchart LR
 | **NVIDIA DGX Spark & Linux GPU** | Zero-sudo `nvidia-smi` (single & multi-GPU aggregation with per-device metrics), `/proc` CPU/RAM, `/sys/class/hwmon` thermals & fans, `/sys/class/infiniband` RoCEv2, storage mounts, disk I/O, listening ports (`ss`), and Docker readiness | `platform: "dgx-spark"` / `"linux-gpu"`, `connection: "ssh"` / `"local"` | `server/collectors/dgxCollector.ts`, `server/collectors/ssh.ts` |
 | **Apple Silicon Macs** | Zero-sudo `mactop` hardware telemetry (die temps, per-rail CPU/GPU/DRAM/ANE/package watts, fans, unified DRAM GB/s, E/P/S CPU cluster clocks & util, TB5 RDMA) with automatic native macOS fallback (`ioreg`, `vm_stat`, `sysctl`, `df`, `lsof`, `ifconfig`) and battery/AC state | `platform: "apple-silicon"`, `connection: "ssh"` / `"local"` | `server/collectors/macCollector.ts` |
 | **LuceBox Inference Appliances** | Two modes: zero-SSH read-only HTTP `GET` polling (`:8081` `/health`, `/v1/models`, `/v1/lucebox/thermal`, `/v1/residency` with optional origin-scoped Bearer `apiKey` + unauthenticated `:7744/health`), or zero-sudo SSH AMD `amdgpu` DRM + `hwmon` dual-GPU, Ryzen CPU, fans, and loopback `luce_server` telemetry | `platform: "lucebox"`, `connection: "http"` / `"ssh"`, `apiPort`, `webUiPort`, `apiKey` | `server/collectors/luceboxCollector.ts` |
+| **HTTP-Only Inference Endpoints** | Zero-SSH direct HTTP polling for mobile/appliance or standalone servers (e.g., OpenAI-compatible, TensorFold, Prometheus-enabled endpoints) reusing `EngineProbe` with no SSH fallback, optional origin-scoped Bearer `apiKey` (sent only to the configured `(host, apiPort)`, `0600` persistence, redacted `hasApiKey`), `redirect: "error"`, wildcard rejection, `authRequired` 401/403 detection, optional `webUiPort` link, and honest `null` hardware telemetry (`collectorSource: "http-inference"`) | `platform: "http-endpoint"`, `connection: "http"`, `apiPort` (default `8080`), `apiKey`, `llmPorts`, `extraPorts`, `ignoredPorts`, optional `webUiPort` | `server/collectors/httpInferenceCollector.ts`, `server/collectors/engineProbe.ts` |
 | **Multiplexed SSH & Local Transport** | Passwordless `BatchMode=yes` SSH `ControlMaster`/`ControlPersist` transport with bounded timeouts, direct local execution (`isLocal: true`), and single-owner concurrency guards (`configGen` + abort-controller ownership) | `connection: "ssh"` / `"local"` / `"http"` | `server/collectors/ssh.ts`, `server/collectors/collectorInterface.ts`, `server/store/clusterManager.ts` |
 | **Synthetic Demo Fleet** | Deterministic 6-node mixed cluster (4× DGX Spark + 2× Apple Silicon) with live-ticking telemetry, TP=4 topology, wall power meters, and zero SSH or external network access | `POLYDASH_DEMO=1` | `server/demoFixture.ts` |
 
@@ -233,6 +236,6 @@ Check these before proposing additions — they are **intentional invariants** (
 - **Zero `sudo` on monitored hosts:** Collectors must never require `sudo` over SSH or locally.
 - **Honest `null` telemetry:** Missing or auth-gated metrics stay `null` — never synthesize `0` or estimated hardware counters.
 - **No credential leakage or cross-origin reuse:** Generic port probing never sends stored `apiKey`/`secret` values; changing a node/meter destination, transport, or port requires re-entry or explicit clearing.
-- **Strict transport/platform pairing:** `connection: "http"` is restricted to `platform: "lucebox"`, and `connection: "local"` is rejected for `platform: "lucebox"`.
+- **Strict transport/platform pairing:** `connection: "http"` is restricted to `platform: "lucebox"` and `platform: "http-endpoint"`, `connection: "local"` is rejected for both, `connection: "ssh"` is rejected for `platform: "http-endpoint"`, and node `apiKey` is strictly restricted to `platform: "lucebox"` or `platform: "http-endpoint"` with `connection: "http"` (scoped solely to the exact configured `(host, effective apiPort)` origin).
 - **Runtime vs. repo `AGENTS.md` boundary:** HTTP `GET /AGENTS.md` served by a running instance stays strictly runtime-only (live fleet status, placement, endpoints); contributor & PR rules stay in repository docs (`CONTRIBUTING.md`, `docs/FEATURES.md`).
 - **Passive-only comparisons (no synthetic benchmark runner):** `/compare` records only passive active inference observations without issuing live completions, running benchmark harnesses, adding extra device probes, or claiming unqualified winners across heterogeneous cohorts.

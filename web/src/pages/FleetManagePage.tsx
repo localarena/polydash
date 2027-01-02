@@ -37,6 +37,7 @@ import { Pill, PlatformBadge, StatusDot } from '@/components/ui/Badges';
 
 const DEFAULT_LUCEBOX_API_PORT = 8081;
 const DEFAULT_LUCEBOX_WEB_UI_PORT = 7744;
+const DEFAULT_HTTP_ENDPOINT_API_PORT = 8080;
 
 type AccessMode = 'loading' | 'ready' | 'needs-admin-token' | 'lan-readonly' | 'error';
 
@@ -933,8 +934,8 @@ export function FleetManagePage() {
                 No cluster nodes configured
               </div>
               <p className="max-w-sm text-xs" style={{ color: 'var(--text-muted)' }}>
-                Add an Apple Silicon Mac, DGX Spark, Linux GPU host, or LuceBox appliance to start
-                collecting telemetry.
+                Add an Apple Silicon Mac, DGX Spark, Linux GPU host, LuceBox appliance, or
+                HTTP-only inference endpoint to start collecting telemetry.
               </p>
               <button
                 type="button"
@@ -1122,6 +1123,18 @@ export function FleetManagePage() {
                                   <span style={{ color: 'var(--text-muted)' }}>
                                     ui :{node.webUiPort ?? DEFAULT_LUCEBOX_WEB_UI_PORT}
                                   </span>
+                                </>
+                              )}
+                              {node.platform === 'http-endpoint' && (
+                                <>
+                                  <span style={{ color: 'var(--text-muted)' }}>
+                                    api :{node.apiPort ?? DEFAULT_HTTP_ENDPOINT_API_PORT}
+                                  </span>
+                                  {node.webUiPort !== undefined && (
+                                    <span style={{ color: 'var(--text-muted)' }}>
+                                      ui :{node.webUiPort}
+                                    </span>
+                                  )}
                                 </>
                               )}
                               {node.hasApiKey && (

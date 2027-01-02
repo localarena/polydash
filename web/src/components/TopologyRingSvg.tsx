@@ -600,9 +600,11 @@ export function TopologyRingSvg({
                 ? 'rgba(56, 189, 248, 0.35)'
                 : node.platform === 'lucebox'
                   ? 'var(--accent-border)'
-                  : node.platform === 'apple-silicon'
-                    ? 'rgba(167, 139, 250, 0.3)'
-                    : 'var(--border-default)';
+                  : node.platform === 'http-endpoint'
+                    ? 'color-mix(in srgb, var(--status-cyan) 40%, transparent)'
+                    : node.platform === 'apple-silicon'
+                      ? 'rgba(167, 139, 250, 0.3)'
+                      : 'var(--border-default)';
 
           const displayName = shortNodeDisplayName(node.name, compact ? 11 : 14);
           const engActive = primaryEngine
@@ -625,9 +627,11 @@ export function TopologyRingSvg({
                 ? `${fmtTps(totalDecode)} tok/s`
                 : primaryModelName
                   ? formatTopologySubLabel(primaryModelName, compact ? 15 : 21)
-                  : node.platform === 'lucebox'
+                  : node.platform === 'lucebox' || node.platform === 'http-endpoint'
                     ? node.status === 'degraded'
-                      ? 'Auth required'
+                      ? primaryEngine?.extra?.authRequired === true
+                        ? 'Auth required'
+                        : 'Degraded'
                       : 'HTTP API'
                     : node.staticInfo.ringIp ?? 'Idle';
 

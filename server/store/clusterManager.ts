@@ -37,6 +37,10 @@ import type { NodeCollector } from "../collectors/collectorInterface.ts";
 import { DgxCollector } from "../collectors/dgxCollector.ts";
 import { EngineProbe } from "../collectors/engineProbe.ts";
 import {
+  DEFAULT_HTTP_ENDPOINT_API_PORT,
+  HttpInferenceCollector,
+} from "../collectors/httpInferenceCollector.ts";
+import {
   DEFAULT_LUCEBOX_API_PORT,
   DEFAULT_LUCEBOX_WEBUI_PORT,
   LuceboxCollector,
@@ -238,16 +242,29 @@ function nodeMatchesPeerIp(node: NodeSnapshot, peerIp: string): boolean {
   return false;
 }
 
-function collectorIdentityChanged(prev: NodeConfig, next: NodeConfig): boolean {
+function defaultNodeApiPort(platform: NodeConfig["platform"]): number {
+  return platform === "http-endpoint"
+    ? DEFAULT_HTTP_ENDPOINT_API_PORT
+    : DEFAULT_LUCEBOX_API_PORT;
+}
+
+function defaultNodeWebUiPort(platform: NodeConfig["platform"]): number | null {
+  return platform === "http-endpoint" ? null : DEFAULT_LUCEBOX_WEBUI_PORT;
+}
+
+export function collectorIdentityChanged(
+  prev: NodeConfig,
+  next: NodeConfig,
+): boolean {
   return (
     prev.platform !== next.platform ||
     prev.host !== next.host ||
     (prev.sshUser ?? "") !== (next.sshUser ?? "") ||
     (prev.sshPort ?? 22) !== (next.sshPort ?? 22) ||
-    (prev.apiPort ?? DEFAULT_LUCEBOX_API_PORT) !==
-      (next.apiPort ?? DEFAULT_LUCEBOX_API_PORT) ||
-    (prev.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT) !==
-      (next.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT) ||
+    (prev.apiPort ?? defaultNodeApiPort(prev.platform)) !==
+      (next.apiPort ?? defaultNodeApiPort(next.platform)) ||
+    (prev.webUiPort ?? defaultNodeWebUiPort(prev.platform)) !==
+      (next.webUiPort ?? defaultNodeWebUiPort(next.platform)) ||
     (prev.apiKey ?? "") !== (next.apiKey ?? "") ||
     prev.connection !== next.connection ||
     Boolean(prev.isLocal) !== Boolean(next.isLocal)
@@ -515,15 +532,22 @@ export class ClusterManager {
   }
 
   private createCollector(node: NodeConfig): NodeCollector {
+    if (node.platform === "http-endpoint" && node.connection === "http") {
+      return new HttpInferenceCollector(node, this.engineProbe);
+    }
     if (node.platform === "lucebox" && node.connection === "http") {
       return new LuceboxCollector(node);
     }
     if (node.platform === "lucebox" && node.connection === "ssh") {
       return new DgxCollector(node, this.engineProbe);
     }
-    if (node.platform === "lucebox" || node.connection === "http") {
+    if (
+      node.platform === "lucebox" ||
+      node.platform === "http-endpoint" ||
+      node.connection === "http"
+    ) {
       throw new ConfigValidationError(
-        `Invalid platform/connection pair for node '${node.id}': platform '${node.platform}' cannot use connection '${node.connection}' (lucebox supports http or ssh, and http requires lucebox)`,
+        `Invalid platform/connection pair for node '${node.id}': platform '${node.platform}' cannot use connection '${node.connection}' (lucebox supports http or ssh, http-endpoint supports http only, and http requires lucebox or http-endpoint)`,
       );
     }
     if (node.platform === "apple-silicon") {

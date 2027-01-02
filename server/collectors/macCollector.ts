@@ -28,6 +28,7 @@ import { EngineProbe } from "./engineProbe.ts";
 import {
   HostBackoff,
   isAbortError,
+  isHostUnreachable,
   localExec,
   sshExec,
   type SshExecResult,
@@ -1652,13 +1653,18 @@ export class MacCollector implements NodeCollector {
     }
 
     // Launch decoupled background refreshes (single-flight, never blocking core)
-    this.triggerMactopRefresh(cfg, gen);
     const needSlow =
       this.slowLastAttemptAt === 0 ||
       pollStartMs - this.slowLastAttemptAt >= SLOW_POLL_INTERVAL_MS;
-    if (needSlow) {
-      this.triggerSlowRefresh(cfg, gen);
-    }
+    const triggerBackground = () => {
+      this.triggerMactopRefresh(cfg, gen);
+      if (needSlow) {
+        this.triggerSlowRefresh(cfg, gen);
+      }
+    };
+    // After an attempt that never connected, try only the core poll until it gets through
+    const unreachable = this.backoff.isUnreachable();
+    if (!unreachable) triggerBackground();
 
     const coreCtrl = new AbortController();
     this.coreAbort = coreCtrl;
@@ -1680,6 +1686,8 @@ export class MacCollector implements NodeCollector {
       if (this.disposed || this.configGen !== gen) {
         return this.lastSnapshot;
       }
+
+      if (unreachable) triggerBackground();
 
       const sections = splitSections(coreRes.stdout);
       const unavailable: UnavailableMetric[] = [
@@ -2019,7 +2027,10 @@ export class MacCollector implements NodeCollector {
         return this.lastSnapshot;
       }
 
-      this.backoff.recordFailure(failedAt);
+      this.backoff.recordFailure(
+        failedAt,
+        isHostUnreachable(message) ? pollStartMs : undefined,
+      );
       this.lastSnapshot = {
         ...this.lastSnapshot,
         status: "offline",

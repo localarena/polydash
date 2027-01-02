@@ -1400,29 +1400,64 @@ export async function sshHttpGet(
 
 export { sshHttpGet as sshCurl };
 
+// OpenSSH prints this line (sshconnect.c, ssh_connect_direct) only when connect(2) failed for
+// every address, so no login was attempted. Anything else, including "Connection timed out
+// during banner exchange", reached the host or is unknown and keeps the full backoff.
+const HOST_UNREACHABLE_RE =
+  /(?:^| · )ssh: connect to host \S+ port \d+: (?:Connection refused|Connection timed out|Operation timed out|No route to host|Host is down|Network is unreachable)$/;
+
+/** True when a `formatExecError` message says ssh never opened a connection to the host. */
+export function isHostUnreachable(message: string): boolean {
+  return HOST_UNREACHABLE_RE.test(message);
+}
+
+// Firewall rate limits (`ufw limit`: 6 connections in 30s) also count refused attempts, so
+// retrying faster than this could keep a host that is back locked out.
+const QUICK_RETRY_INTERVAL_MS = 7_000;
+const QUICK_RETRY_WINDOW_MS = 15 * 60_000;
+
 /**
  * Tracks per-host failure backoff so unreachable or sleeping nodes don't spam SSH.
  * Uses completion-time timestamps with 10-20% jitter so timeouts never consume backoff.
+ * A host ssh could not connect to is retried every 7s for 15 minutes, then backs off as usual.
  */
 export class HostBackoff {
   private failures = 0;
   private nextAllowedTs = 0;
+  private unreachable = false;
+  private quickRetryUntilTs: number | null = null;
 
   canAttempt(now = Date.now()): boolean {
     return now >= this.nextAllowedTs;
   }
 
+  /** True when the last recorded attempt never connected: open one connection, not several. */
+  isUnreachable(): boolean {
+    return this.unreachable;
+  }
+
   recordSuccess(): void {
     this.failures = 0;
     this.nextAllowedTs = 0;
+    this.unreachable = false;
+    this.quickRetryUntilTs = null;
   }
 
-  recordFailure(now = Date.now()): number {
+  /** Pass `unreachableSinceTs` (the attempt's start) only when `isHostUnreachable` matched. */
+  recordFailure(now = Date.now(), unreachableSinceTs?: number): number {
     this.failures += 1;
     // 3s, 6s, 12s, 24s, capped at 30s, plus 10-20% random jitter
     const baseDelayMs = Math.min(30_000, 3000 * Math.pow(2, this.failures - 1));
     const jitterFactor = 1.1 + Math.random() * 0.1;
-    const delayMs = Math.round(baseDelayMs * jitterFactor);
+    let delayMs = Math.round(baseDelayMs * jitterFactor);
+    this.unreachable = unreachableSinceTs !== undefined;
+    if (unreachableSinceTs !== undefined) {
+      this.quickRetryUntilTs ??= now + QUICK_RETRY_WINDOW_MS;
+      if (now < this.quickRetryUntilTs) {
+        const quickDelayMs = unreachableSinceTs + QUICK_RETRY_INTERVAL_MS - now;
+        delayMs = Math.min(delayMs, Math.max(0, quickDelayMs));
+      }
+    }
     this.nextAllowedTs = now + delayMs;
     return delayMs;
   }

@@ -37,6 +37,7 @@ import {
   formatHostForUrl,
   HostBackoff,
   isAbortError,
+  isHostUnreachable,
   localExec,
   sshExec,
   type SshExecResult,
@@ -1279,7 +1280,9 @@ export class DgxCollector implements NodeCollector {
     const needSlow =
       this.slowLastAttemptAt === 0 ||
       pollStartMs - this.slowLastAttemptAt >= SLOW_POLL_INTERVAL_MS;
-    if (needSlow) {
+    // After an attempt that never connected, try only the core poll until it gets through
+    const unreachable = this.backoff.isUnreachable();
+    if (needSlow && !unreachable) {
       this.triggerSlowRefresh(cfg, gen);
     }
 
@@ -1302,6 +1305,10 @@ export class DgxCollector implements NodeCollector {
       // Discard stale results if disposed or config changed mid-flight (H11)
       if (this.disposed || this.configGen !== gen) {
         return this.lastSnapshot;
+      }
+
+      if (needSlow && unreachable) {
+        this.triggerSlowRefresh(cfg, gen);
       }
 
       const sampleTs = Date.now();
@@ -1584,7 +1591,10 @@ export class DgxCollector implements NodeCollector {
         return this.lastSnapshot;
       }
 
-      this.backoff.recordFailure(failedAt);
+      this.backoff.recordFailure(
+        failedAt,
+        isHostUnreachable(message) ? pollStartMs : undefined,
+      );
       this.lastSnapshot = {
         ...this.lastSnapshot,
         status: "offline",

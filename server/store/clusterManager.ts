@@ -262,6 +262,13 @@ function defaultNodeWebUiPort(platform: NodeConfig["platform"]): number | null {
   return platform === "http-endpoint" ? null : DEFAULT_LUCEBOX_WEBUI_PORT;
 }
 
+function stripModelScanFields(config: NodeConfig): NodeConfig {
+  const copy = structuredClone(config);
+  delete copy.scanModelCaches;
+  delete copy.modelDirs;
+  return copy;
+}
+
 export function collectorIdentityChanged(
   prev: NodeConfig,
   next: NodeConfig,
@@ -682,9 +689,14 @@ export class ClusterManager {
           if (this.running) {
             void this.runNodeLoop(recreated);
           }
-        } else if (JSON.stringify(existing.config) !== JSON.stringify(node)) {
+        } else if (
+          JSON.stringify(stripModelScanFields(existing.config)) !==
+          JSON.stringify(stripModelScanFields(node))
+        ) {
           existing.config = structuredClone(node);
-          existing.collector.updateConfig(node);
+          existing.collector.updateConfig(stripModelScanFields(node));
+        } else {
+          existing.config = structuredClone(node);
         }
       } else {
         const created = this.registerScheduler(node);

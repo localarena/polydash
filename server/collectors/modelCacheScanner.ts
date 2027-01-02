@@ -44,7 +44,6 @@ export const MODEL_REFRESH_COOLDOWN_MS = 10_000;
 const SCRIPT_SOFT_WALL_LIMIT_SEC = 12;
 const SCRIPT_MAX_CONFIG_BYTES = 4_096;
 const SCRIPT_MAX_MANIFEST_BYTES = 65_536;
-const SCRIPT_MAX_CUSTOM_DEPTH = 4;
 const STAGGER_BASE_DELAY_MS = 4_000;
 const STAGGER_STEP_MS = 2_500;
 
@@ -77,14 +76,20 @@ function shellSingleQuote(value: string): string {
  * Build a portable POSIX `sh` script (zero Python, zero `jq`, zero GNU-only
  * `find`/`stat`/`timeout` assumptions) that:
  * - Verifies every candidate root (default caches + configured `modelDirs`) is
- *   local-backed after physical symlink resolution (`cd -P && pwd -P`), rejecting
- *   NFS/SMB/CIFS/AFP/SSHFS/WebDAV/FUSE network mounts cleanly (`ROOT_SKIP_UNSAFE`).
+ *   local-backed after physical symlink resolution (`cd -P && pwd -P`), failing
+ *   closed if `df` cannot prove a local filesystem and rejecting NFS/SMB/CIFS/
+ *   AFP/SSHFS/WebDAV/FUSE network mounts cleanly (`ROOT_SKIP_UNSAFE`).
+ * - Prevents double-counting across exact AND nested/overlapping physical roots.
+ * - Uses bounded in-process POSIX traversal (zero eager `find` buffering, zero
+ *   unquoted filename globbing, enforcing `MAX_DIRS`, `MAX_ENTRIES`, `MAX_OUT`,
+ *   and `MAX_SEC` on every directory and file).
+ * - Enforces same-device (`_root_dev`) and non-symlink directory checks on every
+ *   descent step across HF, Ollama, LM Studio, MLX, and custom roots.
+ * - Emits `OLLAMA_PARTIAL` whenever any Ollama dir/manifest/blob is symlinked,
+ *   unreadable, oversized, cross-device, or depth-limited so orphan candidates
+ *   are strictly `null` unless the scan is 100% complete.
  * - Never emits raw `$HOME`, `/Users/<name>`, `/home/<name>`, or configured
  *   `modelDirs` paths — only safe logical `rootLabel` identifiers and relative paths.
- * - Enforces whole-node byte, entry, directory, and wall-time budgets strictly
- *   below `ssh.ts`'s 4 MiB output cap (`BUDGET_TRUNCATED`).
- * - Stays strictly on one filesystem boundary (`-xdev`) and never follows
- *   symlinks outside Hugging Face `../blobs/`.
  */
 export function buildModelScanScript(
   node: Pick<NodeConfig, "platform" | "modelDirs">,
@@ -109,7 +114,7 @@ export function buildModelScanScript(
     "ENTRIES=0",
     "DIRS=0",
     "TRUNC=0",
-    'SEEN_PHYS="|"',
+    'SEEN_PHYS=""',
     "",
     'STAT_MODE="none"',
     "if stat -c '%d:%i %s %b' / >/dev/null 2>&1; then",
@@ -149,6 +154,23 @@ export function buildModelScanScript(
     "  return 0",
     "}",
     "",
+    "stat_dev() {",
+    '  if [ "$STAT_MODE" = "gnu" ]; then',
+    '    stat -c "%d" -- "$1" 2>/dev/null || true',
+    '  elif [ "$STAT_MODE" = "bsd" ]; then',
+    '    stat -f "%d" -- "$1" 2>/dev/null || true',
+    "  else",
+    '    printf ""',
+    "  fi",
+    "}",
+    "",
+    "same_dev() {",
+    '  [ "$STAT_MODE" = "none" ] && return 0',
+    '  [ -n "$2" ] || return 1',
+    '  _sd=$(stat_dev "$1")',
+    '  [ -n "$_sd" ] && [ "$_sd" = "$2" ]',
+    "}",
+    "",
     "stat_file() {",
     '  _st_devino="0:0"; _st_size=0; _st_alloc=-1; _st_blk=""',
     '  if [ "$STAT_MODE" = "gnu" ]; then',
@@ -170,6 +192,39 @@ export function buildModelScanScript(
     "  return 0",
     "}",
     "",
+    "is_phys_exact_seen() {",
+    '  _chk="$1"',
+    '  [ -n "$SEEN_PHYS" ] || return 1',
+    '  _pe_ifs="$IFS"; IFS="',
+    '"',
+    "  set -f",
+    '  for _sp in $SEEN_PHYS; do',
+    '    [ -n "$_sp" ] || continue',
+    '    if [ "$_chk" = "$_sp" ]; then set +f; IFS="$_pe_ifs"; return 0; fi',
+    "  done",
+    "  set +f",
+    '  IFS="$_pe_ifs"',
+    "  return 1",
+    "}",
+    "",
+    "is_phys_covered() {",
+    '  _chk="$1"',
+    '  [ -n "$SEEN_PHYS" ] || return 1',
+    '  _pc_ifs="$IFS"; IFS="',
+    '"',
+    "  set -f",
+    '  for _sp in $SEEN_PHYS; do',
+    '    [ -n "$_sp" ] || continue',
+    '    if [ "$_chk" = "$_sp" ]; then set +f; IFS="$_pc_ifs"; return 0; fi',
+    '    case "$_chk" in',
+    '      "$_sp"/*) set +f; IFS="$_pc_ifs"; return 0 ;;',
+    "    esac",
+    "  done",
+    "  set +f",
+    '  IFS="$_pc_ifs"',
+    "  return 1",
+    "}",
+    "",
     "is_network_fs_or_dev() {",
     '  _fst=$(printf "%s" "$1" | tr "A-Z" "a-z")',
     '  _dev="$2"',
@@ -185,9 +240,9 @@ export function buildModelScanScript(
     "  return 1",
     "}",
     "",
-    "# Returns: 0=ok local (_phys set), 1=unsafe network skipped, 2=missing, 3=inaccessible, 4=already scanned",
+    "# Returns: 0=ok local (_phys & _root_dev set), 1=unsafe network/unknown skipped, 2=missing, 3=inaccessible, 4=already covered",
     "verify_local_root() {",
-    '  _cand="$1"; _rkind="$2"; _rlabel="$3"; _phys=""',
+    '  _cand="$1"; _rkind="$2"; _rlabel="$3"; _phys=""; _root_dev=""',
     '  [ -n "$_cand" ] || return 2',
     '  [ -e "$_cand" ] || [ -L "$_cand" ] || return 2',
     '  if [ ! -e "$_cand" ]; then return 2; fi',
@@ -201,9 +256,9 @@ export function buildModelScanScript(
     '    emit_line "ROOT_INACCESSIBLE	$_rkind	$_rlabel"',
     "    return 3",
     "  fi",
-    '  case "$SEEN_PHYS" in',
-    '    *"|$_phys|"*) return 4 ;;',
-    "  esac",
+    '  if is_phys_covered "$_phys"; then',
+    "    return 4",
+    "  fi",
     '  _df_dev=""; _df_fs=""; _df_mp=""',
     '  _df_line=$(df -T -P -- "$_phys" 2>/dev/null | awk \'NR==2 {print $1 "\\t" $2}\')',
     '  if [ -n "$_df_line" ]; then',
@@ -217,12 +272,65 @@ export function buildModelScanScript(
     '      _df_fs=$(mount 2>/dev/null | awk -v mp="$_df_mp" \'{ idx=index($0, " on " mp " ("); if (idx>0) { s=substr($0, idx+length(" on " mp " (")); sub(/[,)].*/, "", s); print s; exit } }\')',
     "    fi",
     "  fi",
+    "  # Fail closed when filesystem cannot be verified as local",
+    '  if [ -z "$_df_fs" ] && [ -z "$_df_dev" ]; then',
+    '    emit_line "ROOT_SKIP_UNSAFE	$_rkind	$_rlabel	unknown-fs"',
+    "    return 1",
+    "  fi",
+    '  if [ -z "$_df_fs" ]; then',
+    '    case "$_df_dev" in',
+    "      /dev/*) ;;",
+    '      *) emit_line "ROOT_SKIP_UNSAFE	$_rkind	$_rlabel	unknown-fs"; return 1 ;;',
+    "    esac",
+    "  fi",
     '  if is_network_fs_or_dev "$_df_fs" "$_df_dev"; then',
     '    emit_line "ROOT_SKIP_UNSAFE	$_rkind	$_rlabel	network-fs"',
     "    return 1",
     "  fi",
-    '  SEEN_PHYS="${SEEN_PHYS}${_phys}|"',
+    '  if [ "$STAT_MODE" != "none" ]; then',
+    '    _root_dev=$(stat_dev "$_phys")',
+    '    if [ -z "$_root_dev" ]; then',
+    '      emit_line "ROOT_SKIP_UNSAFE	$_rkind	$_rlabel	unknown-dev"',
+    "      return 1",
+    "    fi",
+    "  fi",
+    '  SEEN_PHYS="${SEEN_PHYS}${SEEN_PHYS:+',
+    '}${_phys}"',
     '  emit_line "ROOT_SCANNED	$_rkind	$_rlabel"',
+    "  return 0",
+    "}",
+    "",
+    "emit_hf_snap_entry() {",
+    '  _hs_f="$1"; _hs_rel="$2"',
+    '  check_budget || return 1',
+    '  ENTRIES=$((ENTRIES + 1))',
+    '  if [ -L "$_hs_f" ]; then',
+    '    _ltgt=$(readlink "$_hs_f" 2>/dev/null || true)',
+    '    emit_line "HF_SNAP_FILE	$_hf_label	$_rname	$_snap_rev	$_hs_rel	link	$_ltgt	0:0	0	-1" || return 1',
+    '    if [ "$_hs_rel" = "config.json" ] && [ "$_cfg_emitted" -eq 0 ]; then',
+    '      case "$_ltgt" in',
+    '        ../../blobs/*|../../../blobs/*)',
+    '          _cblob=${_ltgt##*/}',
+    '          case "$_cblob" in',
+    "            */*|*..*) ;;",
+    "            *)",
+    '              if [ -f "$_repo/blobs/$_cblob" ] && [ ! -L "$_repo/blobs/$_cblob" ] && same_dev "$_repo/blobs/$_cblob" "$_root_dev"; then',
+    `                _cjson=$(head -c ${SCRIPT_MAX_CONFIG_BYTES} "$_repo/blobs/$_cblob" 2>/dev/null | tr '\\000-\\037' ' ')`,
+    '                _cfg_emitted=1',
+    '                emit_line "HF_CONFIG	$_hf_label	$_rname	$_cjson" || return 1',
+    "              fi ;;",
+    "          esac ;;",
+    "      esac",
+    "    fi",
+    '  elif [ -f "$_hs_f" ] && same_dev "$_hs_f" "$_root_dev"; then',
+    '    stat_file "$_hs_f" || return 0',
+    '    emit_line "HF_SNAP_FILE	$_hf_label	$_rname	$_snap_rev	$_hs_rel	file		$_st_devino	$_st_size	$_st_alloc" || return 1',
+    '    if [ "$_hs_rel" = "config.json" ] && [ "$_cfg_emitted" -eq 0 ]; then',
+    `      _cjson=$(head -c ${SCRIPT_MAX_CONFIG_BYTES} "$_hs_f" 2>/dev/null | tr '\\000-\\037' ' ')`,
+    '      _cfg_emitted=1',
+    '      emit_line "HF_CONFIG	$_hf_label	$_rname	$_cjson" || return 1',
+    "    fi",
+    "  fi",
     "  return 0",
     "}",
     "",
@@ -230,17 +338,22 @@ export function buildModelScanScript(
     '  check_budget || return 0',
     '  verify_local_root "$1" "hf-cache" "$2" || return 0',
     '  _hf_root="$_phys"; _hf_label="$2"',
+    '  DIRS=$((DIRS + 1))',
     '  for _repo in "$_hf_root"/models--*; do',
     '    check_budget || return 0',
     '    [ -d "$_repo" ] || continue',
     '    [ -L "$_repo" ] && continue',
+    '    same_dev "$_repo" "$_root_dev" || continue',
+    '    if [ ! -r "$_repo" ] || [ ! -x "$_repo" ]; then emit_line "ROOT_INACCESSIBLE	hf-cache	$_hf_label"; continue; fi',
     '    DIRS=$((DIRS + 1))',
     '    _rname=${_repo##*/}',
-    '    if [ -d "$_repo/blobs" ] && [ ! -L "$_repo/blobs" ]; then',
+    '    if [ -d "$_repo/blobs" ] && [ ! -L "$_repo/blobs" ] && same_dev "$_repo/blobs" "$_root_dev"; then',
+    '      DIRS=$((DIRS + 1))',
     '      for _bf in "$_repo/blobs"/*; do',
     '        check_budget || return 0',
     '        [ -f "$_bf" ] || continue',
     '        [ -L "$_bf" ] && continue',
+    '        same_dev "$_bf" "$_root_dev" || continue',
     '        _bname=${_bf##*/}',
     '        stat_file "$_bf" || continue',
     '        _is_inc=0',
@@ -250,54 +363,40 @@ export function buildModelScanScript(
     "      done",
     "    fi",
     '    _ref=""',
-    '    if [ -f "$_repo/refs/main" ] && [ ! -L "$_repo/refs/main" ]; then',
+    '    if [ -f "$_repo/refs/main" ] && [ ! -L "$_repo/refs/main" ] && same_dev "$_repo/refs/main" "$_root_dev"; then',
     '      _ref=$(head -c 128 "$_repo/refs/main" 2>/dev/null | tr -d "\\r\\n\\t ")',
     '      [ -n "$_ref" ] && emit_line "HF_REF	$_hf_label	$_rname	$_ref"',
     "    fi",
-    '    if [ -d "$_repo/snapshots" ] && [ ! -L "$_repo/snapshots" ]; then',
-    '      _snap_dir=""',
-    '      if [ -n "$_ref" ] && [ -d "$_repo/snapshots/$_ref" ] && [ ! -L "$_repo/snapshots/$_ref" ]; then',
+    '    if [ -d "$_repo/snapshots" ] && [ ! -L "$_repo/snapshots" ] && same_dev "$_repo/snapshots" "$_root_dev"; then',
+    '      _snap_dir=""; _snap_rev=""',
+    '      if [ -n "$_ref" ] && [ -d "$_repo/snapshots/$_ref" ] && [ ! -L "$_repo/snapshots/$_ref" ] && same_dev "$_repo/snapshots/$_ref" "$_root_dev"; then',
     '        _snap_dir="$_repo/snapshots/$_ref"',
     '        _snap_rev="$_ref"',
     "      else",
     '        for _sd in "$_repo/snapshots"/*; do',
-    '          [ -d "$_sd" ] && [ ! -L "$_sd" ] && _snap_dir="$_sd" && _snap_rev=${_sd##*/} && break',
+    '          [ -d "$_sd" ] && [ ! -L "$_sd" ] && same_dev "$_sd" "$_root_dev" && _snap_dir="$_sd" && _snap_rev=${_sd##*/} && break',
     "        done",
     "      fi",
     '      if [ -n "$_snap_dir" ]; then',
+    '        DIRS=$((DIRS + 1))',
     '        _cfg_emitted=0',
-    '        for _sf in "$_snap_dir"/* "$_snap_dir"/*/*; do',
+    '        for _sf1 in "$_snap_dir"/*; do',
     '          check_budget || return 0',
-    '          [ -e "$_sf" ] || [ -L "$_sf" ] || continue',
-    '          [ -d "$_sf" ] && [ ! -L "$_sf" ] && continue',
-    '          _srel=${_sf#"$_snap_dir"/}',
-    '          ENTRIES=$((ENTRIES + 1))',
-    '          if [ -L "$_sf" ]; then',
-    '            _ltgt=$(readlink "$_sf" 2>/dev/null || true)',
-    '            emit_line "HF_SNAP_FILE	$_hf_label	$_rname	$_snap_rev	$_srel	link	$_ltgt	0:0	0	-1" || return 0',
-    '            if [ "$_srel" = "config.json" ] && [ "$_cfg_emitted" -eq 0 ]; then',
-    '              case "$_ltgt" in',
-    '                ../../blobs/*|../../../blobs/*)',
-    '                  _cblob=${_ltgt##*/}',
-    '                  case "$_cblob" in',
-    '                    */*|*..*) ;;',
-    '                    *)',
-    '                      if [ -f "$_repo/blobs/$_cblob" ] && [ ! -L "$_repo/blobs/$_cblob" ]; then',
-    `                        _cjson=$(head -c ${SCRIPT_MAX_CONFIG_BYTES} "$_repo/blobs/$_cblob" 2>/dev/null | tr '\\000-\\037' ' ')`,
-    '                        _cfg_emitted=1',
-    '                        emit_line "HF_CONFIG	$_hf_label	$_rname	$_cjson" || return 0',
-    "                      fi ;;",
-    "                  esac ;;",
-    "              esac",
-    "            fi",
-    '          elif [ -f "$_sf" ]; then',
-    '            stat_file "$_sf" || continue',
-    '            emit_line "HF_SNAP_FILE	$_hf_label	$_rname	$_snap_rev	$_srel	file		$_st_devino	$_st_size	$_st_alloc" || return 0',
-    '            if [ "$_srel" = "config.json" ] && [ "$_cfg_emitted" -eq 0 ]; then',
-    `              _cjson=$(head -c ${SCRIPT_MAX_CONFIG_BYTES} "$_sf" 2>/dev/null | tr '\\000-\\037' ' ')`,
-    '              _cfg_emitted=1',
-    '              emit_line "HF_CONFIG	$_hf_label	$_rname	$_cjson" || return 0',
-    "            fi",
+    '          [ -e "$_sf1" ] || [ -L "$_sf1" ] || continue',
+    '          _srel1=${_sf1#"$_snap_dir"/}',
+    '          if [ -d "$_sf1" ] && [ ! -L "$_sf1" ]; then',
+    '            same_dev "$_sf1" "$_root_dev" || continue',
+    '            [ -r "$_sf1" ] && [ -x "$_sf1" ] || continue',
+    '            DIRS=$((DIRS + 1))',
+    '            for _sf2 in "$_sf1"/*; do',
+    '              check_budget || return 0',
+    '              [ -e "$_sf2" ] || [ -L "$_sf2" ] || continue',
+    '              [ -d "$_sf2" ] && [ ! -L "$_sf2" ] && continue',
+    '              _srel2=${_sf2#"$_snap_dir"/}',
+    '              emit_hf_snap_entry "$_sf2" "$_srel2" || return 0',
+    "            done",
+    "          else",
+    '            emit_hf_snap_entry "$_sf1" "$_srel1" || return 0',
     "          fi",
     "        done",
     "      fi",
@@ -305,75 +404,175 @@ export function buildModelScanScript(
     "  done",
     "}",
     "",
+    "emit_ollama_manifest() {",
+    '  _om_f="$1"; _om_rel="$2"',
+    '  check_budget || return 1',
+    '  if [ -L "$_om_f" ] || [ ! -r "$_om_f" ]; then',
+    '    emit_line "OLLAMA_PARTIAL	$_ol_label	manifest-unreadable" || return 1',
+    "    return 0",
+    "  fi",
+    '  if ! same_dev "$_om_f" "$_root_dev"; then',
+    '    emit_line "OLLAMA_PARTIAL	$_ol_label	manifest-cross-dev" || return 1',
+    "    return 0",
+    "  fi",
+    '  if ! stat_file "$_om_f"; then',
+    '    emit_line "OLLAMA_PARTIAL	$_ol_label	manifest-stat-failed" || return 1',
+    "    return 0",
+    "  fi",
+    `  if [ "$_st_size" -gt ${SCRIPT_MAX_MANIFEST_BYTES} ]; then`,
+    '    emit_line "OLLAMA_PARTIAL	$_ol_label	manifest-oversized" || return 1',
+    "    return 0",
+    "  fi",
+    `  _mjson=$(head -c ${SCRIPT_MAX_MANIFEST_BYTES} "$_om_f" 2>/dev/null | tr '\\000-\\037' ' ')`,
+    '  ENTRIES=$((ENTRIES + 1))',
+    '  emit_line "OLLAMA_MANIFEST	$_ol_label	$_om_rel	$_mjson" || return 1',
+    "  return 0",
+    "}",
+    "",
     "scan_ollama_root() {",
     '  check_budget || return 0',
     '  verify_local_root "$1" "ollama" "$2" || return 0',
     '  _ol_root="$_phys"; _ol_label="$2"',
-    '  if [ -d "$_ol_root/blobs" ] && [ ! -L "$_ol_root/blobs" ]; then',
-    '    for _bf in "$_ol_root/blobs"/sha256-*; do',
-    '      check_budget || return 0',
-    '      [ -f "$_bf" ] || continue',
-    '      [ -L "$_bf" ] && continue',
-    '      _bname=${_bf##*/}',
-    '      stat_file "$_bf" || continue',
-    '      ENTRIES=$((ENTRIES + 1))',
-    '      emit_line "OLLAMA_BLOB	$_ol_label	$_bname	$_st_devino	$_st_size	$_st_alloc" || return 0',
-    "    done",
+    '  DIRS=$((DIRS + 1))',
+    '  if [ -L "$_ol_root/blobs" ]; then',
+    '    emit_line "OLLAMA_PARTIAL	$_ol_label	symlink-blobs" || return 0',
+    '  elif [ -d "$_ol_root/blobs" ]; then',
+    '    if [ ! -r "$_ol_root/blobs" ] || [ ! -x "$_ol_root/blobs" ] || ! same_dev "$_ol_root/blobs" "$_root_dev"; then',
+    '      emit_line "OLLAMA_PARTIAL	$_ol_label	blobs-inaccessible" || return 0',
+    "    else",
+    '      DIRS=$((DIRS + 1))',
+    '      for _bf in "$_ol_root/blobs"/sha256-*; do',
+    '        check_budget || return 0',
+    '        [ -e "$_bf" ] || [ -L "$_bf" ] || continue',
+    '        if [ -L "$_bf" ] || [ ! -f "$_bf" ] || ! same_dev "$_bf" "$_root_dev"; then',
+    '          emit_line "OLLAMA_PARTIAL	$_ol_label	blob-skipped" || return 0',
+    "          continue",
+    "        fi",
+    '        _bname=${_bf##*/}',
+    '        stat_file "$_bf" || { emit_line "OLLAMA_PARTIAL	$_ol_label	blob-stat-failed" || return 0; continue; }',
+    '        ENTRIES=$((ENTRIES + 1))',
+    '        emit_line "OLLAMA_BLOB	$_ol_label	$_bname	$_st_devino	$_st_size	$_st_alloc" || return 0',
+    "      done",
+    "    fi",
     "  fi",
-    '  if [ -d "$_ol_root/manifests" ] && [ ! -L "$_ol_root/manifests" ]; then',
-    '    _ol_list=$(find "$_ol_root/manifests" -maxdepth 4 -xdev -type f 2>/dev/null)',
-    '    _old_ifs="$IFS"; IFS="',
-    '"',
-    '    for _mf in $_ol_list; do',
-    '      IFS="$_old_ifs"',
-    '      check_budget || return 0',
-    '      [ -f "$_mf" ] || continue',
-    '      [ -L "$_mf" ] && continue',
-    '      stat_file "$_mf" || continue',
-    `      [ "$_st_size" -le ${SCRIPT_MAX_MANIFEST_BYTES} ] || continue`,
-    '      _mrel=${_mf#"$_ol_root/manifests"/}',
-    `      _mjson=$(head -c ${SCRIPT_MAX_MANIFEST_BYTES} "$_mf" 2>/dev/null | tr '\\000-\\037' ' ')`,
-    '      ENTRIES=$((ENTRIES + 1))',
-    '      emit_line "OLLAMA_MANIFEST	$_ol_label	$_mrel	$_mjson" || return 0',
-    '      IFS="',
-    '"',
-    "    done",
-    '    IFS="$_old_ifs"',
+    '  if [ -L "$_ol_root/manifests" ]; then',
+    '    emit_line "OLLAMA_PARTIAL	$_ol_label	symlink-manifests" || return 0',
+    '  elif [ -d "$_ol_root/manifests" ]; then',
+    '    if [ ! -r "$_ol_root/manifests" ] || [ ! -x "$_ol_root/manifests" ] || ! same_dev "$_ol_root/manifests" "$_root_dev"; then',
+    '      emit_line "OLLAMA_PARTIAL	$_ol_label	manifests-inaccessible" || return 0',
+    "    else",
+    '      _om_base="$_ol_root/manifests"',
+    '      DIRS=$((DIRS + 1))',
+    '      for _o1 in "$_om_base"/*; do',
+    '        check_budget || return 0',
+    '        [ -e "$_o1" ] || [ -L "$_o1" ] || continue',
+    '        if [ -L "$_o1" ]; then emit_line "OLLAMA_PARTIAL	$_ol_label	symlink-entry" || return 0; continue; fi',
+    '        if [ -f "$_o1" ]; then emit_ollama_manifest "$_o1" "${_o1#"$_om_base"/}" || return 0; continue; fi',
+    '        [ -d "$_o1" ] || continue',
+    '        if [ ! -r "$_o1" ] || [ ! -x "$_o1" ] || ! same_dev "$_o1" "$_root_dev"; then emit_line "OLLAMA_PARTIAL	$_ol_label	dir-skipped" || return 0; continue; fi',
+    '        DIRS=$((DIRS + 1))',
+    '        for _o2 in "$_o1"/*; do',
+    '          check_budget || return 0',
+    '          [ -e "$_o2" ] || [ -L "$_o2" ] || continue',
+    '          if [ -L "$_o2" ]; then emit_line "OLLAMA_PARTIAL	$_ol_label	symlink-entry" || return 0; continue; fi',
+    '          if [ -f "$_o2" ]; then emit_ollama_manifest "$_o2" "${_o2#"$_om_base"/}" || return 0; continue; fi',
+    '          [ -d "$_o2" ] || continue',
+    '          if [ ! -r "$_o2" ] || [ ! -x "$_o2" ] || ! same_dev "$_o2" "$_root_dev"; then emit_line "OLLAMA_PARTIAL	$_ol_label	dir-skipped" || return 0; continue; fi',
+    '          DIRS=$((DIRS + 1))',
+    '          for _o3 in "$_o2"/*; do',
+    '            check_budget || return 0',
+    '            [ -e "$_o3" ] || [ -L "$_o3" ] || continue',
+    '            if [ -L "$_o3" ]; then emit_line "OLLAMA_PARTIAL	$_ol_label	symlink-entry" || return 0; continue; fi',
+    '            if [ -f "$_o3" ]; then emit_ollama_manifest "$_o3" "${_o3#"$_om_base"/}" || return 0; continue; fi',
+    '            [ -d "$_o3" ] || continue',
+    '            if [ ! -r "$_o3" ] || [ ! -x "$_o3" ] || ! same_dev "$_o3" "$_root_dev"; then emit_line "OLLAMA_PARTIAL	$_ol_label	dir-skipped" || return 0; continue; fi',
+    '            DIRS=$((DIRS + 1))',
+    '            for _o4 in "$_o3"/*; do',
+    '              check_budget || return 0',
+    '              [ -e "$_o4" ] || [ -L "$_o4" ] || continue',
+    '              if [ -L "$_o4" ]; then emit_line "OLLAMA_PARTIAL	$_ol_label	symlink-entry" || return 0; continue; fi',
+    '              if [ -f "$_o4" ]; then emit_ollama_manifest "$_o4" "${_o4#"$_om_base"/}" || return 0; continue; fi',
+    '              if [ -d "$_o4" ]; then emit_line "OLLAMA_PARTIAL	$_ol_label	depth-limit" || return 0; fi',
+    "            done",
+    "          done",
+    "        done",
+    "      done",
+    "    fi",
     "  fi",
+    "}",
+    "",
+    "emit_dir_file() {",
+    '  _df_f="$1"',
+    '  check_budget || return 1',
+    '  [ -f "$_df_f" ] || return 0',
+    '  [ -L "$_df_f" ] && return 0',
+    '  same_dev "$_df_f" "$_root_dev" || return 0',
+    '  _df_rel=${_df_f#"$_dr_root"/}',
+    '  _df_base=${_df_rel##*/}',
+    '  case "$_df_base" in',
+    "    *.gguf|*.GGUF|*.safetensors|pytorch_model*.bin|consolidated*.pth|consolidated*.pt|weights*.npz|model*.npz|*.gguf.incomplete|*.gguf.part|*.safetensors.incomplete|*.safetensors.part|*.incomplete|*.part)",
+    '      stat_file "$_df_f" || return 0',
+    '      ENTRIES=$((ENTRIES + 1))',
+    '      emit_line "DIR_FILE	$_dr_kind	$_dr_label	$_df_rel	$_st_devino	$_st_size	$_st_alloc" || return 1 ;;',
+    "    config.json)",
+    '      stat_file "$_df_f" || return 0',
+    `      if [ "$_st_size" -le ${SCRIPT_MAX_CONFIG_BYTES} ]; then`,
+    '        _df_rdir=$(dirname "$_df_rel")',
+    `        _cjson=$(head -c ${SCRIPT_MAX_CONFIG_BYTES} "$_df_f" 2>/dev/null | tr '\\000-\\037' ' ')`,
+    '        ENTRIES=$((ENTRIES + 1))',
+    '        emit_line "DIR_CONFIG	$_dr_kind	$_dr_label	$_df_rdir	$_cjson" || return 1',
+    "      fi ;;",
+    "  esac",
+    "  return 0",
+    "}",
+    "",
+    "can_descend_subdir() {",
+    '  _cd_d="$1"',
+    '  [ -d "$_cd_d" ] || return 1',
+    '  [ -L "$_cd_d" ] && return 1',
+    '  same_dev "$_cd_d" "$_root_dev" || return 1',
+    '  if [ ! -r "$_cd_d" ] || [ ! -x "$_cd_d" ]; then',
+    '    emit_line "ROOT_INACCESSIBLE	$_dr_kind	$_dr_label" || true',
+    "    return 1",
+    "  fi",
+    '  _cd_phys=$(cd -P -- "$_cd_d" 2>/dev/null && pwd -P)',
+    '  if [ -n "$_cd_phys" ] && is_phys_exact_seen "$_cd_phys"; then',
+    "    return 1",
+    "  fi",
+    "  return 0",
     "}",
     "",
     "scan_dir_root() {",
     '  check_budget || return 0',
     '  verify_local_root "$1" "$2" "$3" || return 0',
     '  _dr_root="$_phys"; _dr_kind="$2"; _dr_label="$3"',
-    `  _flist=$(find "$_dr_root" -maxdepth ${SCRIPT_MAX_CUSTOM_DEPTH} -xdev -type f 2>/dev/null)`,
-    '  _old_ifs="$IFS"; IFS="',
-    '"',
-    '  for _f in $_flist; do',
-    '    IFS="$_old_ifs"',
+    '  DIRS=$((DIRS + 1))',
+    '  for _e1 in "$_dr_root"/*; do',
     '    check_budget || return 0',
-    '    [ -f "$_f" ] || continue',
-    '    [ -L "$_f" ] && continue',
-    '    _rel=${_f#"$_dr_root"/}',
-    '    _base=${_rel##*/}',
-    '    case "$_base" in',
-    "      *.gguf|*.GGUF|*.safetensors|*.bin|*.npz|*.pt|*.pth|*.incomplete|*.part)",
-    '        stat_file "$_f" || continue',
-    '        ENTRIES=$((ENTRIES + 1))',
-    '        emit_line "DIR_FILE	$_dr_kind	$_dr_label	$_rel	$_st_devino	$_st_size	$_st_alloc" || return 0 ;;',
-    "      config.json)",
-    '        stat_file "$_f" || continue',
-    `        if [ "$_st_size" -le ${SCRIPT_MAX_CONFIG_BYTES} ]; then`,
-    '          _rdir=$(dirname "$_rel")',
-    `          _cjson=$(head -c ${SCRIPT_MAX_CONFIG_BYTES} "$_f" 2>/dev/null | tr '\\000-\\037' ' ')`,
-    '          ENTRIES=$((ENTRIES + 1))',
-    '          emit_line "DIR_CONFIG	$_dr_kind	$_dr_label	$_rdir	$_cjson" || return 0',
-    "        fi ;;",
-    "    esac",
-    '    IFS="',
-    '"',
+    '    [ -e "$_e1" ] || continue',
+    '    if [ -f "$_e1" ]; then emit_dir_file "$_e1" || return 0; continue; fi',
+    '    can_descend_subdir "$_e1" || continue',
+    '    DIRS=$((DIRS + 1))',
+    '    for _e2 in "$_e1"/*; do',
+    '      check_budget || return 0',
+    '      [ -e "$_e2" ] || continue',
+    '      if [ -f "$_e2" ]; then emit_dir_file "$_e2" || return 0; continue; fi',
+    '      can_descend_subdir "$_e2" || continue',
+    '      DIRS=$((DIRS + 1))',
+    '      for _e3 in "$_e2"/*; do',
+    '        check_budget || return 0',
+    '        [ -e "$_e3" ] || continue',
+    '        if [ -f "$_e3" ]; then emit_dir_file "$_e3" || return 0; continue; fi',
+    '        can_descend_subdir "$_e3" || continue',
+    '        DIRS=$((DIRS + 1))',
+    '        for _e4 in "$_e3"/*; do',
+    '          check_budget || return 0',
+    '          [ -e "$_e4" ] || continue',
+    '          if [ -f "$_e4" ]; then emit_dir_file "$_e4" || return 0; continue; fi',
+    "        done",
+    "      done",
+    "    done",
     "  done",
-    '  IFS="$_old_ifs"',
     "}",
     "",
     "# 1. Hugging Face Hub cache",
@@ -483,6 +682,8 @@ function parseHfRepoDirName(repoDirName: string): string {
 
 const SAFE_HF_BLOB_LINK_RE = /^(?:\.\.\/)+blobs\/([A-Za-z0-9._-]+)$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const RECOGNIZED_NON_SAFETENSORS_WEIGHT_RE =
+  /^(?:pytorch_model.*|consolidated.*|weights.*|model.*)\.(?:bin|pt|pth|npz)$/i;
 
 function computeSetDigest(digests: readonly string[]): string | null {
   if (digests.length === 0) return null;
@@ -496,8 +697,6 @@ function computeSetDigest(digests: readonly string[]): string | null {
 }
 
 function parseOllamaRelManifestName(relPath: string): string {
-  // e.g. registry.ollama.ai/library/llama3.3/70b -> llama3.3:70b
-  // e.g. registry.ollama.ai/myorg/qwen3/q4_k_m -> myorg/qwen3:q4_k_m
   const parts = relPath
     .split("/")
     .map((p) => p.trim())
@@ -530,6 +729,15 @@ function isValidRootKind(raw: string): raw is ModelCacheRootKind {
 function sanitizeRootLabel(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 32);
   return cleaned || "custom";
+}
+
+function sanitizeBoundedRelDir(relDir: string): string {
+  const parts = relDir
+    .split("/")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p !== "." && p !== "..");
+  if (parts.length === 0) return "";
+  return sanitizeModelDisplayName(parts.slice(-2).join("/"));
 }
 
 export interface ParseModelScanOptions {
@@ -593,6 +801,7 @@ export function parseModelScanOutput(
     rootLabel: string;
     blobs: Map<string, OllamaBlobRec>;
     manifests: OllamaManifestRec[];
+    incompleteScan: boolean;
   }
   const ollamaRoots = new Map<string, OllamaRootAcc>();
 
@@ -626,6 +835,7 @@ export function parseModelScanOutput(
           rootLabel: rLabel,
           blobs: new Map(),
           manifests: [],
+          incompleteScan: false,
         });
       }
       continue;
@@ -636,6 +846,39 @@ export function parseModelScanOutput(
     }
     if (tag === "ROOT_INACCESSIBLE") {
       partial = true;
+      const rKind = cols[1] ?? "";
+      const rLabel = sanitizeRootLabel(cols[2] ?? "root");
+      if (rKind === "ollama") {
+        let acc = ollamaRoots.get(rLabel);
+        if (!acc) {
+          acc = {
+            rootLabel: rLabel,
+            blobs: new Map(),
+            manifests: [],
+            incompleteScan: true,
+          };
+          ollamaRoots.set(rLabel, acc);
+        } else {
+          acc.incompleteScan = true;
+        }
+      }
+      continue;
+    }
+    if (tag === "OLLAMA_PARTIAL") {
+      partial = true;
+      const rLabel = sanitizeRootLabel(cols[1] ?? "ollama");
+      let acc = ollamaRoots.get(rLabel);
+      if (!acc) {
+        acc = {
+          rootLabel: rLabel,
+          blobs: new Map(),
+          manifests: [],
+          incompleteScan: true,
+        };
+        ollamaRoots.set(rLabel, acc);
+      } else {
+        acc.incompleteScan = true;
+      }
       continue;
     }
 
@@ -776,7 +1019,12 @@ export function parseModelScanOutput(
       const digest = `sha256:${blobFileName.slice("sha256-".length).toLowerCase()}`;
       let acc = ollamaRoots.get(rootLabel);
       if (!acc) {
-        acc = { rootLabel, blobs: new Map(), manifests: [] };
+        acc = {
+          rootLabel,
+          blobs: new Map(),
+          manifests: [],
+          incompleteScan: false,
+        };
         ollamaRoots.set(rootLabel, acc);
       }
       acc.blobs.set(digest, {
@@ -795,7 +1043,12 @@ export function parseModelScanOutput(
       if (!relPath) continue;
       let acc = ollamaRoots.get(rootLabel);
       if (!acc) {
-        acc = { rootLabel, blobs: new Map(), manifests: [] };
+        acc = {
+          rootLabel,
+          blobs: new Map(),
+          manifests: [],
+          incompleteScan: false,
+        };
         ollamaRoots.set(rootLabel, acc);
       }
       acc.manifests.push({ relPath, jsonRaw });
@@ -866,6 +1119,7 @@ export function parseModelScanOutput(
     let totalCompleteBlobAlloc = 0;
     let repoHasUnknownAlloc = false;
     const allCompleteSha256s: string[] = [];
+    const repoCompleteBlobs: Array<{ devIno: string | null; allocatedBytes: number | null }> = [];
 
     for (const blob of repo.blobs.values()) {
       const isDup = blob.devIno !== null && seenRepoBlobDevIno.has(blob.devIno);
@@ -884,14 +1138,18 @@ export function parseModelScanOutput(
       } else {
         repoHasUnknownAlloc = true;
       }
-      accountAllocated(blob.devIno, blob.allocatedBytes);
+      repoCompleteBlobs.push({
+        devIno: blob.devIno,
+        allocatedBytes: blob.allocatedBytes,
+      });
       if (SHA256_HEX_RE.test(blob.blobName)) {
         allCompleteSha256s.push(blob.blobName);
       }
     }
 
-    // Check snapshot files for GGUFs vs safetensors/MLX/PyTorch
+    // Check snapshot files for GGUFs vs safetensors/MLX/PyTorch (including HF_HUB_DISABLE_SYMLINKS=1 regular files)
     const ggufSnapInputs: GgufShardFileInput[] = [];
+    const regularSnapAllocList: Array<{ devIno: string | null; allocatedBytes: number | null }> = [];
     let safetensorsCount = 0;
     let pytorchCount = 0;
     let npzCount = 0;
@@ -915,8 +1173,24 @@ export function parseModelScanOutput(
           ? `sha256:${sf.blobName.toLowerCase()}`
           : null;
 
+      // Account non-symlink snapshot files (e.g., HF_HUB_DISABLE_SYMLINKS=1) into repo totals
       if (sf.kind === "file") {
-        accountAllocated(devIno, alloc);
+        const isDupRegular = devIno !== null && seenRepoBlobDevIno.has(devIno);
+        if (devIno !== null) seenRepoBlobDevIno.add(devIno);
+        if (!isDupRegular) {
+          if (lower.endsWith(".incomplete") || lower.endsWith(".part")) {
+            repoIncompleteBytes += logical;
+            totalIncompleteBytes += logical;
+            continue;
+          }
+          totalCompleteBlobLogical += logical;
+          if (alloc !== null) {
+            totalCompleteBlobAlloc += alloc;
+          } else {
+            repoHasUnknownAlloc = true;
+          }
+          regularSnapAllocList.push({ devIno, allocatedBytes: alloc });
+        }
       }
 
       if (lower.endsWith(".gguf")) {
@@ -947,9 +1221,17 @@ export function parseModelScanOutput(
     }
 
     if (ggufSnapInputs.length > 0) {
+      // Account ONLY allocated bytes of emitted GGUF snapshot files/blobs (not unreferenced repo blobs)
+      for (const inp of ggufSnapInputs) {
+        accountAllocated(inp.devIno ?? null, inp.allocatedBytes ?? null);
+      }
       const grouped = groupGgufShards(ggufSnapInputs);
       for (const g of grouped) {
         const displayName = sanitizeModelDisplayName(g.baseName);
+        const selfContainedComplete =
+          g.complete &&
+          (grouped.length > 1 || repoIncompleteBytes === 0) &&
+          (!truncated || g.shardCount === 1);
         entries.push({
           id: makeOpaqueModelId(
             "mdl",
@@ -964,7 +1246,7 @@ export function parseModelScanOutput(
           logicalBytes: g.logicalBytes,
           allocatedBytes: g.allocatedBytes,
           incompleteBytes: grouped.length === 1 ? repoIncompleteBytes : 0,
-          complete: g.complete && (grouped.length > 1 || repoIncompleteBytes === 0),
+          complete: selfContainedComplete,
           auxiliary: g.auxiliary,
           contentDigest: g.contentDigest,
           revision: firstSnapRev,
@@ -977,6 +1259,10 @@ export function parseModelScanOutput(
 
     if (totalCompleteBlobLogical === 0 && repoIncompleteBytes === 0) {
       continue;
+    }
+
+    for (const item of [...repoCompleteBlobs, ...regularSnapAllocList]) {
+      accountAllocated(item.devIno, item.allocatedBytes);
     }
 
     const cfgMlx = hasExplicitMlxConfigEvidence(repo.configJson);
@@ -1014,7 +1300,8 @@ export function parseModelScanOutput(
       logicalBytes: totalCompleteBlobLogical,
       allocatedBytes: repoHasUnknownAlloc ? null : totalCompleteBlobAlloc,
       incompleteBytes: repoIncompleteBytes,
-      complete: totalCompleteBlobLogical > 0 && repoIncompleteBytes === 0,
+      // On truncated scans, multi-file repos cannot be assumed complete
+      complete: !truncated && totalCompleteBlobLogical > 0 && repoIncompleteBytes === 0,
       auxiliary: false,
       contentDigest: computeSetDigest(digestCandidates),
       revision: firstSnapRev,
@@ -1023,14 +1310,18 @@ export function parseModelScanOutput(
     });
   }
 
-  // --- 2. Build Ollama entries & orphan blob candidates (complete non-truncated scans only) ---
+  // --- 2. Build Ollama entries & orphan blob candidates (strictly complete non-truncated scans only) ---
   let ollamaManifestParseErrors = 0;
   let ollamaOrphanTotal = 0;
   let hasCompleteOllamaRoot = false;
+  let anyIncompleteOllamaRoot = false;
 
   for (const olRoot of ollamaRoots.values()) {
     const referencedDigests = new Set<string>();
     let rootManifestErrors = 0;
+    if (olRoot.incompleteScan) {
+      anyIncompleteOllamaRoot = true;
+    }
 
     for (const mf of olRoot.manifests) {
       const parsed = safeParseJsonObject(mf.jsonRaw);
@@ -1112,7 +1403,7 @@ export function parseModelScanOutput(
         logicalBytes,
         allocatedBytes: unknownAlloc ? null : allocBytes,
         incompleteBytes: 0,
-        complete: allPresent,
+        complete: !truncated && !olRoot.incompleteScan && allPresent,
         auxiliary: false,
         contentDigest: primaryModelDigest,
         revision: null,
@@ -1121,8 +1412,7 @@ export function parseModelScanOutput(
       });
     }
 
-    // Account unreferenced Ollama blobs for allocated totals & orphan candidates
-    if (rootManifestErrors === 0) {
+    if (rootManifestErrors === 0 && !olRoot.incompleteScan) {
       hasCompleteOllamaRoot = true;
       const seenOrphanDevIno = new Set<string>();
       for (const blob of olRoot.blobs.values()) {
@@ -1150,6 +1440,7 @@ export function parseModelScanOutput(
   for (const df of dirFiles) {
     const slashIdx = df.relPath.lastIndexOf("/");
     const relDir = slashIdx >= 0 ? df.relPath.slice(0, slashIdx) : ".";
+    const baseName = slashIdx >= 0 ? df.relPath.slice(slashIdx + 1) : df.relPath;
     const key = `${df.rootKind}\0${df.rootLabel}\0${relDir}`;
     let grp = dirGroups.get(key);
     if (!grp) {
@@ -1164,16 +1455,15 @@ export function parseModelScanOutput(
       dirGroups.set(key, grp);
     }
 
-    const lower = df.relPath.toLowerCase();
+    const lower = baseName.toLowerCase();
     if (lower.endsWith(".incomplete") || lower.endsWith(".part")) {
       grp.incompleteBytes += df.logicalBytes;
       totalIncompleteBytes += df.logicalBytes;
       continue;
     }
 
-    accountAllocated(df.devIno, df.allocatedBytes);
-
     if (lower.endsWith(".gguf")) {
+      accountAllocated(df.devIno, df.allocatedBytes);
       grp.ggufFiles.push({
         filename: df.relPath,
         logicalBytes: df.logicalBytes,
@@ -1181,20 +1471,31 @@ export function parseModelScanOutput(
         devIno: df.devIno,
         groupPrefix: relDir === "." ? "" : relDir,
       });
-    } else {
+    } else if (
+      lower.endsWith(".safetensors") ||
+      RECOGNIZED_NON_SAFETENSORS_WEIGHT_RE.test(baseName)
+    ) {
       grp.weightFiles.push(df);
     }
   }
 
   for (const grp of dirGroups.values()) {
+    const boundedRelDir = grp.relDir !== "." ? sanitizeBoundedRelDir(grp.relDir) : "";
+
     // 3a. GGUF artifacts in this directory (shard-grouped, auxiliary separated)
     if (grp.ggufFiles.length > 0) {
       const grouped = groupGgufShards(grp.ggufFiles);
       for (const g of grouped) {
-        const prefix =
-          grp.relDir !== "." && grp.relDir.length > 0 ? `${grp.relDir}/` : "";
-        const modelId = sanitizeModelDisplayName(`${prefix}${g.baseName}`);
         const displayName = sanitizeModelDisplayName(g.baseName);
+        const modelId = boundedRelDir
+          ? sanitizeModelDisplayName(`${boundedRelDir}/${displayName}`)
+          : displayName;
+        const isComplete =
+          g.complete &&
+          (grouped.length > 1 ||
+            grp.weightFiles.length > 0 ||
+            grp.incompleteBytes === 0) &&
+          (!truncated || g.shardCount === 1);
         entries.push({
           id: makeOpaqueModelId(
             "mdl",
@@ -1212,11 +1513,7 @@ export function parseModelScanOutput(
             grouped.length === 1 && grp.weightFiles.length === 0
               ? grp.incompleteBytes
               : 0,
-          complete:
-            g.complete &&
-            (grouped.length > 1 ||
-              grp.weightFiles.length > 0 ||
-              grp.incompleteBytes === 0),
+          complete: isComplete,
           auxiliary: g.auxiliary,
           contentDigest: g.contentDigest,
           revision: null,
@@ -1228,6 +1525,7 @@ export function parseModelScanOutput(
 
     // 3b. Non-GGUF weight files (safetensors / MLX / PyTorch)
     if (grp.weightFiles.length > 0) {
+      const cfgObj = dirConfigs.get(`${grp.rootLabel}\0${grp.relDir}`) ?? null;
       const seenDirDevIno = new Set<string>();
       let logicalBytes = 0;
       let allocBytes = 0;
@@ -1246,15 +1544,15 @@ export function parseModelScanOutput(
         } else {
           unknownAlloc = true;
         }
+        accountAllocated(wf.devIno, wf.allocatedBytes);
         const lower = wf.relPath.toLowerCase();
         if (lower.endsWith(".safetensors")) hasSafetensors = true;
         else if (lower.endsWith(".npz")) hasNpz = true;
         else hasPytorch = true;
       }
 
-      const cfgObj = dirConfigs.get(`${grp.rootLabel}\0${grp.relDir}`) ?? null;
       const cfgMlx = hasExplicitMlxConfigEvidence(cfgObj);
-      const relDirLower = grp.relDir.toLowerCase();
+      const relDirLower = boundedRelDir.toLowerCase();
       const hasMlxNameEvidence =
         grp.rootKind === "mlx-cache" ||
         relDirLower.includes("mlx-community") ||
@@ -1270,11 +1568,8 @@ export function parseModelScanOutput(
         format = "pytorch";
       }
 
-      const rawLabel =
-        grp.relDir !== "." && grp.relDir.length > 0
-          ? grp.relDir
-          : grp.weightFiles[0]!.relPath;
-      const safeId = sanitizeModelDisplayName(rawLabel);
+      // Never expose arbitrary root-level filenames outside a model subdirectory
+      const safeId = boundedRelDir || `${grp.rootLabel}-weights`;
       const quantization =
         cfgMlx.quantization ?? extractGgufQuantization(safeId);
 
@@ -1292,7 +1587,7 @@ export function parseModelScanOutput(
         logicalBytes,
         allocatedBytes: unknownAlloc ? null : allocBytes,
         incompleteBytes: grp.ggufFiles.length === 0 ? grp.incompleteBytes : 0,
-        complete: grp.ggufFiles.length > 0 || grp.incompleteBytes === 0,
+        complete: !truncated && (grp.ggufFiles.length > 0 || grp.incompleteBytes === 0),
         auxiliary: false,
         contentDigest: null,
         revision: null,
@@ -1318,11 +1613,12 @@ export function parseModelScanOutput(
   const totalLogicalBytes = entries.reduce((sum, e) => sum + e.logicalBytes, 0);
   const totalAllocatedBytes = hasUnknownAllocated ? null : totalAllocatedSum;
 
-  // Strictly null whenever truncated, partial, or any manifest parse failed
+  // Strictly null whenever truncated, partial, any Ollama root was incomplete, or any manifest parse failed
   const orphanBlobCandidateBytes =
     status === "ok" &&
     !truncated &&
     hasCompleteOllamaRoot &&
+    !anyIncompleteOllamaRoot &&
     ollamaManifestParseErrors === 0
       ? ollamaOrphanTotal
       : null;
@@ -1436,15 +1732,6 @@ export interface ModelRefreshResult {
 /**
  * Staggered, strictly opt-in background on-disk model cache scanner managed by
  * `ClusterManager` (never inside 2.5s fast or 10s slow polls).
- *
- * Guarantees:
- * - Nodes with `scanModelCaches !== true` NEVER execute a single shell/SSH command.
- * - HTTP-only nodes return `status: "unsupported"` with zero commands.
- * - Global concurrency cap (default 2) + per-node single-flight.
- * - Separate `scanGen` + `AbortController` identity guard: toggling `scanModelCaches: false`,
- *   editing `modelDirs`, swapping target, disabling/removing a node, or disposing immediately
- *   bumps `scanGen`, aborts any in-flight scan, and discards cached inventory so late
- *   callbacks can never publish.
  */
 export class ModelCacheScanner {
   private entries = new Map<string, ScannerNodeEntry>();
@@ -1462,7 +1749,8 @@ export class ModelCacheScanner {
   private queuedSet = new Set<string>();
   private scheduleTimer: NodeJS.Timeout | null = null;
   private staggerTimers = new Set<NodeJS.Timeout>();
-  private getOnlineNodeIds: () => Set<string> = () => new Set();
+  /** Nullable online-node provider: null = no filter (standalone), non-null empty set = 0 online (skip all). */
+  private getOnlineNodeIds: (() => ReadonlySet<string>) | null = null;
   private lastManualRefreshAt: number | null = null;
 
   constructor(options?: ModelCacheScannerOptions) {
@@ -1504,11 +1792,21 @@ export class ModelCacheScanner {
     this.queue = this.queue.filter((id) => id !== nodeId);
   }
 
+  private isNodeCurrentlyOnline(
+    nodeId: string,
+    overrideOnlineSet?: ReadonlySet<string> | null,
+  ): boolean {
+    if (overrideOnlineSet !== undefined) {
+      return overrideOnlineSet === null ? true : overrideOnlineSet.has(nodeId);
+    }
+    if (this.getOnlineNodeIds === null) return true;
+    return this.getOnlineNodeIds().has(nodeId);
+  }
+
   syncNodes(configs: readonly NodeConfig[]): void {
     if (this.disposed) return;
     const nextIds = new Set(configs.map((c) => c.id));
 
-    // Remove deleted nodes immediately
     for (const [id, entry] of Array.from(this.entries.entries())) {
       if (!nextIds.has(id)) {
         this.abortAndInvalidate(entry);
@@ -1529,21 +1827,27 @@ export class ModelCacheScanner {
           lastAttemptAt: null,
         };
         this.entries.set(cfg.id, created);
-        if (this.running && this.isEligibleForScan(created)) {
+        if (
+          this.running &&
+          this.isEligibleForScan(created) &&
+          this.isNodeCurrentlyOnline(created.nodeId)
+        ) {
           this.enqueueScan(created.nodeId);
         }
         continue;
       }
 
       if (modelScanConfigChanged(existing.config, cfg)) {
-        // Immediate invalidation: bump scanGen, abort in-flight, discard cached inventory!
         this.abortAndInvalidate(existing);
         existing.config = structuredClone(cfg);
-        if (this.running && this.isEligibleForScan(existing)) {
+        if (
+          this.running &&
+          this.isEligibleForScan(existing) &&
+          this.isNodeCurrentlyOnline(existing.nodeId)
+        ) {
           this.enqueueScan(existing.nodeId);
         }
       } else {
-        // Pure metadata update (name/tags/order/notes): preserve cached inventory & in-flight scan
         existing.config = structuredClone(cfg);
         if (existing.inventory) {
           existing.inventory.nodeName = cfg.name;
@@ -1561,14 +1865,13 @@ export class ModelCacheScanner {
     );
   }
 
-  start(getOnlineNodeIds?: () => Set<string>): void {
+  start(getOnlineNodeIds?: () => ReadonlySet<string>): void {
     if (this.disposed || this.running) return;
     this.running = true;
     if (getOnlineNodeIds) {
       this.getOnlineNodeIds = getOnlineNodeIds;
     }
 
-    // Stagger initial scans for opted-in nodes so startup never spikes SSH load
     let idx = 0;
     for (const entry of this.entries.values()) {
       if (!this.isEligibleForScan(entry)) continue;
@@ -1580,22 +1883,20 @@ export class ModelCacheScanner {
         if (!this.running || this.disposed) return;
         const cur = this.entries.get(nodeId);
         if (!cur || !this.isEligibleForScan(cur)) return;
-        const online = this.getOnlineNodeIds();
-        if (online.size > 0 && !online.has(nodeId)) return;
+        if (!this.isNodeCurrentlyOnline(nodeId)) return;
         this.enqueueScan(nodeId);
       }, delay);
       t.unref?.();
       this.staggerTimers.add(t);
     }
 
-    // Periodic check every 30s to pick up nodes whose interval elapsed
     this.scheduleTimer = setInterval(() => {
       if (!this.running || this.disposed) return;
       const now = this.nowMs();
-      const online = this.getOnlineNodeIds();
+      const online = this.getOnlineNodeIds ? this.getOnlineNodeIds() : null;
       for (const entry of this.entries.values()) {
         if (!this.isEligibleForScan(entry)) continue;
-        if (online.size > 0 && !online.has(entry.nodeId)) continue;
+        if (online !== null && !online.has(entry.nodeId)) continue;
         if (
           entry.lastAttemptAt === null ||
           now - entry.lastAttemptAt >= this.scanIntervalMs
@@ -1635,7 +1936,7 @@ export class ModelCacheScanner {
    * admin-only `POST /api/storage/refresh`).
    */
   triggerManualRefresh(opts?: {
-    onlineNodeIds?: ReadonlySet<string>;
+    onlineNodeIds?: ReadonlySet<string> | null;
     nowMs?: number;
   }): ModelRefreshResult {
     const now = opts?.nowMs ?? this.nowMs();
@@ -1655,7 +1956,12 @@ export class ModelCacheScanner {
     }
 
     this.lastManualRefreshAt = now;
-    const online = opts?.onlineNodeIds ?? this.getOnlineNodeIds();
+    const onlineSet =
+      opts?.onlineNodeIds !== undefined
+        ? opts.onlineNodeIds
+        : this.getOnlineNodeIds
+          ? this.getOnlineNodeIds()
+          : null;
     const triggeredNodes: string[] = [];
     const skippedNodes: string[] = [];
 
@@ -1664,7 +1970,7 @@ export class ModelCacheScanner {
         skippedNodes.push(entry.nodeId);
         continue;
       }
-      if (online && online.size > 0 && !online.has(entry.nodeId)) {
+      if (onlineSet !== null && !onlineSet.has(entry.nodeId)) {
         skippedNodes.push(entry.nodeId);
         continue;
       }
@@ -1682,8 +1988,7 @@ export class ModelCacheScanner {
 
   /**
    * Directly scan a single opted-in node immediately (single-flight; returns
-   * a Promise resolving when that node's scan finishes). Useful in tests and
-   * on-demand scans.
+   * a Promise resolving when that node's scan finishes).
    */
   async scanNodeNow(nodeId: string): Promise<NodeModelInventory | null> {
     if (this.disposed) return null;
@@ -1700,7 +2005,6 @@ export class ModelCacheScanner {
       return this.getNodeInventory(nodeId);
     }
     this.enqueueScan(nodeId);
-    // Wait for completion (whether started immediately or queued)
     await new Promise<void>((resolve) => {
       const check = () => {
         if (this.disposed) {
@@ -1731,7 +2035,6 @@ export class ModelCacheScanner {
     if (this.disposed) return;
     const entry = this.entries.get(nodeId);
     if (!entry || !this.isEligibleForScan(entry)) return;
-    // Per-node single-flight: never enqueue if already running or queued
     if (entry.inFlightAbort !== null || this.queuedSet.has(nodeId)) return;
 
     this.queuedSet.add(nodeId);
@@ -1769,7 +2072,6 @@ export class ModelCacheScanner {
           { signal: ctrl.signal, channel: "optional" },
         );
 
-        // Guard publication with BOTH disposed, scanGen, and controller identity!
         if (
           this.disposed ||
           entry.scanGen !== gen ||
@@ -1797,7 +2099,6 @@ export class ModelCacheScanner {
           byteTruncated,
         });
 
-        // Re-verify identity right before publishing
         if (
           this.disposed ||
           entry.scanGen !== gen ||
@@ -1817,7 +2118,6 @@ export class ModelCacheScanner {
         ) {
           return;
         }
-        // Privacy: never leak raw scanner stderr/errors into NodeModelInventory!
         entry.inventory = {
           nodeId: cfgSnapshot.id,
           nodeName: cfgSnapshot.name,

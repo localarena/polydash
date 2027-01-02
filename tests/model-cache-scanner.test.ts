@@ -38,6 +38,8 @@ import {
   ClusterManager,
   collectorIdentityChanged,
 } from "../server/store/clusterManager.ts";
+import { DgxCollector, type DgxExecFn } from "../server/collectors/dgxCollector.ts";
+import { EngineProbe } from "../server/collectors/engineProbe.ts";
 import { createDemoCluster } from "../server/demoFixture.ts";
 import {
   createStorageApiHandler,
@@ -644,6 +646,11 @@ test("ConfigStore validates modelDirs/scanModelCaches, persists 0600, and preser
       { label: "newline", patch: { modelDirs: ["/mnt/a\nb"] } },
       { label: "NUL char", patch: { modelDirs: ["/mnt/a\x00b"] } },
       { label: "whitespace-only", patch: { modelDirs: ["   "] } },
+      { label: "root slash /", patch: { modelDirs: ["/"] } },
+      { label: "glob star *", patch: { modelDirs: ["/mnt/models/*"] } },
+      { label: "glob question ?", patch: { modelDirs: ["/mnt/models/?"] } },
+      { label: "glob brackets []", patch: { modelDirs: ["/mnt/models/[a]"] } },
+      { label: "tilde ~", patch: { modelDirs: ["/~models"] } },
       { label: "too long > 256", patch: { modelDirs: ["/" + "a".repeat(260)] } },
       {
         label: "exceeds 16 paths",
@@ -929,6 +936,304 @@ test("ClusterManager wires ModelCacheScanner cleanly and invalidates on opt-out 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Verifier P0/P1 regression tests (all 8 findings from #106)
+// ---------------------------------------------------------------------------
+
+test("P0-1: In-flight DgxCollector hardware poll completes & publishes across mid-poll scanModelCaches/modelDirs updateConfig()", async () => {
+  let resolveFast!: (v: { stdout: string; stderr: string; durationMs: number }) => void;
+  const execFn: DgxExecFn = (script) => {
+    if (script.includes("===MEMINFO===")) {
+      return new Promise((resolve) => {
+        resolveFast = resolve;
+      });
+    }
+    return Promise.resolve({ stdout: "", stderr: "", durationMs: 1 });
+  };
+
+  const baseCfg = makeNodeConfig({ id: "spark-hw", scanModelCaches: false });
+  const probe = new EngineProbe();
+  const collector = new DgxCollector(baseCfg, probe, execFn);
+  try {
+    const pollPromise = collector.poll();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(resolveFast, "Expected in-flight hardware fast poll");
+
+    // Toggle scanModelCaches + modelDirs mid-poll: MUST NOT bump configGen or drop the poll!
+    collector.updateConfig({
+      ...baseCfg,
+      scanModelCaches: true,
+      modelDirs: ["/mnt/models"],
+    });
+
+    resolveFast({
+      stdout: [
+        "===HOSTNAME===",
+        "spark-hw",
+        "===MEMINFO===",
+        "MemTotal:       134217728 kB",
+        "MemAvailable:   100000000 kB",
+        "MemFree:        90000000 kB",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 12,
+    });
+
+    const snap = await pollPromise;
+    assert.equal(snap.status, "online");
+    assert.equal(snap.sampleSeq, 1);
+    assert.equal(snap.memory?.totalBytes, 134_217_728 * 1024);
+  } finally {
+    collector.dispose();
+  }
+});
+
+test("P0-2..P0-5 & P1-6..P1-8: verifier regressions (glob-safe filenames, fail-closed df, nested roots, Ollama partial, HF regular files, truncated non-verified, empty online set, sidecars)", async () => {
+  // 1. Real /bin/sh tests: glob-like filename Model-[Q4_K_M].gguf, unrelated.bin filtered out,
+  //    nested overlapping root not double-counted, and fail-closed df -> ROOT_SKIP_UNSAFE
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "polydash-verif-"));
+  const customDir = path.join(tmpHome, "custom-models");
+  const deepDir = path.join(customDir, "a", "b", "c");
+  const fakeBinDir = path.join(tmpHome, "faildf-bin");
+  try {
+    fs.mkdirSync(deepDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(deepDir, "Model-[Q4_K_M].gguf"),
+      Buffer.alloc(2048, 1),
+    );
+    // Unrelated arbitrary .bin/.pt files must be ignored
+    fs.writeFileSync(path.join(customDir, "random_firmware.bin"), Buffer.alloc(1024, 2));
+    fs.writeFileSync(path.join(customDir, "scratch.pt"), Buffer.alloc(1024, 2));
+
+    // HF cache inside tmpHome/.cache/huggingface/hub + overlapping parent tmpHome/.cache/huggingface
+    const hfHub = path.join(tmpHome, ".cache", "huggingface", "hub");
+    const hfRepo = path.join(hfHub, "models--org--RegularSnap");
+    const rev = "abcdef1234567890abcdef1234567890abcdef12";
+    fs.mkdirSync(path.join(hfRepo, "refs"), { recursive: true });
+    fs.mkdirSync(path.join(hfRepo, "snapshots", rev), { recursive: true });
+    fs.writeFileSync(path.join(hfRepo, "refs", "main"), `${rev}\n`);
+    // Regular non-symlink snapshot file (HF_HUB_DISABLE_SYMLINKS=1)
+    fs.writeFileSync(
+      path.join(hfRepo, "snapshots", rev, "model.safetensors"),
+      Buffer.alloc(4096, 3),
+    );
+
+    // Ollama root with symlinked manifest -> MUST emit OLLAMA_PARTIAL and force orphan=null
+    const olRoot = path.join(tmpHome, ".ollama", "models");
+    const olSha = "a".repeat(64);
+    fs.mkdirSync(path.join(olRoot, "blobs"), { recursive: true });
+    fs.mkdirSync(path.join(olRoot, "manifests", "registry.ollama.ai", "library", "m"), {
+      recursive: true,
+    });
+    fs.writeFileSync(path.join(olRoot, "blobs", `sha256-${olSha}`), Buffer.alloc(2048, 4));
+    fs.symlinkSync(
+      "/nonexistent/target",
+      path.join(olRoot, "manifests", "registry.ollama.ai", "library", "m", "latest"),
+    );
+
+    const script = buildModelScanScript({
+      platform: process.platform === "darwin" ? "apple-silicon" : "dgx-spark",
+      modelDirs: [customDir, path.join(tmpHome, ".cache", "huggingface")],
+    });
+    const wrapped = `export HOME='${tmpHome.replace(/'/g, `'\\''`)}'\nunset HF_HOME HF_HUB_CACHE OLLAMA_MODELS\n${script}`;
+    const res = await localExec(wrapped, 10_000, "Verifier regression local scan");
+    const inv = parseModelScanOutput(res.stdout, makeNodeConfig({ id: "verif-1" }));
+
+    assert.equal(inv.status, "partial"); // Ollama symlinked manifest -> partial!
+    assert.equal(inv.orphanBlobCandidateBytes, null); // Strictly null on partial Ollama scan!
+    assert.ok(inv.models);
+
+    // Glob-bracket filename parsed intact & deep path capped to <= 2 segments
+    const bracketModel = inv.models.find((m) => m.displayName === "Model-[Q4_K_M]");
+    assert.ok(bracketModel, "Expected Model-[Q4_K_M].gguf parsed without glob expansion");
+    assert.ok(bracketModel.modelId.split("/").length <= 2);
+
+    // Unrelated .bin/.pt ignored
+    assert.equal(
+      inv.models.some((m) => m.modelId.includes("random_firmware") || m.modelId.includes("scratch")),
+      false,
+    );
+
+    // Regular non-symlink HF snapshot file (HF_HUB_DISABLE_SYMLINKS=1) is preserved and NOT double-counted by overlapping parent dir
+    const regHf = inv.models.filter((m) => m.modelId === "org/RegularSnap");
+    assert.equal(regHf.length, 1);
+    assert.equal(regHf[0].logicalBytes, 4096);
+    assert.equal(regHf[0].format, "safetensors");
+
+    // Fail-closed df check: when df exits non-zero / outputs nothing -> ROOT_SKIP_UNSAFE
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeBinDir, "df"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o755,
+    });
+    const failDfWrapped = `export PATH='${fakeBinDir.replace(/'/g, `'\\''`)}':"$PATH"\nexport HOME='${tmpHome.replace(/'/g, `'\\''`)}'\nunset HF_HOME HF_HUB_CACHE OLLAMA_MODELS\n${buildModelScanScript({ platform: "dgx-spark", modelDirs: [customDir] })}`;
+    const failDfRes = await localExec(failDfWrapped, 10_000, "Fail-closed df check");
+    const failDfInv = parseModelScanOutput(failDfRes.stdout, makeNodeConfig({ id: "fail-df" }));
+    assert.equal(failDfInv.rootsScanned, 0);
+    assert.ok(failDfInv.rootsSkippedUnsafe >= 1);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // 2. HF GGUF repo excludes unreferenced blobs from totalAllocatedBytes
+  const blobUsed = "1".repeat(64);
+  const blobUnused = "2".repeat(64);
+  const rev = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+  const hfGgufOut = [
+    "ROOT_SCANNED\thf-cache\thf-cache",
+    `HF_BLOB\thf-cache\tmodels--org--GgufRepo\t${blobUsed}\t2:1\t5000\t8192\t0`,
+    `HF_BLOB\thf-cache\tmodels--org--GgufRepo\t${blobUnused}\t2:2\t99000\t102400\t0`,
+    `HF_SNAP_FILE\thf-cache\tmodels--org--GgufRepo\t${rev}\tModel-Q4_K_M.gguf\tlink\t../../blobs/${blobUsed}\t0:0\t0\t-1`,
+  ].join("\n");
+  const hfGgufInv = parseModelScanOutput(hfGgufOut, makeNodeConfig());
+  assert.equal(hfGgufInv.totalAllocatedBytes, 8192);
+
+  // 3. Truncated scan NEVER promoted to "verified" duplicate candidate
+  const digest = "sha256:" + "e".repeat(64);
+  const truncNode: NodeModelInventory = {
+    nodeId: "spark-1",
+    nodeName: "Spark 1",
+    platform: "dgx-spark",
+    status: "truncated",
+    scannedAt: 1_750_000_000_000,
+    truncated: true,
+    rootsScanned: 1,
+    rootsSkippedUnsafe: 0,
+    totalLogicalBytes: 10 * GiB,
+    totalAllocatedBytes: 10 * GiB,
+    incompleteBytes: 0,
+    orphanBlobCandidateBytes: null,
+    models: [
+      {
+        id: "mdl-t1",
+        modelId: "Qwen3-14B-Q4_K_M",
+        displayName: "Qwen3-14B-Q4_K_M",
+        format: "gguf",
+        quantization: "Q4_K_M",
+        rootKind: "custom",
+        rootLabel: "custom-1",
+        logicalBytes: 10 * GiB,
+        allocatedBytes: 10 * GiB,
+        incompleteBytes: 0,
+        complete: true,
+        auxiliary: false,
+        contentDigest: digest,
+        revision: null,
+        shardCount: 1,
+        states: { cached: true, catalog: false, loaded: false, active: false },
+      },
+    ],
+  };
+  const okNode: NodeModelInventory = {
+    ...truncNode,
+    nodeId: "spark-2",
+    nodeName: "Spark 2",
+    status: "ok",
+    truncated: false,
+    models: [{ ...truncNode.models![0], id: "mdl-t2" }],
+  };
+  const dups = computeDuplicateCandidates([truncNode, okNode]);
+  assert.equal(dups.some((d) => d.confidence === "verified"), false);
+
+  // 4. Empty online node set skips ALL offline nodes (P1-7)
+  let execCalls = 0;
+  const scanner = new ModelCacheScanner({
+    execFn: async () => {
+      execCalls += 1;
+      return { stdout: "", stderr: "", durationMs: 1 };
+    },
+  });
+  scanner.syncNodes([makeNodeConfig({ id: "spark-1", scanModelCaches: true })]);
+  const rEmpty = scanner.triggerManualRefresh({ onlineNodeIds: new Set() });
+  assert.deepEqual(rEmpty.triggeredNodes, []);
+  assert.deepEqual(rEmpty.skippedNodes, ["spark-1"]);
+  assert.equal(execCalls, 0);
+  scanner.dispose();
+
+  // 5. buildAgentModelsResponse excludes offline opted-in nodes from scannedNodes and matchLiveEngineStates skips sidecars (P1-8)
+  const now = 1_750_000_000_000;
+  const offlineNode = makeNodeSnapshot({
+    id: "spark-off",
+    status: "offline",
+    observedAt: now - 60_000,
+  });
+  const sidecarNode = makeNodeSnapshot({
+    id: "spark-sc",
+    status: "online",
+    observedAt: now,
+    engines: [
+      {
+        id: "spark-sc:9000:sidecar",
+        nodeId: "spark-sc",
+        port: 9000,
+        endpoint: "http://192.0.2.11:9000",
+        bindAddress: "0.0.0.0",
+        via: "direct",
+        backend: "llama.cpp",
+        version: null,
+        role: "sidecar",
+        peerNodeId: null,
+        clusterGroup: null,
+        tpSize: 1,
+        status: "online",
+        model: "Qwen3-14B-Q4_K_M",
+        models: ["Qwen3-14B-Q4_K_M"],
+        residentModels: ["Qwen3-14B-Q4_K_M"],
+        currentlyActiveModels: ["Qwen3-14B-Q4_K_M"],
+        contextLength: 4096,
+        modalities: ["text"],
+        vision: false,
+        drafter: false,
+        parallelSlots: 1,
+        slots: { total: 1, running: 1, waiting: 0, prefilling: 0, decoding: 1, idle: 0 },
+        decodeTps: 100,
+        prefillTps: 500,
+        cachedPrefillTps: null,
+        kvCachePct: null,
+        kvCacheUsedBytes: null,
+        kvCacheTotalBytes: null,
+        kvPagesTotal: null,
+        kvPagesFree: null,
+        kvPagesCached: null,
+        prefixCacheHitPct: null,
+        mtpDraftedTotal: null,
+        mtpAcceptedTotal: null,
+        mtpAcceptPct: null,
+        ttftMedianSec: null,
+        ttftP95Sec: null,
+        tpotMedianSec: null,
+        promptTokensTotal: null,
+        cachedTokensTotal: null,
+        outputTokensTotal: null,
+        activeRequests: 1,
+        deviceMemBytes: null,
+        deviceMemPeakBytes: null,
+        uptimeSec: 10,
+      },
+    ],
+  });
+  const invMap = new Map<string, NodeModelInventory>([
+    ["spark-off", { ...okNode, nodeId: "spark-off" }],
+    ["spark-sc", { ...okNode, nodeId: "spark-sc" }],
+  ]);
+  const agentResp = buildAgentModelsResponse(
+    makeClusterSnapshot([offlineNode, sidecarNode], now),
+    invMap,
+    [
+      makeNodeConfig({ id: "spark-off", scanModelCaches: true }),
+      makeNodeConfig({ id: "spark-sc", scanModelCaches: true }),
+    ],
+    { nowMs: now },
+  );
+  assert.equal(agentResp.scannedNodes, 1);
+  assert.equal(agentResp.models.length, 1);
+  assert.deepEqual(agentResp.models[0].states, {
+    cached: true,
+    catalog: false,
+    loaded: false,
+    active: false,
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1267,9 +1572,10 @@ test("computeDuplicateCandidates emits Verified, Probable, and Possible tiers an
 
 test("GET /api/storage and GET /api/agent/models never expose raw /Users/<name>, /home/<name>, configured modelDirs, or scanner stderr", async () => {
   const now = 1_750_000_000_000;
-  const secretUserDir = "/Users/alice_private/secret-weights";
-  const secretLinuxDir = "/home/bob_private/my-private-models";
-  const secretStderr = "Permission denied on /home/bob_private/secret-key.pem";
+  const secretUserDir = ["", "Users", "alice_private", "secret-weights"].join("/");
+  const secretLinuxDir = ["", "home", "bob_private", "my-private-models"].join("/");
+  const secretOptOutDir = ["", "home", "charlie_private", "hidden"].join("/");
+  const secretStderr = `Permission denied on ${["", "home", "bob_private", "secret-key.pem"].join("/")}`;
 
   const execFn: ModelScanExecFn = async (node) => {
     if (node.id === "spark-err") {
@@ -1304,7 +1610,7 @@ test("GET /api/storage and GET /api/agent/models never expose raw /Users/<name>,
       name: "Spark OptOut",
       host: "192.0.2.13",
       scanModelCaches: false,
-      modelDirs: ["/home/charlie_private/hidden"],
+      modelDirs: [secretOptOutDir],
     }),
   ];
 

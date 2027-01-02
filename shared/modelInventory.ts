@@ -77,22 +77,14 @@ export function sanitizeModelDisplayName(raw: string): string {
     .trim();
   if (!cleaned) return "unknown-model";
 
-  // Strip any accidental leading absolute home/custom path segments
-  if (cleaned.startsWith("/")) {
-    cleaned = cleaned.replace(PRIVATE_HOME_PREFIX_RE, "");
-    const parts = cleaned
-      .split("/")
-      .map((p) => p.trim())
-      .filter((p) => p.length > 0 && p !== "." && p !== "..");
-    cleaned = parts.length >= 2 ? parts.slice(-2).join("/") : (parts[0] ?? "");
-  } else {
-    cleaned = cleaned.replace(PRIVATE_HOME_PREFIX_RE, "");
-    const parts = cleaned
-      .split("/")
-      .map((p) => p.trim())
-      .filter((p) => p.length > 0 && p !== "." && p !== "..");
-    cleaned = parts.join("/");
-  }
+  // Strip any accidental leading absolute/relative home or deep nested directory paths,
+  // capping to at most 2 safe path segments (`org/model`) so arbitrary folder trees never leak.
+  cleaned = cleaned.replace(PRIVATE_HOME_PREFIX_RE, "");
+  const parts = cleaned
+    .split("/")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p !== "." && p !== "..");
+  cleaned = parts.length >= 2 ? parts.slice(-2).join("/") : (parts[0] ?? "");
 
   cleaned = cleaned.replace(/^\/+|\/+$/g, "").trim();
   if (!cleaned) return "unknown-model";
@@ -348,7 +340,7 @@ export function matchLiveEngineStates(
   }
 
   for (const eng of node.engines) {
-    if (eng.status === "offline") continue;
+    if (eng.status === "offline" || eng.role === "sidecar") continue;
     const sets = collectEngineModelSets(eng);
     const inCatalog = sets.catalog.some((m) =>
       doesModelMatchEngineModelId(entry, m),
@@ -385,6 +377,7 @@ interface CandidateCopyRef {
   uid: string;
   nodeId: string;
   nodeName: string;
+  nodeTruncated: boolean;
   entry: ModelInventoryEntry;
   canonicalFamily: string;
   canonicalLabel: string;
@@ -474,6 +467,7 @@ export function computeDuplicateCandidates(
         uid: `${node.nodeId}\0${entry.rootLabel}\0${entry.id}`,
         nodeId: node.nodeId,
         nodeName: node.nodeName,
+        nodeTruncated: Boolean(node.truncated || node.status === "truncated"),
         entry,
         canonicalFamily: canonicalizeModelFamilyKey(entry.modelId),
         canonicalLabel: canonicalizeModelLabel(entry.displayName || entry.modelId),
@@ -496,8 +490,10 @@ export function computeDuplicateCandidates(
   };
 
   // Tier 1: VERIFIED (matching cryptographic contentDigest OR exact HF repo + revision + bytes)
+  // Never promote entries from truncated node scans into `verified` duplicates!
   const verifiedByKey = new Map<string, { refs: CandidateCopyRef[]; evidence: string }>();
   for (const ref of allRefs) {
+    if (ref.nodeTruncated) continue;
     const digest = ref.entry.contentDigest?.trim().toLowerCase() || null;
     if (digest && digest.length >= 12) {
       const key = `digest:${digest}`;
@@ -947,6 +943,7 @@ export function buildAgentModelsResponse(
     } else if (!optedIn) {
       disabledNodes += 1;
     } else if (
+      freshOnline &&
       raw &&
       raw.scannedAt !== null &&
       (raw.status === "ok" || raw.status === "partial" || raw.status === "truncated")

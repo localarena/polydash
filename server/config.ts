@@ -120,7 +120,7 @@ const SAFE_NODE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const SAFE_SSH_HOSTNAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/;
 const SAFE_SSH_USER_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
-const UNSAFE_MODEL_DIR_CHARS_RE = /[\x00-\x1f\x7f`$;|&<>'"\\]/;
+const UNSAFE_MODEL_DIR_CHARS_RE = /[\x00-\x1f\x7f`$;|&<>'"\\*?[\]~]/;
 const MAX_MODEL_DIRS_PER_NODE = 16;
 const MAX_MODEL_DIR_LENGTH = 256;
 
@@ -466,6 +466,11 @@ function validateOptionalModelDirs(val: unknown): string[] | undefined {
     }
     const normalized =
       trimmed.length > 1 ? trimmed.replace(/\/+$/, "") || "/" : trimmed;
+    if (normalized === "/") {
+      throw new ConfigValidationError(
+        "Invalid modelDirs entry: root '/' cannot be scanned directly; specify a dedicated model directory",
+      );
+    }
     if (!result.includes(normalized)) {
       result.push(normalized);
     }

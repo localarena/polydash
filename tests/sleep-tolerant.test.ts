@@ -744,3 +744,342 @@ test("ClusterManager, PATCH /api/nodes/:id, & Agent API: honest offline placemen
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// 5. HealthEvaluator: reinitialization invalidates obsFingerprint & rename
+//    refreshes cached alert nodeName without disturbing M8 hysteresis
+// ---------------------------------------------------------------------------
+
+test("HealthEvaluator: offline node reinitialized after edit re-raises critical node-offline alert even with unchanged/missing obsFingerprint", () => {
+  const evaluator = new HealthEvaluator();
+
+  // Case A: Offline HTTP endpoint with sampleSeq: 0 and null lastSeenTs/observedAt
+  const offlineZeroSeq = makeOfflineSnapshot("http-1", {
+    name: "Phone 1",
+    platform: "http-endpoint",
+    host: FAKE_HTTP_ENDPOINT_IP,
+    lastSeenTs: null,
+    observedAt: null,
+    sampleSeq: 0,
+    initializing: false,
+    error: "Unable to reach HTTP inference endpoint (:8080)",
+  });
+  const firstAlerts = evaluator.evaluate(offlineZeroSeq);
+  assert.equal(firstAlerts.length, 1);
+  assert.equal(firstAlerts[0].id, "http-1:node-offline");
+  assert.equal(firstAlerts[0].severity, "critical");
+
+  // Reinitializing after an unrelated config edit (e.g. ignoredPorts)
+  const initializingSnap = makeOfflineSnapshot("http-1", {
+    name: "Phone 1",
+    platform: "http-endpoint",
+    host: FAKE_HTTP_ENDPOINT_IP,
+    lastSeenTs: null,
+    observedAt: null,
+    sampleSeq: 0,
+    initializing: true,
+    stale: false,
+    error: "Initializing...",
+  });
+  assert.deepEqual(evaluator.evaluate(initializingSnap), []);
+
+  // Re-evaluated offline with the EXACT SAME sampleSeq (0) and error string
+  const afterReinit = evaluator.evaluate(offlineZeroSeq);
+  assert.equal(
+    afterReinit.length,
+    1,
+    "Critical node-offline alert must not be permanently lost after reinitialization",
+  );
+  assert.equal(afterReinit[0].id, "http-1:node-offline");
+  assert.equal(afterReinit[0].severity, "critical");
+
+  // Case B: Offline node with missing observation fingerprint (sampleSeq/observedAt/lastSeenTs all null/undefined)
+  const offlineMissingObs = makeOfflineSnapshot("http-2", {
+    name: "Phone 2",
+    platform: "http-endpoint",
+    host: FAKE_HTTP_ENDPOINT_IP,
+    lastSeenTs: null,
+    observedAt: null,
+    sampleSeq: undefined,
+    initializing: false,
+    error: "Unable to reach HTTP inference endpoint (:8080)",
+  });
+  assert.equal(evaluator.evaluate(offlineMissingObs).length, 1);
+  assert.deepEqual(
+    evaluator.evaluate({
+      ...offlineMissingObs,
+      initializing: true,
+      stale: false,
+      error: "Initializing...",
+    }),
+    [],
+  );
+  const afterMissingObsReinit = evaluator.evaluate(offlineMissingObs);
+  assert.equal(afterMissingObsReinit.length, 1);
+  assert.equal(afterMissingObsReinit[0].id, "http-2:node-offline");
+  assert.equal(afterMissingObsReinit[0].severity, "critical");
+});
+
+test("ClusterManager: offline http-endpoint node edited via ignoredPorts still raises critical node-offline alert after reinitializing", async () => {
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "polydash-reinit-offline-"),
+  );
+  const filePath = path.join(tmpDir, "nodes.json");
+  const configStore = new ConfigStore({ filePath });
+  configStore.addNode({
+    id: "phone-1",
+    name: "Phone 1",
+    platform: "http-endpoint",
+    host: FAKE_HTTP_ENDPOINT_IP,
+    connection: "http",
+    apiPort: 8080,
+  });
+
+  const cm = new ClusterManager(configStore);
+  try {
+    const internal = cm as unknown as {
+      schedulers: Map<
+        string,
+        {
+          collector: {
+            lastSnapshot: NodeSnapshot;
+            getLastSnapshot: () => NodeSnapshot;
+          };
+        }
+      >;
+      safePublishSnapshot: (broadcastToClients: boolean) => void;
+    };
+    const sched = internal.schedulers.get("phone-1")!;
+
+    // First poll fails into offline (sampleSeq stays 0, lastSeenTs null — exact HttpInferenceCollector shape)
+    sched.collector.lastSnapshot = {
+      ...sched.collector.getLastSnapshot(),
+      status: "offline",
+      stale: true,
+      initializing: false,
+      sampleSeq: 0,
+      lastSeenTs: null,
+      observedAt: null,
+      error: "Unable to reach HTTP inference endpoint (:8080)",
+    };
+    internal.safePublishSnapshot(false);
+
+    const beforeEdit = cm.getLastSnapshot();
+    assert.equal(beforeEdit.alerts.length, 1);
+    assert.equal(beforeEdit.alerts[0].id, "phone-1:node-offline");
+    assert.equal(beforeEdit.alerts[0].severity, "critical");
+
+    // Unrelated config edit (ignoredPorts) triggers HttpInferenceCollector reinitialization
+    configStore.updateNode("phone-1", { ignoredPorts: [9999] });
+    cm.syncCollectors();
+
+    const duringInit = cm.getLastSnapshot();
+    assert.equal(duringInit.nodes[0].initializing, true);
+    assert.deepEqual(duringInit.alerts, []);
+
+    // Next poll fails into offline again with identical sampleSeq: 0 and error
+    sched.collector.lastSnapshot = {
+      ...sched.collector.getLastSnapshot(),
+      status: "offline",
+      stale: true,
+      initializing: false,
+      sampleSeq: 0,
+      lastSeenTs: null,
+      observedAt: null,
+      error: "Unable to reach HTTP inference endpoint (:8080)",
+    };
+    internal.safePublishSnapshot(false);
+
+    const afterEdit = cm.getLastSnapshot();
+    assert.equal(afterEdit.nodes[0].initializing, false);
+    assert.equal(afterEdit.nodes[0].status, "offline");
+    assert.equal(
+      afterEdit.alerts.length,
+      1,
+      "Critical node-offline alert must be re-raised after reinitialization completes offline",
+    );
+    assert.equal(afterEdit.alerts[0].id, "phone-1:node-offline");
+    assert.equal(afterEdit.alerts[0].severity, "critical");
+  } finally {
+    await cm.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HealthEvaluator: renaming a node updates cached alert nodeName immediately without resetting or advancing M8 hysteresis streaks", () => {
+  const evaluator = new HealthEvaluator();
+
+  const makeOnlineGpu = (
+    name: string,
+    sampleSeq: number,
+    tempC: number | null,
+  ): NodeSnapshot =>
+    makeOfflineSnapshot("spark-1", {
+      name,
+      platform: "dgx-spark",
+      status: "online",
+      stale: false,
+      error: null,
+      sampleSeq,
+      observedAt: 1_700_000_000_000 + sampleSeq * 2500,
+      lastSeenTs: 1_700_000_000_000 + sampleSeq * 2500,
+      gpu: {
+        name: "NVIDIA GB10",
+        utilPct: 85,
+        memUtilPct: 50,
+        tempC,
+        powerW: 90,
+        powerAvgW: 90,
+        powerLimitW: 140,
+        smClockMhz: 2000,
+        maxSmClockMhz: 2400,
+        graphicsClockMhz: 2000,
+        pstate: "P0",
+        throttleReasons: [],
+        throttling: false,
+        pcie: null,
+        vramTotalBytes: null,
+        vramUsedBytes: null,
+        vramFreeBytes: null,
+        processes: [],
+      },
+    });
+
+  // Trigger critical gpu-thermal alert (clearThreshold = 6)
+  const initial = evaluator.evaluate(makeOnlineGpu("Spark Alpha", 10, 91));
+  const initialAlert = initial.find((a) => a.id === "spark-1:gpu-thermal");
+  assert.ok(initialAlert);
+  assert.equal(initialAlert.nodeName, "Spark Alpha");
+  const origSinceTs = initialAlert.sinceTs;
+
+  // Rename on unchanged sampleSeq updates cached alert nodeName immediately
+  const renamedSameObs = evaluator.evaluate(makeOnlineGpu("Spark Beta", 10, 91));
+  const renamedSameAlert = renamedSameObs.find(
+    (a) => a.id === "spark-1:gpu-thermal",
+  );
+  assert.ok(renamedSameAlert);
+  assert.equal(renamedSameAlert.nodeName, "Spark Beta");
+  assert.equal(renamedSameAlert.sinceTs, origSinceTs);
+
+  // 1st distinct cool sample -> clearStreak becomes 1 of 6 (held)
+  const cool1 = evaluator.evaluate(makeOnlineGpu("Spark Beta", 11, 60));
+  assert.equal(
+    cool1.find((a) => a.id === "spark-1:gpu-thermal")?.nodeName,
+    "Spark Beta",
+  );
+
+  // Rename 6 times on the SAME sampleSeq (11):
+  // - Must update nodeName immediately on every call
+  // - Must NOT advance clearStreak (would clear prematurely)
+  // - Must NOT reset clearStreak back to 0 (would require 6 more cool samples instead of 5)
+  for (let i = 1; i <= 6; i++) {
+    const nextName = `Spark Rename ${i}`;
+    const res = evaluator.evaluate(makeOnlineGpu(nextName, 11, 60));
+    const held = res.find((a) => a.id === "spark-1:gpu-thermal");
+    assert.ok(
+      held,
+      `Rename #${i} on unchanged sampleSeq must not advance hysteresis streak`,
+    );
+    assert.equal(held.nodeName, nextName);
+    assert.equal(held.sinceTs, origSinceTs);
+  }
+
+  // Distinct sample with null temp (holdUnknown) + rename updates nodeName without clearing
+  const unknownSample = evaluator.evaluate(
+    makeOnlineGpu("Spark Unknown", 12, null),
+  );
+  const heldUnknown = unknownSample.find((a) => a.id === "spark-1:gpu-thermal");
+  assert.ok(heldUnknown);
+  assert.equal(heldUnknown.nodeName, "Spark Unknown");
+  assert.equal(heldUnknown.sinceTs, origSinceTs);
+
+  // 4 more distinct cool samples (total 5 of 6: seq 11, 13, 14, 15, 16) still hold alert
+  for (const seq of [13, 14, 15, 16]) {
+    const res = evaluator.evaluate(makeOnlineGpu(`Spark Cool ${seq}`, seq, 60));
+    const held = res.find((a) => a.id === "spark-1:gpu-thermal");
+    assert.ok(held, `Alert should remain held at cool sample seq=${seq}`);
+    assert.equal(held.nodeName, `Spark Cool ${seq}`);
+    assert.equal(held.sinceTs, origSinceTs);
+  }
+
+  // 6th distinct cool sample (seq 17) clears the alert — proving renames did NOT reset clearStreak
+  const cleared = evaluator.evaluate(makeOnlineGpu("Spark Final", 17, 60));
+  assert.equal(
+    cleared.some((a) => a.id === "spark-1:gpu-thermal"),
+    false,
+    "Alert should clear on the exact 6th distinct cool sample",
+  );
+
+  // Offline alert rename on unchanged sampleSeq also refreshes nodeName immediately
+  const off1 = evaluator.evaluate(
+    makeOfflineSnapshot("off-1", { name: "Old Offline", sampleSeq: 4 }),
+  );
+  assert.equal(off1[0]?.nodeName, "Old Offline");
+  const off2 = evaluator.evaluate(
+    makeOfflineSnapshot("off-1", { name: "New Offline", sampleSeq: 4 }),
+  );
+  assert.equal(off2[0]?.nodeName, "New Offline");
+  assert.equal(off2[0]?.sinceTs, off1[0]?.sinceTs);
+});
+
+test("ClusterManager: renaming an offline node updates cached alert nodeName immediately without duplicate activity events", async () => {
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "polydash-rename-alert-"),
+  );
+  const filePath = path.join(tmpDir, "nodes.json");
+  const configStore = new ConfigStore({ filePath });
+  configStore.addNode({
+    id: "phone-1",
+    name: "Phone Old",
+    platform: "http-endpoint",
+    host: FAKE_HTTP_ENDPOINT_IP,
+    connection: "http",
+    apiPort: 8080,
+  });
+
+  const cm = new ClusterManager(configStore);
+  try {
+    const internal = cm as unknown as {
+      schedulers: Map<
+        string,
+        {
+          collector: {
+            lastSnapshot: NodeSnapshot;
+            getLastSnapshot: () => NodeSnapshot;
+          };
+        }
+      >;
+      safePublishSnapshot: (broadcastToClients: boolean) => void;
+    };
+    const sched = internal.schedulers.get("phone-1")!;
+    sched.collector.lastSnapshot = {
+      ...sched.collector.getLastSnapshot(),
+      status: "offline",
+      stale: true,
+      initializing: false,
+      sampleSeq: 2,
+      lastSeenTs: 1_700_000_000_000,
+      observedAt: 1_700_000_000_000,
+      error: "Unable to reach HTTP inference endpoint (:8080)",
+    };
+    internal.safePublishSnapshot(false);
+
+    const before = cm.getLastSnapshot();
+    assert.equal(before.alerts.length, 1);
+    assert.equal(before.alerts[0].nodeName, "Phone Old");
+    assert.equal(before.nodes[0].alerts[0].nodeName, "Phone Old");
+    const activityBefore = before.activity.length;
+
+    configStore.updateNode("phone-1", { name: "Phone Renamed" });
+    cm.syncCollectors();
+
+    const after = cm.getLastSnapshot();
+    assert.equal(after.alerts.length, 1);
+    assert.equal(after.alerts[0].nodeName, "Phone Renamed");
+    assert.equal(after.nodes[0].alerts[0].nodeName, "Phone Renamed");
+    assert.equal(after.activity.length, activityBefore);
+  } finally {
+    await cm.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

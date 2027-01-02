@@ -48,6 +48,24 @@ export class HealthEvaluator {
     this.lastAlerts.delete(nodeId);
   }
 
+  private refreshAlertMetadata(node: NodeSnapshot): void {
+    const prefix = `${node.id}:`;
+    for (const [key, state] of this.states.entries()) {
+      if (key.startsWith(prefix) && state.lastAlert.nodeName !== node.name) {
+        state.lastAlert = { ...state.lastAlert, nodeName: node.name };
+      }
+    }
+    const cached = this.lastAlerts.get(node.id);
+    if (cached && cached.some((a) => a.nodeName !== node.name)) {
+      this.lastAlerts.set(
+        node.id,
+        cached.map((a) =>
+          a.nodeName === node.name ? a : { ...a, nodeName: node.name },
+        ),
+      );
+    }
+  }
+
   evaluate(
     node: NodeSnapshot,
     observationKey?: string | number | null,
@@ -55,15 +73,22 @@ export class HealthEvaluator {
     const now = Date.now();
 
     // Skip boot-time initializing state cleanly (no false offline alerts)
+    // and invalidate cached obsFingerprint so reinitialized offline nodes
+    // re-evaluate instead of keeping stale empty alerts.
     if (
       node.initializing ||
       (node.status === "offline" &&
         node.lastSeenTs === null &&
         node.error === "Initializing...")
     ) {
+      this.lastObsKey.delete(node.id);
       this.lastAlerts.set(node.id, []);
       return [];
     }
+
+    // Refresh mutable display metadata (e.g. nodeName on rename) independently
+    // of hysteresis without resetting or advancing alert/clear streaks (M8).
+    this.refreshAlertMetadata(node);
 
     // Build an observation fingerprint so hysteresis ONLY advances on distinct
     // observations (and re-evaluates offline status immediately when sleepTolerant toggles).

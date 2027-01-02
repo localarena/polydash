@@ -4901,9 +4901,12 @@ export class EngineProbe {
     const live = (health?.live as Record<string, unknown> | undefined) ?? {};
     const mem = (health?.memory as Record<string, unknown> | undefined) ?? {};
 
+    const modelInfoLabels =
+      prom?.getAll("tensorfold:model_info")[0]?.labels ?? null;
     const model =
       (typeof health?.model === "string" && health.model) ||
       oai.primaryModel ||
+      (typeof modelInfoLabels?.model === "string" && modelInfoLabels.model) ||
       null;
     const models =
       oai.models.length > 0 ? oai.models : model ? [model] : [];
@@ -5210,6 +5213,82 @@ export class EngineProbe {
       prom?.getValue("tensorfold:device_memory_peak_bytes") ??
       (typeof mem.peak === "number" ? mem.peak : null);
 
+    const promBackend = modelInfoLabels?.backend ?? null;
+
+    const rawUptime = prom?.getValue("tensorfold:uptime_seconds") ?? null;
+    const uptimeSec =
+      rawUptime !== null && Number.isFinite(rawUptime) && rawUptime >= 0
+        ? rawUptime
+        : null;
+
+    const lastDecodeTpsRaw =
+      prom?.getValue("tensorfold:last_decode_tokens_per_second") ?? null;
+    const lastDecodeTps =
+      lastDecodeTpsRaw !== null &&
+      Number.isFinite(lastDecodeTpsRaw) &&
+      lastDecodeTpsRaw > 0 &&
+      lastDecodeTpsRaw <= MAX_PLAUSIBLE_DECODE_TPS
+        ? round1(lastDecodeTpsRaw)
+        : undefined;
+
+    const lastPrefillTpsRaw =
+      prom?.getValue("tensorfold:last_prefill_tokens_per_second") ?? null;
+    const lastPrefillTps =
+      lastPrefillTpsRaw !== null &&
+      Number.isFinite(lastPrefillTpsRaw) &&
+      lastPrefillTpsRaw > 0 &&
+      lastPrefillTpsRaw <= MAX_PLAUSIBLE_PREFILL_TPS
+        ? round1(lastPrefillTpsRaw)
+        : undefined;
+
+    const rawThermal = prom?.getValue("tensorfold:thermal_state") ?? null;
+    const thermalState =
+      rawThermal !== null && Number.isFinite(rawThermal) && rawThermal >= 0
+        ? Math.round(rawThermal)
+        : null;
+    let thermalStateLabel: string | undefined;
+    if (thermalState !== null) {
+      const backendLow = promBackend?.toLowerCase();
+      if (backendLow === "localfrontier-ios" || backendLow === "metal") {
+        const iosLabels: Record<number, string> = {
+          0: "Nominal",
+          1: "Fair",
+          2: "Serious",
+          3: "Critical",
+        };
+        thermalStateLabel = iosLabels[thermalState] ?? `Level ${thermalState}`;
+      } else if (backendLow === "localfrontier-android" || backendLow === "vulkan") {
+        const androidLabels: Record<number, string> = {
+          0: "Nominal",
+          1: "Light",
+          2: "Moderate",
+          3: "Severe",
+          4: "Critical",
+          5: "Emergency",
+          6: "Shutdown",
+        };
+        thermalStateLabel =
+          androidLabels[thermalState] ?? `Level ${thermalState}`;
+      } else {
+        const genericLabels: Record<number, string> = {
+          0: "Nominal",
+          1: "Light",
+          2: "Moderate",
+          3: "Serious",
+        };
+        thermalStateLabel =
+          thermalState >= 4
+            ? "Critical"
+            : (genericLabels[thermalState] ?? `Level ${thermalState}`);
+      }
+    }
+
+    const rawMemAvail = prom?.getValue("tensorfold:memory_available_bytes") ?? null;
+    const memoryAvailableBytes =
+      rawMemAvail !== null && Number.isFinite(rawMemAvail) && rawMemAvail >= 0
+        ? rawMemAvail
+        : undefined;
+
     const vision =
       typeof health?.vision === "boolean"
         ? health.vision
@@ -5291,13 +5370,17 @@ export class EngineProbe {
       activeRequests,
       deviceMemBytes,
       deviceMemPeakBytes,
-      uptimeSec: null,
+      uptimeSec,
       containerName,
       extra: {
-        backendLabel: health?.backend ?? "tensorfold",
+        backendLabel: promBackend ?? health?.backend ?? "tensorfold",
         promptCacheStates: prom?.getValue("tensorfold:prompt_cache_states"),
         openConnections: prom?.getValue("tensorfold:open_connections"),
         device: health?.device ?? null,
+        ...(lastDecodeTps !== undefined ? { lastDecodeTps } : {}),
+        ...(lastPrefillTps !== undefined ? { lastPrefillTps } : {}),
+        ...(thermalState !== null ? { thermalState, thermalStateLabel } : {}),
+        ...(memoryAvailableBytes !== undefined ? { memoryAvailableBytes } : {}),
       },
     };
   }

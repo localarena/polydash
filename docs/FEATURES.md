@@ -69,7 +69,7 @@ Per-node discovery overrides: `llmPorts`, `extraPorts`, `ignoredPorts` in `confi
 | Backend ID | Engine / Runtime | Primary Signals & Notes | Owning Code |
 | :--- | :--- | :--- | :--- |
 | `ds41-fast` | DS41-Fast | Live TPS, slots, KV/prefix cache, MTP, multi-node TP head/follower linking | `server/collectors/engineProbe.ts`, `server/store/topologyBuilder.ts` |
-| `tensorfold` | TensorFold | Prometheus/JSON throughput, KV cache, slots, TP grouping | `server/collectors/engineProbe.ts` |
+| `tensorfold` | TensorFold | Prometheus/JSON throughput, KV cache, slots, TP grouping, and mobile `/metrics` telemetry (model fallback via `tensorfold:model_info`, uptime, last-turn decode/prefill TPS, device/available memory, iOS/Android/generic thermal state pill) | `server/collectors/engineProbe.ts`, `web/src/components/EngineDetailCard.tsx` |
 | `hyperflare` | Hyperflare (`NVIDIA/hyperflare-inference`, legacy `flare`) | Native Prometheus metrics (`promptIncludesCached: false` semantics), MTP, KV cache | `server/collectors/engineProbe.ts` |
 | `nemochonk` | NemoChonk-Engine | Default `:8888`, paged KV, prefix cache, vision, MTP & copy-draft counters, GPU VRAM enrichment | `server/collectors/engineProbe.ts`, `server/collectors/dgxCollector.ts` |
 | `strata` | Strata | Dual-format Prometheus + JSON `/metrics`, `/v1/status`, `/health`, live TPS, DFlash2/MTP | `server/collectors/engineProbe.ts` |

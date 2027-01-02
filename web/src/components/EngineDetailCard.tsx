@@ -139,6 +139,13 @@ export function EngineDetailCard({
     typeof engine.extra?.phase === 'string' && engine.extra.phase
       ? engine.extra.phase
       : null;
+  const thermalState = isNum(engine.extra?.thermalState)
+    ? Math.round(engine.extra!.thermalState as number)
+    : null;
+  const thermalStateLabel =
+    typeof engine.extra?.thermalStateLabel === 'string' && engine.extra.thermalStateLabel
+      ? engine.extra.thermalStateLabel
+      : null;
   const residentGpus =
     typeof engine.extra?.residentGpus === 'string' && engine.extra.residentGpus
       ? engine.extra.residentGpus
@@ -216,6 +223,11 @@ export function EngineDetailCard({
             <Pill tone="warning">HTTP unreachable</Pill>
           )}
           {ctxStr && <Pill>{ctxStr}</Pill>}
+          {thermalState !== null && (
+            <Pill tone={thermalState >= 3 ? 'danger' : thermalState >= 1 ? 'warning' : undefined}>
+              Thermal: {thermalStateLabel ?? thermalState}
+            </Pill>
+          )}
           {kvCacheDtype && <Pill>{kvCacheDtype.toUpperCase()}</Pill>}
           {aneCompileMode !== null && <Pill tone="info">ANE Mode-{aneCompileMode}</Pill>}
           {aneFfnState === 'active' && <Pill tone="info">ANE FFN</Pill>}

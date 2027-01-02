@@ -21,7 +21,7 @@ A strictly **read-only**, token-efficient HTTP JSON API designed for lab agents,
 | :--- | :--- | :--- |
 | `GET` | `/api/agent` | Discovery document with live fleet counts (`nodesOnline`, `freeNodes`, `busyNodes`, `dockerReadyNodes`, `activeEndpoints`) and OpenAPI link |
 | `GET` | `/api/agent/openapi.json` | Complete OpenAPI 3.1 JSON specification |
-| `GET` | `/api/agent/nodes` | Concise summary of every node (no sparkline history arrays), with availability, memory, storage, Docker, interconnect, engines, and health |
+| `GET` | `/api/agent/nodes` | Concise summary of every node (no sparkline history arrays), with availability, memory, storage (including per-volume `fsType` and `scope: "local" \| "network"`), Docker, interconnect, engines, and health |
 | `GET` | `/api/agent/nodes/:id` | Single node lookup (exact `id` prioritized first, then case-insensitive `name` with/without `.local` or `sshHost`; `409` on ambiguous alias) with optional requirement eligibility check |
 | `GET` / `POST` | `/api/agent/placement` | Workload placement solver (single-node or multi-node connected RDMA peer groups) with ranked `eligible` candidates and structured `ineligible[].reasons` |
 | `GET` | `/api/agent/endpoints` | Live inference endpoint catalog filterable by model, backend, node, reachability, and active traffic |
@@ -181,8 +181,8 @@ All numeric resource thresholds (`minAvailableMemoryGiB`, `minAvailableStorageGi
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `minAvailableMemoryGiB` | `number` (`>= 0`) | `null` | Minimum available unified/system memory in GiB (checked against raw `availableBytes`) |
-| `minAvailableStorageGiB` | `number` (`>= 0`) | `null` | Minimum available storage in GiB on target mount (checked against raw `availableBytes`) |
-| `mount` | `string` (starts with `/`) | main volume | Specific mount to check (`/` on Linux/DGX, `/System/Volumes/Data` or `/` on macOS by default) |
+| `minAvailableStorageGiB` | `number` (`>= 0`) | `null` | Minimum available storage in GiB on target mount (checked against raw `availableBytes`; defaults to primary local volume with `scope !== "network"`) |
+| `mount` | `string` (starts with `/`) | main local volume | Specific mount to check (`/` on Linux/DGX, `/System/Volumes/Data` or `/` on macOS by default; excludes `scope: "network"` unless explicitly named) |
 | `requireFree` | `boolean` | `true` | Requires online, fresh telemetry, known GPU util `<= maxGpuUtilPct`, active requests `<= maxActiveRequests`, no critical alerts, and no busy TP group |
 | `maxGpuUtilPct` | `number` (`0..100`) | `15` if `requireFree`, else `null` | Maximum allowed GPU utilization percentage (inclusive `<=`) |
 | `maxActiveRequests` | `integer` (`>= 0`) | `0` if `requireFree`, else `null` | Maximum allowed active inference requests (inclusive `<=`) |

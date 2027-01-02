@@ -18,12 +18,18 @@ import type {
   NodeSnapshot,
   NodeStaticInfo,
   RdmaPort,
+  StorageObservationMeta,
   StorageVolume,
   ThermalMetrics,
   ThermalSensor,
   ThermalSensorCategory,
   UnavailableMetric,
 } from "../../shared/types.ts";
+import {
+  classifyMount,
+  makeOpaqueFsId,
+  redactMountForDisplay,
+} from "../../shared/storage.ts";
 import type { NodeCollector } from "./collectorInterface.ts";
 import { EngineProbe } from "./engineProbe.ts";
 import {
@@ -99,8 +105,6 @@ echo "===MTPLX_PIDS==="
 ps -axww -o pid=,args= 2>/dev/null | awk '$2 !~ /(^|\\/)?(awk|sh|zsh|bash)$/ && (index($0, "/MTPLX.app/Contents/") || index($0, "mtplx.server.openai") || $2 ~ /(^|\\/)mtplx$/ || ($2 ~ /(^|\\/)python[0-9.]*$/ && $0 ~ /(^|[[:space:]\\/])mtplx([[:space:]]|$)/)) { print $1 }' || true
 echo "===STRATA_PIDS==="
 ps -axww -o pid=,args= 2>/dev/null | awk '$2 !~ /(^|\\/)?(awk|sh|zsh|bash)$/ && (index($0, "/Strata.app/Contents/") || $2 ~ /(^|\\/)strata(-server)?$/ || ($2 ~ /(^|\\/)([Pp]ython[0-9.]*)$/ && $0 ~ /(^|[[:space:]])serve\\.server([[:space:]]|$)/ && (index($2, "/strata/") || $0 ~ /--engine([[:space:]]+|=)strata([[:space:]]|$)/))) { print $1 }' || true
-echo "===DF==="
-df -kPY 2>/dev/null || df -kP 2>/dev/null || true
 echo "===DOCKER_STATUS==="
 docker_bin=""
 if command -v docker >/dev/null 2>&1; then
@@ -164,10 +168,57 @@ function wrapForRemoteSh(script: string): string {
   return `sh -c '${script.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Isolated local-only macOS storage capacity & mount-table probe.
+ * Uses `mount` (in-memory kernel mount table) + `df -l` (strictly local filesystems)
+ * so a hung SMB/NFS share can never stall slow discovery (Docker/ports) or local disks.
+ */
+const MAC_LOCAL_STORAGE_SCRIPT = `
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+echo "===MOUNT==="
+mount 2>/dev/null || true
+echo "===DF_LOCAL==="
+df -l -kPY 2>/dev/null || df -l -kP 2>/dev/null
+df_rc=$?
+echo "===DF_LOCAL_RC==="
+echo "$df_rc"
+`;
+
+/**
+ * Isolated optional macOS network-filesystem capacity probe.
+ * Invoked ONLY when `mount` reports mounted `smbfs`/`nfs`/`afpfs`/`webdav` filesystems.
+ */
+const MAC_NETWORK_STORAGE_SCRIPT = `
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+echo "===DF_NET==="
+if command -v timeout >/dev/null 2>&1; then
+  timeout 5 df -kPY -T smbfs,nfs,afpfs,webdav 2>/dev/null || timeout 5 df -kP -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  df_rc=$?
+elif command -v gtimeout >/dev/null 2>&1; then
+  gtimeout 5 df -kPY -T smbfs,nfs,afpfs,webdav 2>/dev/null || gtimeout 5 df -kP -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  df_rc=$?
+elif command -v perl >/dev/null 2>&1; then
+  perl -e 'alarm 5; exec @ARGV' df -kPY -T smbfs,nfs,afpfs,webdav 2>/dev/null || perl -e 'alarm 5; exec @ARGV' df -kP -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  df_rc=$?
+else
+  df -kPY -T smbfs,nfs,afpfs,webdav 2>/dev/null || df -kP -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  df_rc=$?
+fi
+echo "===DF_NET_RC==="
+echo "$df_rc"
+`;
+
 const CORE_POLL_TIMEOUT_MS = 10_000;
 const SLOW_POLL_TIMEOUT_MS = 10_000;
 const SLOW_POLL_INTERVAL_MS = 10_000;
 const SLOW_DISCOVERY_MAX_AGE_MS = 60_000;
+const LOCAL_STORAGE_POLL_INTERVAL_MS = 15_000;
+const LOCAL_STORAGE_TIMEOUT_MS = 10_000;
+const LOCAL_STORAGE_MAX_AGE_MS = 60_000;
+const NET_STORAGE_POLL_INTERVAL_MS = 60_000;
+const NET_STORAGE_TIMEOUT_MS = 8_000;
+const NET_STORAGE_MAX_BACKOFF_MS = 300_000;
+const NET_STORAGE_MAX_AGE_MS = 180_000;
 const PORTS_CACHE_MAX_AGE_MS = 60_000;
 const MACTOP_LIVE_PREFER_AGE_MS = 10_000;
 
@@ -194,10 +245,17 @@ export const MACTOP_STALE_MAX_AGE_MS = 30_000;
 /** Number of consecutive whole-poll failures before marking an online node offline */
 export const MAC_OFFLINE_FAIL_THRESHOLD = 3;
 
+export type MacExecKind =
+  | "core"
+  | "mactop"
+  | "slow"
+  | "storage-local"
+  | "storage-network";
+
 export type MacExecFn = (
   script: string,
   timeoutMs: number,
-  kind: "core" | "mactop" | "slow",
+  kind: MacExecKind,
   signal?: AbortSignal,
 ) => Promise<SshExecResult>;
 
@@ -368,7 +426,6 @@ interface SlowCache {
   peerIpsByIface: Map<string, string[]>;
   mtuByIface: Map<string, number>;
   lsofPorts: ListeningPort[];
-  dfStorage: StorageVolume[];
   containers: ContainerInfo[];
   rawContainers: ContainerInfo[];
   dockerStatus: DockerStatus | null;
@@ -384,11 +441,317 @@ function emptySlowCache(): SlowCache {
     peerIpsByIface: new Map(),
     mtuByIface: new Map(),
     lsofPorts: [],
-    dfStorage: [],
     containers: [],
     rawContainers: [],
     dockerStatus: null,
   };
+}
+
+interface MacMountMeta {
+  fsType: string | null;
+  isDiskImage: boolean;
+  isReadOnly: boolean;
+  rawDevice: string;
+}
+
+interface MacMountParsed {
+  metaByMount: Map<string, MacMountMeta>;
+  networkMounts: Array<{
+    mount: string;
+    fsType: string | null;
+    source: string;
+  }>;
+  parsedLines: number;
+}
+
+interface MacStorageCache {
+  localVolumes: StorageVolume[];
+  localObservedAt: number | null;
+  localSeq: number;
+  localStatus: StorageObservationMeta["localStatus"];
+  localLastAttemptAt: number;
+  localLastSuccessAt: number;
+  consecutiveLocalFailures: number;
+  hasDetectedNetworkMounts: boolean;
+  detectedNetworkMountCount: number;
+  networkVolumes: StorageVolume[];
+  networkObservedAt: number | null;
+  networkSeq: number;
+  networkStatus: StorageObservationMeta["networkStatus"];
+  netLastAttemptAt: number;
+  netNextAttemptAt: number;
+  netLastSuccessAt: number;
+  consecutiveNetFailures: number;
+}
+
+function emptyMacStorageCache(): MacStorageCache {
+  return {
+    localVolumes: [],
+    localObservedAt: null,
+    localSeq: 0,
+    localStatus: "unavailable",
+    localLastAttemptAt: 0,
+    localLastSuccessAt: 0,
+    consecutiveLocalFailures: 0,
+    hasDetectedNetworkMounts: false,
+    detectedNetworkMountCount: 0,
+    networkVolumes: [],
+    networkObservedAt: null,
+    networkSeq: 0,
+    networkStatus: "none",
+    netLastAttemptAt: 0,
+    netNextAttemptAt: 0,
+    netLastSuccessAt: 0,
+    consecutiveNetFailures: 0,
+  };
+}
+
+const MAC_MOUNT_LINE_RE = /^(.+?)\s+on\s+(\/.*)\s+\(([^)]+)\)\s*$/;
+const MAC_DF_WITH_TYPE_RE =
+  /^(.*?)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
+const MAC_DF_PLAIN_RE =
+  /^(.*?)\s+(\d+)\s+(\d+)\s+(\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
+const MAC_VIRTUAL_FS_TYPES = new Set([
+  "devfs",
+  "autofs",
+  "mtmfs",
+  "nullfs",
+  "fdesc",
+]);
+
+/**
+ * Parse macOS `mount` output to extract filesystem types, disk-image flags,
+ * and whether any network filesystems (`smbfs`/`nfs`/`afpfs`/`webdav`) are mounted.
+ */
+export function parseMacMountOutput(text: string): MacMountParsed {
+  const metaByMount = new Map<string, MacMountMeta>();
+  const networkMounts: MacMountParsed["networkMounts"] = [];
+  let parsedLines = 0;
+
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = MAC_MOUNT_LINE_RE.exec(line);
+    if (!m) continue;
+    parsedLines += 1;
+    const rawDevice = m[1].trim();
+    const rawMount = m[2].trim();
+    const opts = m[3]
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const fsType = opts[0] || null;
+    const isReadOnly = opts.includes("read-only");
+    const isDiskImage = opts.some((o) => o.includes("disk image"));
+
+    metaByMount.set(rawMount, {
+      fsType,
+      isDiskImage,
+      isReadOnly,
+      rawDevice,
+    });
+
+    const classified = classifyMount(rawDevice, fsType);
+    if (classified.scope === "network") {
+      networkMounts.push({
+        mount: rawMount,
+        fsType,
+        source: classified.sanitizedDevice,
+      });
+    }
+  }
+
+  return { metaByMount, networkMounts, parsedLines };
+}
+
+function isMacLocalMountAllowed(
+  rawMount: string,
+  rawDevice: string,
+  fsType: string | null,
+  meta?: MacMountMeta,
+): boolean {
+  if (fsType && MAC_VIRTUAL_FS_TYPES.has(fsType.toLowerCase())) {
+    return false;
+  }
+  if (meta?.isDiskImage) {
+    return false;
+  }
+  if (
+    rawDevice.startsWith("com.apple.TimeMachine") ||
+    rawMount.startsWith("/Volumes/com.apple.TimeMachine") ||
+    rawMount.startsWith("/Volumes/.timemachine") ||
+    rawMount.startsWith("/Library/Developer/CoreSimulator") ||
+    rawMount === "/Volumes/Recovery"
+  ) {
+    return false;
+  }
+  if (rawMount === "/" || rawMount === "/System/Volumes/Data") {
+    return true;
+  }
+  return rawMount.startsWith("/Volumes/");
+}
+
+function computeMacLocalFsId(
+  sanitizedDevice: string,
+  fsType: string | null,
+  rawMount: string,
+): string {
+  const normFs = (fsType ?? "").toLowerCase();
+  const apfsMatch = /^\/dev\/(disk\d+)s\d+/.exec(sanitizedDevice);
+  if (
+    apfsMatch &&
+    (normFs === "apfs" ||
+      (!normFs && (rawMount === "/" || rawMount === "/System/Volumes/Data")))
+  ) {
+    return makeOpaqueFsId(`apfs:${apfsMatch[1]}`);
+  }
+  return makeOpaqueFsId(`mac:${sanitizedDevice}:${rawMount}`);
+}
+
+/**
+ * Parse macOS `df -l -kPY` / `df -l -kP` (local) or `df -kPY -T ...` (network)
+ * output safely with spaces in device/mount paths, APFS container `fsId`
+ * deduplication (NEVER equal-size heuristics), credential stripping, and
+ * `/Users/<username>` redaction.
+ */
+export function parseMacDfOutput(
+  text: string,
+  expectedScope: "local" | "network",
+  metaByMount?: ReadonlyMap<string, MacMountMeta>,
+): {
+  volumes: StorageVolume[];
+  sawHeader: boolean;
+  unparsedLines: number;
+} {
+  const lines = text.split("\n");
+  const header = lines.find((l) => /^Filesystem\b/i.test(l.trim())) ?? "";
+  const sawHeader = header.length > 0;
+  const hasFsTypeCol = /\bType\b/i.test(header);
+
+  const parsedVols: StorageVolume[] = [];
+  const seenMount = new Set<string>();
+  let unparsedLines = 0;
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^Filesystem\b/i.test(line)) continue;
+
+    let rawDevice: string;
+    let fsType: string | null;
+    let totalK: number;
+    let availK: number;
+    let rawMount: string;
+
+    if (hasFsTypeCol) {
+      const m = MAC_DF_WITH_TYPE_RE.exec(line);
+      if (!m) {
+        unparsedLines += 1;
+        continue;
+      }
+      rawDevice = m[1].trim();
+      fsType = m[2].trim() || null;
+      totalK = Number(m[3]);
+      availK = Number(m[5]);
+      rawMount = m[6].trim();
+    } else {
+      const m = MAC_DF_PLAIN_RE.exec(line);
+      if (!m) {
+        unparsedLines += 1;
+        continue;
+      }
+      rawDevice = m[1].trim();
+      totalK = Number(m[2]);
+      availK = Number(m[4]);
+      rawMount = m[5].trim();
+      fsType =
+        metaByMount?.get(rawMount)?.fsType ??
+        (rawDevice.startsWith("//")
+          ? "smbfs"
+          : rawMount === "/" || rawMount === "/System/Volumes/Data"
+            ? "apfs"
+            : null);
+    }
+
+    const meta = metaByMount?.get(rawMount);
+    if (!fsType && meta?.fsType) {
+      fsType = meta.fsType;
+    }
+
+    const classified = classifyMount(rawDevice, fsType);
+    if (classified.scope !== expectedScope) {
+      continue;
+    }
+
+    if (
+      expectedScope === "local" &&
+      !isMacLocalMountAllowed(rawMount, rawDevice, fsType, meta)
+    ) {
+      continue;
+    }
+
+    const safeMount = redactMountForDisplay(rawMount);
+    if (
+      !safeMount ||
+      !Number.isFinite(totalK) ||
+      totalK <= 0 ||
+      !Number.isFinite(availK) ||
+      seenMount.has(safeMount)
+    ) {
+      continue;
+    }
+    seenMount.add(safeMount);
+
+    const totalBytes = totalK * 1024;
+    const availBytes = Math.max(0, availK * 1024);
+    const usedBytes = Math.max(0, totalBytes - availBytes);
+
+    const fsId =
+      expectedScope === "local"
+        ? computeMacLocalFsId(classified.sanitizedDevice, fsType, rawMount)
+        : makeOpaqueFsId(
+            `net:${classified.poolLabel ?? classified.sanitizedDevice}:${safeMount}`,
+          );
+
+    parsedVols.push({
+      mount: safeMount,
+      device: classified.sanitizedDevice,
+      fsType,
+      totalBytes,
+      usedBytes,
+      availBytes,
+      usedPct: round1((usedBytes / totalBytes) * 100),
+      scope: expectedScope,
+      fsId,
+      poolLabel: expectedScope === "network" ? classified.poolLabel : null,
+    });
+  }
+
+  if (expectedScope !== "local") {
+    return { volumes: parsedVols, sawHeader, unparsedLines };
+  }
+
+  // Keep `/System/Volumes/Data` primary over `/`, and deduplicate `/` ONLY when
+  // it shares the exact APFS container `fsId` (NEVER equal-capacity heuristics).
+  const dataVol = parsedVols.find((v) => v.mount === "/System/Volumes/Data");
+  const rootVol = parsedVols.find((v) => v.mount === "/");
+  const rootSharesDataContainer = Boolean(
+    dataVol &&
+      rootVol &&
+      dataVol.fsId &&
+      rootVol.fsId &&
+      dataVol.fsId === rootVol.fsId,
+  );
+
+  const ordered: StorageVolume[] = [];
+  if (dataVol) ordered.push(dataVol);
+  for (const vol of parsedVols) {
+    if (vol.mount === "/System/Volumes/Data") continue;
+    if (vol.mount === "/" && rootSharesDataContainer) continue;
+    ordered.push(vol);
+  }
+
+  return { volumes: ordered, sawHeader, unparsedLines };
 }
 
 function parseDockerStatus(raw: string): DockerStatus | null {
@@ -1725,8 +2088,13 @@ export class MacCollector implements NodeCollector {
   private lastStreamSpawnAt = 0;
 
   // Single-flight background refresh guards and cancellation controllers
+  private storageCache: MacStorageCache = emptyMacStorageCache();
   private slowInFlight = false;
   private slowAbort: AbortController | null = null;
+  private localStorageInFlight = false;
+  private localStorageAbort: AbortController | null = null;
+  private netStorageInFlight = false;
+  private netStorageAbort: AbortController | null = null;
   private coreAbort: AbortController | null = null;
 
   constructor(
@@ -1773,6 +2141,16 @@ export class MacCollector implements NodeCollector {
       this.slowAbort = null;
     }
     this.slowInFlight = false;
+    if (this.localStorageAbort) {
+      this.localStorageAbort.abort();
+      this.localStorageAbort = null;
+    }
+    this.localStorageInFlight = false;
+    if (this.netStorageAbort) {
+      this.netStorageAbort.abort();
+      this.netStorageAbort = null;
+    }
+    this.netStorageInFlight = false;
   }
 
   updateConfig(config: NodeConfig): void {
@@ -1792,6 +2170,7 @@ export class MacCollector implements NodeCollector {
       this.slowLastAttemptAt = 0;
       this.slowLastSuccessAt = 0;
       this.consecutiveSlowFailures = 0;
+      this.storageCache = emptyMacStorageCache();
       this.lastGoodMactop = null;
       this.lastGoodPorts = [];
       this.lastGoodPortsTs = 0;
@@ -1805,7 +2184,7 @@ export class MacCollector implements NodeCollector {
       this.lastSnapshot = this.makeInitialSnapshot(nextCfg);
     } else {
       // Metadata-only update (name/tags/sleepTolerant/llmPorts/etc.): keep
-      // the persistent mactop stream alive with zero extra spawns.
+      // the persistent mactop stream and storage jobs alive with zero extra spawns.
       this.lastSnapshot = {
         ...this.lastSnapshot,
         name: nextCfg.name,
@@ -1828,20 +2207,28 @@ export class MacCollector implements NodeCollector {
     this.slowLastAttemptAt = 0;
     this.slowLastSuccessAt = 0;
     this.consecutiveSlowFailures = 0;
+    this.storageCache = emptyMacStorageCache();
   }
 
   private execScript(
     cfg: NodeConfig,
     script: string,
     timeoutMs: number,
-    kind: "core" | "slow",
+    kind: MacExecKind,
     signal?: AbortSignal,
   ): Promise<SshExecResult> {
     if (this.customExec) {
       return this.customExec(script, timeoutMs, kind, signal);
     }
     if (this.isLocalConfig(cfg)) {
-      const label = kind === "slow" ? "Local slow poll" : "Local poll";
+      const label =
+        kind === "slow"
+          ? "Local slow poll"
+          : kind === "storage-local"
+            ? "Local storage poll"
+            : kind === "storage-network"
+              ? "Local network storage poll"
+              : "Local poll";
       return localExec(script, timeoutMs, label, { signal });
     }
     return sshExec(cfg, wrapForRemoteSh(script), timeoutMs, {
@@ -1914,6 +2301,14 @@ export class MacCollector implements NodeCollector {
       ane: null,
       thermals: null,
       storage: [],
+      storageObservation: {
+        localObservedAt: null,
+        localSeq: 0,
+        localStatus: "unavailable",
+        networkObservedAt: null,
+        networkSeq: 0,
+        networkStatus: "none",
+      },
       diskIo: [],
       network: [],
       rdma: [],
@@ -2121,6 +2516,208 @@ export class MacCollector implements NodeCollector {
       });
   }
 
+  private buildStorageObservation(): StorageObservationMeta {
+    return {
+      localObservedAt: this.storageCache.localObservedAt,
+      localSeq: this.storageCache.localSeq,
+      localStatus: this.storageCache.localStatus,
+      networkObservedAt: this.storageCache.networkObservedAt,
+      networkSeq: this.storageCache.networkSeq,
+      networkStatus: this.storageCache.networkStatus,
+    };
+  }
+
+  private parseLocalStoragePoll(stdout: string, now: number): void {
+    const sections = splitSections(stdout);
+    const mountText = sections.get("MOUNT") ?? "";
+    const dfLocalText = sections.get("DF_LOCAL") ?? "";
+    const dfRcRaw = (sections.get("DF_LOCAL_RC") ?? "").trim();
+    const dfRc = dfRcRaw ? Number(dfRcRaw) : 0;
+
+    const mountParsed = parseMacMountOutput(mountText);
+    if (mountParsed.parsedLines > 0) {
+      this.storageCache.hasDetectedNetworkMounts =
+        mountParsed.networkMounts.length > 0;
+      this.storageCache.detectedNetworkMountCount =
+        mountParsed.networkMounts.length;
+      if (mountParsed.networkMounts.length === 0) {
+        this.storageCache.networkVolumes = [];
+        this.storageCache.networkObservedAt = now;
+        this.storageCache.networkStatus = "none";
+        this.storageCache.consecutiveNetFailures = 0;
+        this.storageCache.netNextAttemptAt = 0;
+      }
+    }
+
+    const parsed = parseMacDfOutput(
+      dfLocalText,
+      "local",
+      mountParsed.metaByMount,
+    );
+    if (parsed.volumes.length > 0 || (parsed.sawHeader && dfRc === 0)) {
+      const isPartial =
+        (Number.isFinite(dfRc) && dfRc !== 0) || parsed.unparsedLines > 0;
+      this.storageCache.localVolumes = parsed.volumes;
+      this.storageCache.localObservedAt = now;
+      this.storageCache.localLastSuccessAt = now;
+      this.storageCache.localSeq += 1;
+      this.storageCache.localStatus = isPartial ? "partial" : "ok";
+      this.storageCache.consecutiveLocalFailures = 0;
+    } else {
+      this.storageCache.consecutiveLocalFailures += 1;
+      this.storageCache.localStatus = "unavailable";
+    }
+  }
+
+  private parseNetStoragePoll(stdout: string, now: number): void {
+    const sections = splitSections(stdout);
+    const dfNetText = sections.get("DF_NET") ?? "";
+    const dfRcRaw = (sections.get("DF_NET_RC") ?? "").trim();
+    const dfRc = dfRcRaw ? Number(dfRcRaw) : 0;
+
+    const parsed = parseMacDfOutput(dfNetText, "network");
+    if (parsed.volumes.length > 0) {
+      const isPartial =
+        (Number.isFinite(dfRc) && dfRc !== 0) ||
+        parsed.unparsedLines > 0 ||
+        (this.storageCache.detectedNetworkMountCount > 0 &&
+          parsed.volumes.length < this.storageCache.detectedNetworkMountCount);
+      this.storageCache.networkVolumes = parsed.volumes;
+      this.storageCache.networkObservedAt = now;
+      this.storageCache.netLastSuccessAt = now;
+      this.storageCache.networkSeq += 1;
+      this.storageCache.networkStatus = isPartial ? "partial" : "ok";
+      this.storageCache.consecutiveNetFailures = 0;
+      this.storageCache.netNextAttemptAt = now + NET_STORAGE_POLL_INTERVAL_MS;
+    } else if (!this.storageCache.hasDetectedNetworkMounts) {
+      this.storageCache.networkVolumes = [];
+      this.storageCache.networkObservedAt = now;
+      this.storageCache.networkStatus = "none";
+      this.storageCache.consecutiveNetFailures = 0;
+      this.storageCache.netNextAttemptAt = now + NET_STORAGE_POLL_INTERVAL_MS;
+    } else {
+      this.recordNetStorageFailure(now);
+    }
+  }
+
+  private recordNetStorageFailure(now: number): void {
+    this.storageCache.consecutiveNetFailures += 1;
+    this.storageCache.networkStatus = "unavailable";
+    const backoffMs = Math.min(
+      NET_STORAGE_MAX_BACKOFF_MS,
+      NET_STORAGE_POLL_INTERVAL_MS *
+        Math.pow(2, this.storageCache.consecutiveNetFailures - 1),
+    );
+    this.storageCache.netNextAttemptAt = now + backoffMs;
+  }
+
+  /**
+   * Isolated single-flight background local storage refresh (15s cadence, 60s expiry).
+   * Strictly local (`df -l`) + `mount` metadata so hung SMB/NFS shares never stall Docker or local disks.
+   */
+  private triggerLocalStorageRefresh(cfg: NodeConfig, gen: number): void {
+    if (
+      this.disposed ||
+      this.configGen !== gen ||
+      this.localStorageInFlight
+    ) {
+      return;
+    }
+
+    this.localStorageInFlight = true;
+    this.storageCache.localLastAttemptAt = Date.now();
+    const ctrl = new AbortController();
+    this.localStorageAbort = ctrl;
+
+    void this.execScript(
+      cfg,
+      MAC_LOCAL_STORAGE_SCRIPT,
+      LOCAL_STORAGE_TIMEOUT_MS,
+      "storage-local",
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (this.disposed || this.localStorageAbort !== ctrl) return;
+        const okNow = Date.now();
+        this.parseLocalStoragePoll(res.stdout, okNow);
+        if (
+          this.storageCache.hasDetectedNetworkMounts &&
+          !this.backoff.isUnreachable() &&
+          okNow >= this.storageCache.netNextAttemptAt
+        ) {
+          this.triggerNetStorageRefresh(this.config, this.configGen);
+        }
+      })
+      .catch((err) => {
+        if (
+          this.disposed ||
+          this.localStorageAbort !== ctrl ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        this.storageCache.consecutiveLocalFailures += 1;
+        this.storageCache.localStatus = "unavailable";
+      })
+      .finally(() => {
+        if (this.localStorageAbort === ctrl) {
+          this.localStorageAbort = null;
+          this.localStorageInFlight = false;
+        }
+      });
+  }
+
+  /**
+   * Isolated optional network storage refresh (60s cadence + exponential backoff).
+   * Launched ONLY when `mount` reports mounted `smbfs`/`nfs`/`afpfs`/`webdav` mounts.
+   */
+  private triggerNetStorageRefresh(cfg: NodeConfig, gen: number): void {
+    if (
+      this.disposed ||
+      this.configGen !== gen ||
+      this.netStorageInFlight ||
+      !this.storageCache.hasDetectedNetworkMounts
+    ) {
+      return;
+    }
+
+    const attemptNow = Date.now();
+    if (attemptNow < this.storageCache.netNextAttemptAt) return;
+
+    this.netStorageInFlight = true;
+    this.storageCache.netLastAttemptAt = attemptNow;
+    const ctrl = new AbortController();
+    this.netStorageAbort = ctrl;
+
+    void this.execScript(
+      cfg,
+      MAC_NETWORK_STORAGE_SCRIPT,
+      NET_STORAGE_TIMEOUT_MS,
+      "storage-network",
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (this.disposed || this.netStorageAbort !== ctrl) return;
+        this.parseNetStoragePoll(res.stdout, Date.now());
+      })
+      .catch((err) => {
+        if (
+          this.disposed ||
+          this.netStorageAbort !== ctrl ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        this.recordNetStorageFailure(Date.now());
+      })
+      .finally(() => {
+        if (this.netStorageAbort === ctrl) {
+          this.netStorageAbort = null;
+          this.netStorageInFlight = false;
+        }
+      });
+  }
+
   async poll(): Promise<NodeSnapshot> {
     if (this.disposed) return this.lastSnapshot;
 
@@ -2138,10 +2735,24 @@ export class MacCollector implements NodeCollector {
     const needSlow =
       this.slowLastAttemptAt === 0 ||
       pollStartMs - this.slowLastAttemptAt >= SLOW_POLL_INTERVAL_MS;
+    const needLocalStorage =
+      this.storageCache.localLastAttemptAt === 0 ||
+      pollStartMs - this.storageCache.localLastAttemptAt >=
+        LOCAL_STORAGE_POLL_INTERVAL_MS;
+    const needNetStorage =
+      this.storageCache.hasDetectedNetworkMounts &&
+      pollStartMs >= this.storageCache.netNextAttemptAt;
+
     const triggerBackground = (atMs: number) => {
       this.ensureMactopStream(cfg, tGen, atMs);
       if (needSlow) {
         this.triggerSlowRefresh(cfg, gen);
+      }
+      if (needLocalStorage) {
+        this.triggerLocalStorageRefresh(cfg, gen);
+      }
+      if (needNetStorage) {
+        this.triggerNetStorageRefresh(cfg, gen);
       }
     };
     // After an attempt that never connected, try only the core poll until it gets through
@@ -2196,7 +2807,6 @@ export class MacCollector implements NodeCollector {
         this.slowCache.containers = [];
         this.slowCache.rawContainers = [];
         this.slowCache.lsofPorts = [];
-        this.slowCache.dfStorage = [];
         this.slowCache.ipByIface = new Map();
         this.slowCache.subnetByIface = new Map();
         this.slowCache.peerIpsByIface = new Map();
@@ -2404,10 +3014,35 @@ export class MacCollector implements NodeCollector {
         () => this.buildThermalMetrics(effectiveMactop),
         null,
       );
+      // Expire stale isolated storage caches independently of slow discovery
+      if (
+        this.storageCache.localLastSuccessAt > 0 &&
+        publishedAt - this.storageCache.localLastSuccessAt >
+          LOCAL_STORAGE_MAX_AGE_MS
+      ) {
+        this.storageCache.localVolumes = [];
+        this.storageCache.localStatus = "unavailable";
+      }
+      if (
+        this.storageCache.netLastSuccessAt > 0 &&
+        publishedAt - this.storageCache.netLastSuccessAt >
+          NET_STORAGE_MAX_AGE_MS
+      ) {
+        this.storageCache.networkVolumes = [];
+        this.storageCache.networkStatus = this.storageCache
+          .hasDetectedNetworkMounts
+          ? "unavailable"
+          : "none";
+      }
+
       const storage = this.safeOptional(
         () => this.buildStorage(effectiveMactop),
-        this.slowCache.dfStorage,
+        [
+          ...this.storageCache.localVolumes,
+          ...this.storageCache.networkVolumes,
+        ],
       );
+      const storageObservation = this.buildStorageObservation();
       const diskIo = this.safeOptional(
         () => this.buildDiskIo(effectiveMactop),
         [],
@@ -2469,6 +3104,7 @@ export class MacCollector implements NodeCollector {
         ane,
         thermals,
         storage,
+        storageObservation,
         diskIo,
         network,
         rdma,
@@ -2774,98 +3410,6 @@ export class MacCollector implements NodeCollector {
       });
     }
 
-    // Parse df (supports both `df -kPY` with Type column and plain `df -kP`).
-    // Preserve real mount paths & fsType including `/System/Volumes/Data`,
-    // deduplicating the sealed `/` OS snapshot when it shares the same APFS container (P2-8).
-    const rawDfLines = (sections.get("DF") ?? "").split("\n");
-    const dfHeader = rawDfLines.find((l) => l.trim().startsWith("Filesystem")) ?? "";
-    const hasFsTypeCol = /\bType\b/.test(dfHeader);
-    const parsedDf: StorageVolume[] = [];
-    const seenMount = new Set<string>();
-
-    for (const raw of rawDfLines) {
-      const line = raw.trim();
-      if (!line || line.startsWith("Filesystem")) continue;
-      const parts = line.split(/\s+/);
-      let device: string;
-      let fsType: string | null;
-      let totalK: number;
-      let availK: number;
-      let mount: string;
-
-      if (hasFsTypeCol && parts.length >= 7) {
-        device = parts[0];
-        fsType = parts[1] || null;
-        totalK = Number(parts[2]);
-        availK = Number(parts[4]);
-        mount = parts.slice(6).join(" ");
-      } else if (parts.length >= 6) {
-        device = parts[0];
-        totalK = Number(parts[1]);
-        availK = Number(parts[3]);
-        mount = parts.slice(5).join(" ");
-        fsType = device.startsWith("//")
-          ? "smbfs"
-          : mount === "/" || mount === "/System/Volumes/Data"
-            ? "apfs"
-            : null;
-      } else {
-        continue;
-      }
-
-      const isAllowedMount =
-        mount === "/" ||
-        mount === "/System/Volumes/Data" ||
-        (mount.startsWith("/Volumes/") && mount !== "/Volumes/Recovery");
-      if (
-        !isAllowedMount ||
-        !Number.isFinite(totalK) ||
-        totalK <= 0 ||
-        !Number.isFinite(availK) ||
-        seenMount.has(mount)
-      ) {
-        continue;
-      }
-      seenMount.add(mount);
-      const totalBytes = totalK * 1024;
-      const availBytes = Math.max(0, availK * 1024);
-      const usedBytes = Math.max(0, totalBytes - availBytes);
-      // Strip embedded credentials from SMB share strings (e.g. `//user@host/Share` -> `//host/Share`)
-      const sanitizedDevice = device.replace(/^\/\/[^/@]+@/, "//");
-      parsedDf.push({
-        mount,
-        device: sanitizedDevice,
-        fsType,
-        totalBytes,
-        usedBytes,
-        availBytes,
-        usedPct: round1((usedBytes / totalBytes) * 100),
-      });
-    }
-
-    // Deduplicate `/` when `/System/Volumes/Data` represents the same APFS container
-    // so container capacity is not counted twice while keeping `/System/Volumes/Data` primary.
-    const dataVol = parsedDf.find((v) => v.mount === "/System/Volumes/Data");
-    const rootVol = parsedDf.find((v) => v.mount === "/");
-    const apfsContainerOf = (dev: string): string | null => {
-      const m = /^(\/dev\/disk\d+)s\d+/.exec(dev);
-      return m ? m[1] : null;
-    };
-    const rootSharesDataContainer = Boolean(
-      dataVol &&
-        rootVol &&
-        (rootVol.totalBytes === dataVol.totalBytes ||
-          (apfsContainerOf(rootVol.device) !== null &&
-            apfsContainerOf(rootVol.device) === apfsContainerOf(dataVol.device))),
-    );
-    const dfStorage: StorageVolume[] = [];
-    if (dataVol) dfStorage.push(dataVol);
-    for (const vol of parsedDf) {
-      if (vol.mount === "/System/Volumes/Data") continue;
-      if (vol.mount === "/" && rootSharesDataContainer) continue;
-      dfStorage.push(vol);
-    }
-
     // Parse Docker containers: keep raw command internally, sanitize for client snapshot (M10)
     const rawContainers: ContainerInfo[] = [];
     const containers: ContainerInfo[] = [];
@@ -2901,7 +3445,6 @@ export class MacCollector implements NodeCollector {
       peerIpsByIface,
       mtuByIface,
       lsofPorts,
-      dfStorage,
       containers,
       rawContainers,
       dockerStatus,
@@ -3322,10 +3865,16 @@ export class MacCollector implements NodeCollector {
   }
 
   private buildStorage(mactop: MactopSample | null): StorageVolume[] {
-    // Prefer real `df` mount paths & filesystem types whenever available (P2-8).
+    // Prefer real isolated local/network `df` mounts whenever available (P2-8).
     // Never synthesize `/Volumes/<name>` or guess `smb` from volume names when `df` is present.
-    if (this.slowCache.dfStorage.length > 0) {
-      return this.slowCache.dfStorage;
+    if (
+      this.storageCache.localVolumes.length > 0 ||
+      this.storageCache.networkVolumes.length > 0
+    ) {
+      return [
+        ...this.storageCache.localVolumes,
+        ...this.storageCache.networkVolumes,
+      ];
     }
 
     const vols = mactop?.volumes;
@@ -3346,21 +3895,26 @@ export class MacCollector implements NodeCollector {
           const totalBytes = Math.round(v.total_gb * GB);
           const usedBytes = Math.round(v.used_gb * GB);
           const availBytes = Math.max(0, totalBytes - usedBytes);
-          const mount = isRoot
+          const rawMount = isRoot
             ? v.name === "/System/Volumes/Data"
               ? "/System/Volumes/Data"
               : "/"
             : v.name.startsWith("/")
               ? v.name
               : `/Volumes/${v.name}`;
+          const mount = redactMountForDisplay(rawMount);
+          const classified = classifyMount(v.name, null);
           return {
             mount,
-            device: v.name,
+            device: classified.sanitizedDevice,
             fsType: null,
             totalBytes,
             usedBytes,
             availBytes,
             usedPct: round1(v.used_percent),
+            scope: classified.scope,
+            fsId: makeOpaqueFsId(`mactop:${mount}`),
+            poolLabel: classified.poolLabel,
           };
         });
     }

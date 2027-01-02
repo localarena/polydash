@@ -901,10 +901,31 @@ test("DgxCollector, MacCollector, and LuceboxCollector derive collectorSource fr
   const dgxExec = async (
     _script: string,
     _timeoutMs: number,
-    kind: "core" | "slow",
+    kind: "core" | "slow" | "storage-local" | "storage-network",
     signal?: AbortSignal,
   ) => {
     dgxExecCalls += 1;
+    if (kind === "storage-local") {
+      return {
+        stdout: [
+          "===MOUNTINFO===",
+          "===DF_LOCAL===",
+          "===DF_LOCAL_RC===",
+          "0",
+        ].join("\n"),
+        stderr: "",
+        code: 0,
+        durationMs: 8,
+      };
+    }
+    if (kind === "storage-network") {
+      return {
+        stdout: ["===DF_NET===", "===DF_NET_RC===", "0"].join("\n"),
+        stderr: "",
+        code: 0,
+        durationMs: 8,
+      };
+    }
     if (kind === "slow") {
       return {
         stdout: [
@@ -1000,7 +1021,10 @@ test("DgxCollector, MacCollector, and LuceboxCollector derive collectorSource fr
   assert.equal(snapNoGpu.status, "online");
   assert.equal(snapNoGpu.collectorSource, "unknown");
   const callsAfterOnePoll = dgxExecCalls;
-  assert.ok(callsAfterOnePoll <= 2, "Must add zero extra probes (only standard fast + background slow)");
+  assert.ok(
+    callsAfterOnePoll <= 3,
+    "Must add zero extra probes (only standard fast + background slow + isolated local storage)",
+  );
 
   // NVIDIA parser succeeds -> "nvidia-smi"
   dgxMode = "nvidia";
@@ -1029,13 +1053,29 @@ test("DgxCollector, MacCollector, and LuceboxCollector derive collectorSource fr
   const macExec = async (
     _script: string,
     _timeoutMs: number,
-    kind: "core" | "mactop" | "slow",
+    kind: "core" | "mactop" | "slow" | "storage-local" | "storage-network",
   ) => {
     if (macShouldFail) {
       throw new Error("ssh connect ECONNREFUSED 192.0.2.41");
     }
     if (kind === "mactop") {
       throw new Error("mactop: command not found");
+    }
+    if (kind === "storage-local") {
+      return {
+        stdout: ["===MOUNT===", "===DF_LOCAL===", "===DF_LOCAL_RC===", "0"].join("\n"),
+        stderr: "",
+        code: 0,
+        durationMs: 8,
+      };
+    }
+    if (kind === "storage-network") {
+      return {
+        stdout: ["===DF_NET===", "===DF_NET_RC===", "0"].join("\n"),
+        stderr: "",
+        code: 0,
+        durationMs: 8,
+      };
     }
     if (kind === "slow") {
       return {

@@ -7,6 +7,7 @@ import type {
   NodeStaticInfo,
   UnavailableMetric,
 } from "../../shared/types.ts";
+import { makeUnsupportedStorageObservation } from "../../shared/storage.ts";
 import { classifyDestinationHost, isPlainObject } from "../config.ts";
 import type { NodeCollector } from "./collectorInterface.ts";
 import {
@@ -262,6 +263,7 @@ export class LuceboxCollector implements NodeCollector {
       ane: null,
       thermals: null,
       storage: [],
+      storageObservation: makeUnsupportedStorageObservation(),
       diskIo: [],
       network: [],
       rdma: [],
@@ -681,6 +683,7 @@ export class LuceboxCollector implements NodeCollector {
         ane: null,
         thermals: null,
         storage: [],
+        storageObservation: makeUnsupportedStorageObservation(),
         diskIo: [],
         network: [],
         rdma: [],
@@ -723,6 +726,7 @@ export class LuceboxCollector implements NodeCollector {
       ane: null,
       thermals: null,
       storage: [],
+      storageObservation: makeUnsupportedStorageObservation(),
       diskIo: [],
       network: [],
       rdma: [],

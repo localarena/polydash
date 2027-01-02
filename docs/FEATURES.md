@@ -165,6 +165,7 @@ All routes are client-side routed in `web/src/lib/router.tsx` (preserving `?vend
 | `GET /api/energy` | Read | Bounded UTC energy consumption, coverage, meter/node/vendor drill-downs, and aligned historical AI economics (`?period=today\|yesterday\|7d\|30d\|month\|custom&from=&to=&vendor=`) |
 | `GET /api/comparisons` | Read | Bounded UTC passive inference performance cohorts, matched engine-version pair suggestions, and capacity/truncation metadata (`?period=today\|7d\|30d\|90d\|custom&from=&to=&vendor=&model=&engine=&minSamples=`; `Cache-Control: no-store`) |
 | `GET /api/achievements` | Read | Cluster-wide 80-badge achievements report (10 per category) with derived XP/rank/tier counts, lifetime & peak stats, and per-badge `currentValue`/`bestValue` progress (`Cache-Control: no-store`) |
+| `GET /api/storage` | Read | Live derived local-first cluster storage overview (conservatively deduplicated local capacity, tightest mount headroom, live disk I/O, honest unsupported/offline/stale states, and optional detected network shares; `?vendor=all\|nvidia\|apple\|amd`, `Cache-Control: no-store`) |
 | `GET /api/pricing` | Read | Current OpenRouter/snapshot pricing state and rate map |
 | `POST /api/pricing/refresh` | Admin | Trigger an immediate OpenRouter pricing refresh |
 | `GET /api/config` | Admin | Redacted node & power-meter configuration (`hasApiKey`/`hasSecret` booleans only) |

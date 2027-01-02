@@ -63,6 +63,10 @@ import {
   buildClusterTopology,
   findCompatibleHeadEngine,
 } from "./topologyBuilder.ts";
+import {
+  classifyMount,
+  redactMountForDisplay,
+} from "../../shared/storage.ts";
 
 const GiB = 1024 ** 3;
 const MB = 1024 * 1024;
@@ -1781,7 +1785,25 @@ export class ClusterManager {
     );
 
     // 0. Annotate per-node freshness / initializing / sleepTolerant metadata (H5, P1-6)
+    // and sanitize storage volumes defense-in-depth so credentials or private /Users/<name>
+    // paths can never enter snapshots, WS frames, alerts, activity, or agent responses.
     for (const node of nodes) {
+      if (Array.isArray(node.storage) && node.storage.length > 0) {
+        node.storage = node.storage.map((vol) => {
+          const classified = classifyMount(vol.device, vol.fsType);
+          const scope = vol.scope ?? classified.scope;
+          return {
+            ...vol,
+            mount: redactMountForDisplay(vol.mount),
+            device: classified.sanitizedDevice,
+            scope,
+            poolLabel:
+              scope === "network"
+                ? (vol.poolLabel ?? classified.poolLabel)
+                : null,
+          };
+        });
+      }
       const cfg = configById.get(node.id);
       if (cfg?.sleepTolerant === true) {
         node.sleepTolerant = true;
@@ -1852,6 +1874,7 @@ export class ClusterManager {
     // 3. Evaluate health, record history & tokens ONLY on distinct observations (H5, M8, M9)
     const allAlerts: HealthAlert[] = [];
     const currentAlerts = new Map<string, TrackedAlertMeta>();
+    const retiredAlertIds = new Set<string>();
     const activeNodeIds = new Set(nodes.map((n) => n.id));
     const specEpochByEngineKey = new Map<string, string>();
     let anyNewNodeObservation = false;
@@ -1866,6 +1889,11 @@ export class ClusterManager {
       let nodeAlerts: HealthAlert[] = [];
       try {
         nodeAlerts = this.healthEvaluator.evaluate(node, obsKey);
+        for (const retiredId of this.healthEvaluator.consumeRetiredAlertIds(
+          node.id,
+        )) {
+          retiredAlertIds.add(retiredId);
+        }
       } catch (err) {
         console.error(
           `[clusterManager] Health evaluation error for '${node.id}':`,
@@ -2119,8 +2147,10 @@ export class ClusterManager {
     }
 
     // Emit clean recovery activity events for alerts that cleared (M9)
+    // Skip alerts that were silently retired (e.g. deliberately unmounted removable local disk).
     for (const [alertId, prev] of this.prevAlerts.entries()) {
       if (currentAlerts.has(alertId)) continue;
+      if (retiredAlertIds.has(alertId)) continue;
       if (!activeNodeIds.has(prev.nodeId)) continue;
       if (alertId === `${prev.nodeId}:node-offline`) continue;
       const activityCategory =

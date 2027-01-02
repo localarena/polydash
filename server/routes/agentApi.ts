@@ -25,6 +25,11 @@ import type {
   RdmaPort,
 } from "../../shared/types.ts";
 import { estimateFleetTokenCosts } from "../../shared/pricing.ts";
+import {
+  classifyMount,
+  redactMountForDisplay,
+  selectPrimaryStorageVolume,
+} from "../../shared/storage.ts";
 import { APP_VERSION } from "../../shared/version.ts";
 import {
   classifyDestinationHost,
@@ -279,39 +284,26 @@ function normalizeMountPath(mount: string): string {
   return trimmed;
 }
 
-function pickMainVolume(
-  platform: PlatformType,
-  volumes: AgentStorageVolume[],
-): AgentStorageVolume | null {
-  if (volumes.length === 0) return null;
-  if (platform === "apple-silicon") {
-    const dataVol = volumes.find((v) => v.mount === "/System/Volumes/Data");
-    if (dataVol) return dataVol;
-  }
-  const rootVol = volumes.find((v) => v.mount === "/");
-  if (rootVol) return rootVol;
-  const fallbackData = volumes.find((v) => v.mount === "/System/Volumes/Data");
-  if (fallbackData) return fallbackData;
-  return volumes[0] ?? null;
-}
-
 function findVolumeForMount(
   node: AgentNodeSummary,
   mount: string | null,
 ): AgentStorageVolume | null {
   if (!mount) {
-    if (!node.storage.mainMount) return node.storage.volumes[0] ?? null;
-    return (
-      node.storage.volumes.find((v) => v.mount === node.storage.mainMount) ??
-      node.storage.volumes[0] ??
-      null
-    );
+    if (node.storage.mainMount) {
+      const matched = node.storage.volumes.find(
+        (v) => v.mount === node.storage.mainMount && v.scope !== "network",
+      );
+      if (matched) return matched;
+    }
+    return selectPrimaryStorageVolume(node.storage.volumes, node.platform);
   }
   const normalized = normalizeMountPath(mount);
+  const redacted = normalizeMountPath(redactMountForDisplay(mount));
   return (
-    node.storage.volumes.find(
-      (v) => normalizeMountPath(v.mount) === normalized,
-    ) ?? null
+    node.storage.volumes.find((v) => {
+      const vm = normalizeMountPath(v.mount);
+      return vm === normalized || vm === redacted;
+    }) ?? null
   );
 }
 
@@ -322,18 +314,17 @@ function findRawVolumeForMount(
   const vols = rawNode.storage;
   if (vols.length === 0) return null;
   if (!mount) {
-    if (rawNode.platform === "apple-silicon") {
-      const dataVol = vols.find((v) => v.mount === "/System/Volumes/Data");
-      if (dataVol) return dataVol;
-    }
-    const rootVol = vols.find((v) => v.mount === "/");
-    if (rootVol) return rootVol;
-    const fallbackData = vols.find((v) => v.mount === "/System/Volumes/Data");
-    if (fallbackData) return fallbackData;
-    return vols[0] ?? null;
+    return selectPrimaryStorageVolume(vols, rawNode.platform);
   }
   const normalized = normalizeMountPath(mount);
-  return vols.find((v) => normalizeMountPath(v.mount) === normalized) ?? null;
+  const redacted = normalizeMountPath(redactMountForDisplay(mount));
+  return (
+    vols.find((v) => {
+      const vm = normalizeMountPath(v.mount);
+      const vr = normalizeMountPath(redactMountForDisplay(v.mount));
+      return vm === normalized || vr === redacted;
+    }) ?? null
+  );
 }
 
 function normalizeNodeLookupKey(value: string): string {
@@ -605,14 +596,19 @@ function summarizeNode(
       ? round1((mem.usedBytes / mem.totalBytes) * 100)
       : null;
 
-  // Storage
-  const volumes: AgentStorageVolume[] = node.storage.map((v) => ({
-    mount: v.mount,
-    totalGiB: round1(v.totalBytes / GiB),
-    availableGiB: round1(v.availBytes / GiB),
-    usedPct: round1(v.usedPct),
-  }));
-  const mainVol = pickMainVolume(node.platform, volumes);
+  // Storage (redacted mounts; explicit fsType & scope; primary local volume excludes network shares)
+  const volumes: AgentStorageVolume[] = node.storage.map((v) => {
+    const scope = v.scope ?? classifyMount(v.device, v.fsType).scope;
+    return {
+      mount: redactMountForDisplay(v.mount),
+      totalGiB: round1(v.totalBytes / GiB),
+      availableGiB: round1(v.availBytes / GiB),
+      usedPct: round1(v.usedPct),
+      fsType: v.fsType ?? null,
+      scope,
+    };
+  });
+  const mainVol = selectPrimaryStorageVolume(volumes, node.platform);
 
   // Docker
   const runningNames = Array.from(
@@ -1013,7 +1009,7 @@ function parseOptionalMount(
       "'mount' must be an absolute mount path starting with '/'",
     );
   }
-  return normalizeMountPath(str);
+  return redactMountForDisplay(normalizeMountPath(str));
 }
 
 function parsePlatforms(
@@ -1310,12 +1306,15 @@ export function evaluateNodeEligibility(
     const rawVol = findRawVolumeForMount(rawNode, constraints.mount);
     if (!rawVol) {
       if (constraints.mount !== null) {
-        const availableMounts = rawNode.storage.map((v) => v.mount);
+        const safeRequestedMount = redactMountForDisplay(constraints.mount);
+        const availableMounts = rawNode.storage
+          .map((v) => redactMountForDisplay(v.mount))
+          .filter(Boolean);
         reasons.push(
-          `Mount '${constraints.mount}' not found (available: ${availableMounts.join(", ") || "none"})`,
+          `Mount '${safeRequestedMount}' not found (available: ${availableMounts.join(", ") || "none"})`,
         );
       } else {
-        reasons.push("Storage telemetry unavailable");
+        reasons.push("Local storage telemetry unavailable");
       }
     } else if (constraints.minAvailableStorageGiB !== null) {
       const requiredBytes = constraints.minAvailableStorageGiB * GiB;
@@ -1324,8 +1323,9 @@ export function evaluateNodeEligibility(
           rawVol.availBytes,
           constraints.minAvailableStorageGiB,
         );
+        const safeVolMount = redactMountForDisplay(rawVol.mount);
         reasons.push(
-          `Available storage on '${rawVol.mount}' is ${shownGiB} GiB < required ${constraints.minAvailableStorageGiB} GiB`,
+          `Available storage on '${safeVolMount}' is ${shownGiB} GiB < required ${constraints.minAvailableStorageGiB} GiB`,
         );
       }
     }
@@ -2342,6 +2342,17 @@ function buildOpenApiSpec(
             totalGiB: { type: "number" },
             availableGiB: { type: "number" },
             usedPct: { type: "number" },
+            fsType: {
+              type: ["string", "null"],
+              description:
+                "Optional filesystem type (e.g. 'ext4', 'apfs', 'nfs4', 'smbfs').",
+            },
+            scope: {
+              type: "string",
+              enum: ["local", "network"],
+              description:
+                "Explicit local vs. network mount classification. Default placement without an explicit 'mount' selects local volumes only.",
+            },
           },
         },
         AgentNodeEngineSummary: {
@@ -2994,7 +3005,8 @@ export function createAgentApiRouter(
         {
           method: "GET",
           path: "/api/agent/nodes",
-          description: "Token-efficient summary of all nodes (no sparkline history).",
+          description:
+            "Token-efficient summary of all nodes (no sparkline history; includes local/network storage volume fsType & scope).",
           queryParams: ["platform", "availability", "dockerOnly", "freeOnly"],
         },
         {
@@ -3486,7 +3498,7 @@ ${authLine}
 ## API Endpoints
 
 - \`GET ${baseUrl}/api/agent\`: Concise JSON discovery document with live cluster counts (\`nodesOnline\`, \`freeNodes\`, \`busyNodes\`, \`dockerReadyNodes\`, \`activeEndpoints\`)
-- \`GET ${baseUrl}/api/agent/nodes\`: Token-efficient node summaries (no sparkline history; includes optional \`sleepTolerant: true\` for nodes that may sleep without raising offline alerts); filters: \`platform\`, \`availability\`, \`dockerOnly\`, \`freeOnly\`
+- \`GET ${baseUrl}/api/agent/nodes\`: Token-efficient node summaries (no sparkline history; includes \`storage.volumes[]\` with \`fsType\` and \`scope: "local" | "network"\`, plus optional \`sleepTolerant: true\` for nodes that may sleep without raising offline alerts); filters: \`platform\`, \`availability\`, \`dockerOnly\`, \`freeOnly\`
 - \`GET ${baseUrl}/api/agent/nodes/:id\`: Single node lookup (matches \`id\`, \`name\` with/without \`.local\`, or \`sshHost\`, case-insensitive; returns \`409\` on ambiguous case-folded IDs or aliases) + optional requirement check (\`minAvailableMemoryGiB\`, \`minAvailableStorageGiB\`, \`mount\`, \`requireFree\`, \`maxGpuUtilPct\`, \`maxActiveRequests\`, \`requireDocker\`, \`requireRdma\`)
 - \`GET ${baseUrl}/api/agent/placement\` & \`POST ${baseUrl}/api/agent/placement\`: Workload placement solver for single nodes or multi-node connected RoCEv2 / TB5 RDMA peer groups (\`minNodes\`, \`requireRdma\`, \`requireDocker\`, \`minAvailableMemoryGiB\`, \`minAvailableStorageGiB\`, \`mount\`, \`requireFree\`, \`maxGpuUtilPct\`, \`maxActiveRequests\`, \`platform\`, \`exclude\`, \`prefer\`)
 - \`GET ${baseUrl}/api/agent/endpoints\`: Live inference endpoint catalog; filters: \`model\`, \`backend\`, \`node\`, \`reachableOnly\`, \`activeOnly\`, \`includeSidecars\`
@@ -3617,7 +3629,7 @@ Returns token-efficient summaries for all nodes (no bulky sparkline arrays).
         "totalGiB": 3660.0,
         "availableGiB": 1840.0,
         "usedPct": 49.7,
-        "volumes": [{ "mount": "/", "totalGiB": 3660.0, "availableGiB": 1840.0, "usedPct": 49.7 }]
+        "volumes": [{ "mount": "/", "totalGiB": 3660.0, "availableGiB": 1840.0, "usedPct": 49.7, "fsType": "ext4", "scope": "local" }]
       },
       "docker": {
         "installed": true,
@@ -3867,7 +3879,7 @@ function buildAgentsMd(baseUrl: string, readAuthRequired: boolean): string {
 ## Rules for Coding Agents
 
 ${authRule}
-2. **Use \`/api/agent/placement\` before scheduling work:** Pass your real constraints (\`minAvailableMemoryGiB\`, \`minAvailableStorageGiB\`, \`mount\`, \`requireDocker\`, \`requireRdma\`, \`minNodes\`, \`platform\`). Explicit \`maxGpuUtilPct\` / \`maxActiveRequests\` ceilings override the default 15% / 0 thresholds. If \`ok\` is \`false\`, inspect \`ineligible[].reasons\` to explain why no host qualifies or relax \`requireFree=false\` when co-locating.
+2. **Use \`/api/agent/placement\` before scheduling work:** Pass your real constraints (\`minAvailableMemoryGiB\`, \`minAvailableStorageGiB\`, \`mount\`, \`requireDocker\`, \`requireRdma\`, \`minNodes\`, \`platform\`). Default storage checks evaluate local volumes only (\`scope !== "network"\`); pass an explicit \`mount\` to target a specific volume or network share. Explicit \`maxGpuUtilPct\` / \`maxActiveRequests\` ceilings override the default 15% / 0 thresholds. If \`ok\` is \`false\`, inspect \`ineligible[].reasons\` to explain why no host qualifies or relax \`requireFree=false\` when co-locating.
 3. **Check reachability for model calls:** Use \`GET /api/agent/endpoints?reachableOnly=true\` so only engines with \`status === "online"\` (excluding \`offline\`, \`degraded\`, and \`warming\`) on fresh online parent nodes with positive direct HTTP reachability, validated non-loopback/non-wildcard endpoint URLs, and non-loopback binds are returned (filtering out stale/offline nodes, SSH-tunnel-only/unverified endpoints, remote \`127.0.0.1\` loopback-only endpoints, and sidecars).
 4. **Fuzzy node lookup:** \`GET /api/agent/nodes/:id\` matches exact \`id\` first, then case-insensitive \`id\` / \`name\` (with or without \`.local\`) / \`sshHost\` (returning \`409\` on ambiguity) and supports inline requirement checks.
 5. **Prefer \`/api/agent/*\` over \`/api/snapshot\`:** \`/api/agent/*\` omits bulky sparkline history arrays to stay token-efficient.
@@ -3993,7 +4005,8 @@ export function createAgentDiscoveryRouter(
           method: "GET",
           path: "/api/agent/nodes",
           url: `${baseUrl}/api/agent/nodes`,
-          description: "Token-efficient summary of all lab nodes.",
+          description:
+            "Token-efficient summary of all lab nodes (including per-volume fsType and local/network scope).",
         },
         {
           method: "GET",

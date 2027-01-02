@@ -2,7 +2,15 @@ import type {
   AlertSeverity,
   HealthAlert,
   NodeSnapshot,
+  StorageVolume,
 } from "../../shared/types.ts";
+import {
+  isNetworkStorageVolume,
+  makeOpaqueFsId,
+  redactMountForDisplay,
+  sanitizeMountDevice,
+  selectPrimaryStorageVolume,
+} from "../../shared/storage.ts";
 
 interface ActiveAlertState {
   severity: AlertSeverity;
@@ -36,6 +44,9 @@ export class HealthEvaluator {
   private states = new Map<string, ActiveAlertState>();
   private lastObsKey = new Map<string, string>();
   private lastAlerts = new Map<string, HealthAlert[]>();
+  private lastDiskSeq = new Map<string, number>();
+  private missingDiskStreak = new Map<string, number>();
+  private retiredAlertIds = new Map<string, Set<string>>();
 
   removeNode(nodeId: string): void {
     const prefix = `${nodeId}:`;
@@ -44,8 +55,36 @@ export class HealthEvaluator {
         this.states.delete(key);
       }
     }
+    for (const key of Array.from(this.missingDiskStreak.keys())) {
+      if (key.startsWith(prefix)) {
+        this.missingDiskStreak.delete(key);
+      }
+    }
     this.lastObsKey.delete(nodeId);
     this.lastAlerts.delete(nodeId);
+    this.lastDiskSeq.delete(nodeId);
+    this.retiredAlertIds.delete(nodeId);
+  }
+
+  /**
+   * Returns and clears alert IDs retired silently for `nodeId` (e.g. a removable
+   * local disk confirmed unmounted across 2 consecutive successful local inventories)
+   * so `ClusterManager` does not emit bogus "resolved" recovery activity.
+   */
+  consumeRetiredAlertIds(nodeId: string): Set<string> {
+    const set = this.retiredAlertIds.get(nodeId);
+    if (!set || set.size === 0) return new Set();
+    this.retiredAlertIds.delete(nodeId);
+    return new Set(set);
+  }
+
+  private markAlertRetired(nodeId: string, fullKey: string): void {
+    let set = this.retiredAlertIds.get(nodeId);
+    if (!set) {
+      set = new Set();
+      this.retiredAlertIds.set(nodeId, set);
+    }
+    set.add(fullKey);
   }
 
   private refreshAlertMetadata(node: NodeSnapshot): void {
@@ -96,10 +135,14 @@ export class HealthEvaluator {
       observationKey !== undefined
         ? observationKey
         : (node.sampleSeq ?? node.observedAt ?? node.lastSeenTs);
+    const storageObs = node.storageObservation;
+    const storageObsPart = storageObs
+      ? `|st:${storageObs.localStatus}:${storageObs.localSeq}`
+      : "";
     const obsFingerprint =
       node.status === "offline"
         ? `offline|${node.sleepTolerant === true ? "st1" : "st0"}|${rawObs ?? "none"}|${typeof node.error === "string" ? node.error : ""}`
-        : `${node.status}|${rawObs ?? "none"}`;
+        : `${node.status}|${rawObs ?? "none"}${storageObsPart}`;
 
     if (
       rawObs !== null &&
@@ -424,23 +467,208 @@ export class HealthEvaluator {
       }
     }
 
-    // 3. Storage usage > 92%
-    const storageList = Array.isArray(node.storage) ? node.storage : [];
-    const rootVol =
-      storageList.find((v) => v.mount === "/") ?? storageList[0] ?? null;
-    if (!rootVol || !isFiniteNum(rootVol.usedPct)) {
-      holdUnknown("disk-full");
-    } else if (rootVol.usedPct >= 92) {
-      checkRule("disk-full", {
-        severity: rootVol.usedPct >= 97 ? "critical" : "warning",
+    // 3. Local storage usage > 92% (keyed on independent storageObservation.localSeq!)
+    // - Primary local volume uses alert ID `${node.id}:disk-full`
+    // - Secondary local mounts use opaque ID `${node.id}:disk-full:<opaqueFsId>`
+    // - Network volumes (`scope === "network"`) NEVER raise disk alerts in PR 1
+    // - Same `localSeq` or failed/partial storage polls HOLD active disk alerts
+    // - Confirmed absent removable secondary mounts retire cleanly after 2 successful
+    //   local inventories without emitting bogus "resolved" recovery activity
+    const diskPrefix = `${node.id}:disk-full`;
+    const activeDiskKeys = Array.from(this.states.keys()).filter(
+      (k) => k === diskPrefix || k.startsWith(`${diskPrefix}:`),
+    );
+    const holdAllDiskAlerts = () => {
+      for (const fullKey of activeDiskKeys) {
+        const existing = this.states.get(fullKey);
+        if (existing) alerts.push(existing.lastAlert);
+      }
+    };
+    const makeDiskCondition = (vol: StorageVolume): RuleCondition => {
+      const safeMount = redactMountForDisplay(vol.mount) || "/";
+      const safeDevice = sanitizeMountDevice(vol.device);
+      const availGiB = isFiniteNum(vol.availBytes)
+        ? Math.max(0, vol.availBytes) / GiB
+        : 0;
+      return {
+        severity: vol.usedPct >= 97 ? "critical" : "warning",
         category: "disk",
-        title: `Disk ${rootVol.mount} ${rootVol.usedPct.toFixed(0)}% full`,
-        detail: `${(rootVol.availBytes / GiB).toFixed(1)} GiB remaining on ${rootVol.device}`,
+        title: `Disk ${safeMount} ${vol.usedPct.toFixed(0)}% full`,
+        detail: `${availGiB.toFixed(1)} GiB remaining on ${safeDevice}`,
         metric: "storage.usedPct",
-        value: rootVol.usedPct,
-      });
+        value: vol.usedPct,
+      };
+    };
+
+    const storageList = Array.isArray(node.storage) ? node.storage : [];
+    const localVolumes = storageList.filter((v) => !isNetworkStorageVolume(v));
+
+    if (storageObs) {
+      if (storageObs.localStatus === "unsupported") {
+        // HTTP-only nodes have no local storage telemetry: retire any prior disk alerts silently
+        for (const fullKey of activeDiskKeys) {
+          this.states.delete(fullKey);
+          this.missingDiskStreak.delete(fullKey);
+          this.markAlertRetired(node.id, fullKey);
+        }
+      } else if (storageObs.localStatus !== "ok") {
+        // Failed (`unavailable`) or `partial` storage poll: hold all existing disk alerts
+        // without advancing clear streaks or emitting false "resolved" activity.
+        // If `partial` still observed a local mount >= 92%, raise/refresh its alert while holding others.
+        const touchedKeys = new Set<string>();
+        if (storageObs.localStatus === "partial" && localVolumes.length > 0) {
+          const primaryVol = selectPrimaryStorageVolume(
+            localVolumes,
+            node.platform,
+          );
+          if (
+            primaryVol &&
+            isFiniteNum(primaryVol.usedPct) &&
+            primaryVol.usedPct >= 92
+          ) {
+            checkRule("disk-full", makeDiskCondition(primaryVol), 2);
+            touchedKeys.add(diskPrefix);
+          }
+          const primaryFsId =
+            primaryVol?.fsId && primaryVol.fsId.trim()
+              ? primaryVol.fsId.trim()
+              : null;
+          for (const vol of localVolumes) {
+            if (vol === primaryVol) continue;
+            const volFsId =
+              vol.fsId && vol.fsId.trim()
+                ? vol.fsId.trim()
+                : makeOpaqueFsId(`${node.id}:${vol.mount}`);
+            if (primaryFsId && volFsId === primaryFsId) continue;
+            const ruleKey = `disk-full:${volFsId}`;
+            const fullKey = `${node.id}:${ruleKey}`;
+            if (
+              !touchedKeys.has(fullKey) &&
+              isFiniteNum(vol.usedPct) &&
+              vol.usedPct >= 92
+            ) {
+              checkRule(ruleKey, makeDiskCondition(vol), 2);
+              touchedKeys.add(fullKey);
+            }
+          }
+        }
+        for (const fullKey of activeDiskKeys) {
+          if (touchedKeys.has(fullKey)) continue;
+          const existing = this.states.get(fullKey);
+          if (existing) alerts.push(existing.lastAlert);
+        }
+      } else {
+        // Confirmed healthy local inventory (`localStatus === "ok"`):
+        // advance disk hysteresis ONLY when `localSeq` strictly advances!
+        const prevSeq = this.lastDiskSeq.get(node.id) ?? 0;
+        if (storageObs.localSeq <= 0 || storageObs.localSeq <= prevSeq) {
+          holdAllDiskAlerts();
+        } else {
+          this.lastDiskSeq.set(node.id, storageObs.localSeq);
+          const primaryVol = selectPrimaryStorageVolume(
+            localVolumes,
+            node.platform,
+          );
+
+          if (!primaryVol || !isFiniteNum(primaryVol.usedPct)) {
+            holdUnknown("disk-full");
+          } else if (primaryVol.usedPct >= 92) {
+            checkRule("disk-full", makeDiskCondition(primaryVol), 2);
+          } else {
+            checkRule("disk-full", null, 2);
+          }
+
+          const primaryFsId =
+            primaryVol?.fsId && primaryVol.fsId.trim()
+              ? primaryVol.fsId.trim()
+              : null;
+          const seenSecondaryFullKeys = new Set<string>();
+          for (const vol of localVolumes) {
+            if (vol === primaryVol) continue;
+            const opaqueId =
+              vol.fsId && vol.fsId.trim()
+                ? vol.fsId.trim()
+                : makeOpaqueFsId(`${node.id}:${vol.mount}`);
+            if (primaryFsId && opaqueId === primaryFsId) continue;
+            const ruleKey = `disk-full:${opaqueId}`;
+            const fullKey = `${node.id}:${ruleKey}`;
+            if (seenSecondaryFullKeys.has(fullKey)) continue;
+            seenSecondaryFullKeys.add(fullKey);
+            this.missingDiskStreak.delete(fullKey);
+
+            if (!isFiniteNum(vol.usedPct)) {
+              holdUnknown(ruleKey);
+            } else if (vol.usedPct >= 92) {
+              checkRule(ruleKey, makeDiskCondition(vol), 2);
+            } else {
+              checkRule(ruleKey, null, 2);
+            }
+          }
+
+          // Retire secondary removable disk alerts cleanly after 2 consecutive
+          // confirmed successful local inventories where that fsId is absent.
+          for (const fullKey of activeDiskKeys) {
+            if (fullKey === diskPrefix || seenSecondaryFullKeys.has(fullKey)) {
+              continue;
+            }
+            const nextMissing = (this.missingDiskStreak.get(fullKey) ?? 0) + 1;
+            if (nextMissing >= 2) {
+              this.states.delete(fullKey);
+              this.missingDiskStreak.delete(fullKey);
+              this.markAlertRetired(node.id, fullKey);
+            } else {
+              this.missingDiskStreak.set(fullKey, nextMissing);
+              const existing = this.states.get(fullKey);
+              if (existing) alerts.push(existing.lastAlert);
+            }
+          }
+        }
+      }
     } else {
-      checkRule("disk-full", null);
+      // Legacy snapshot path (no `storageObservation` metadata)
+      const primaryVol = selectPrimaryStorageVolume(
+        localVolumes,
+        node.platform,
+      );
+      if (!primaryVol || !isFiniteNum(primaryVol.usedPct)) {
+        holdUnknown("disk-full");
+      } else if (primaryVol.usedPct >= 92) {
+        checkRule("disk-full", makeDiskCondition(primaryVol), 2);
+      } else {
+        checkRule("disk-full", null, 2);
+      }
+
+      const primaryFsId =
+        primaryVol?.fsId && primaryVol.fsId.trim()
+          ? primaryVol.fsId.trim()
+          : null;
+      const seenSecondaryFullKeys = new Set<string>();
+      for (const vol of localVolumes) {
+        if (vol === primaryVol) continue;
+        const opaqueId =
+          vol.fsId && vol.fsId.trim()
+            ? vol.fsId.trim()
+            : makeOpaqueFsId(`${node.id}:${vol.mount}`);
+        if (primaryFsId && opaqueId === primaryFsId) continue;
+        const ruleKey = `disk-full:${opaqueId}`;
+        const fullKey = `${node.id}:${ruleKey}`;
+        if (seenSecondaryFullKeys.has(fullKey)) continue;
+        seenSecondaryFullKeys.add(fullKey);
+        if (!isFiniteNum(vol.usedPct)) {
+          holdUnknown(ruleKey);
+        } else if (vol.usedPct >= 92) {
+          checkRule(ruleKey, makeDiskCondition(vol), 2);
+        } else {
+          checkRule(ruleKey, null, 2);
+        }
+      }
+      for (const fullKey of activeDiskKeys) {
+        if (fullKey === diskPrefix || seenSecondaryFullKeys.has(fullKey)) {
+          continue;
+        }
+        const existing = this.states.get(fullKey);
+        if (existing) alerts.push(existing.lastAlert);
+      }
     }
 
     // 4. Engine degraded / offline

@@ -10,8 +10,12 @@ import { EngineProbe } from '../server/collectors/engineProbe.ts';
 const SHELLS = ['/bin/sh', '/bin/dash', '/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s));
 
 /** The exact scripts a poll sends to a node, captured without any transport. */
-async function captureScripts(): Promise<{ core: string; slow: string }> {
-  const scripts = { core: '', slow: '' };
+async function captureScripts(): Promise<{
+  core: string;
+  slow: string;
+  storageLocal: string;
+}> {
+  const scripts = { core: '', slow: '', storageLocal: '' };
   const collector = new DgxCollector(
     {
       id: 'gpu-1',
@@ -24,7 +28,9 @@ async function captureScripts(): Promise<{ core: string; slow: string }> {
     },
     new EngineProbe(),
     async (script, _timeoutMs, kind) => {
-      scripts[kind] = script;
+      if (kind === 'core') scripts.core = script;
+      else if (kind === 'slow') scripts.slow = script;
+      else if (kind === 'storage-local') scripts.storageLocal = script;
       throw new Error('captured');
     },
   );
@@ -85,6 +91,8 @@ const FILES: Record<string, string> = {
   'proc/loadavg': '0.1 0.2 0.3 1/9 99\n',
   'proc/uptime': '12.5 30.1\n',
   'proc/diskstats': '8 0 sda 1\n',
+  'proc/self/mountinfo':
+    '26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n',
   'proc/net/dev': 'eth0: 1 2\n',
   [`${HWMON}/hwmon0/name`]: 'nvme\n',
   [`${HWMON}/hwmon0/temp1_input`]: '45850\n',
@@ -129,7 +137,7 @@ const FILES: Record<string, string> = {
 const TOOLS: Record<string, string> = {
   'nvidia-smi': `case "$1" in *compute-apps*) printf '88, python, 10, GPU-0\\n 9 ,x, 1, GPU-0\\n1207, y, 1, GPU-0\\n88, python, 5, GPU-1\\n4040, gone, 1, GPU-0\\n[N/A], z, 1, GPU-0\\n' ;; esac`,
   ps: `printf '      9    1207\\n     88      61\\n'`,
-  df: 'true',
+  df: `printf 'Filesystem Type 1024-blocks Used Available Capacity Mounted on\\n/dev/nvme0n1p2 ext4 1000000 400000 600000 40%% /\\n'`,
   ss: `printf 'LISTEN 0 1 *:80 *:* users:(("x",pid=88,fd=3),("x",pid=9,fd=3))\\nLISTEN 0 1 *:81 *:* users:(("x",pid=4040,fd=3))\\n'`,
   ip: 'true',
   docker: 'exit 1',
@@ -157,7 +165,6 @@ const EXPECTED = {
     '12.5 30.1',
     '===DISKSTATS===',
     '8 0 sda 1',
-    '===DF===',
     '===NETDEV===',
     'eth0: 1 2',
     '',
@@ -194,8 +201,23 @@ const EXPECTED = {
 };
 
 test('Linux poll scripts print exact values for missing, empty, failing, multi-line and odd files in every sh', async (t) => {
-  const { core, slow } = await captureScripts();
+  const { core, slow, storageLocal } = await captureScripts();
   const machine = fakeMachine(t, FILES, TOOLS);
+
+  assert.equal(
+    core.includes('===DF==='),
+    false,
+    'FAST_POLL_SCRIPT must NOT invoke df (prevents hung NAS from stalling core telemetry)',
+  );
+  assert.equal(
+    slow.includes('===DF==='),
+    false,
+    'SLOW_POLL_SCRIPT must NOT invoke df (protects Docker/ports/interfaces from hung NAS)',
+  );
+  assert.ok(
+    storageLocal.includes('df -l '),
+    'Isolated Linux local storage script must use df -l (local filesystems only)',
+  );
 
   for (const shell of SHELLS) {
     const { out } = machine.run(shell, core);
@@ -208,6 +230,19 @@ test('Linux poll scripts print exact values for missing, empty, failing, multi-l
     const slowOut = machine.run(shell, slow).out;
     assert.equal(section(slowOut, 'LINKS', 'DOCKER_STATUS'), EXPECTED.links, shell);
     assert.equal(section(slowOut, 'PORT_PROC_ARGS'), EXPECTED.portArgs, shell);
+
+    const storageOut = machine.run(shell, storageLocal).out;
+    assert.equal(
+      section(storageOut, 'MOUNTINFO', 'DF_LOCAL'),
+      '26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n',
+      shell,
+    );
+    assert.equal(
+      section(storageOut, 'DF_LOCAL', 'DF_LOCAL_RC'),
+      'Filesystem Type 1024-blocks Used Available Capacity Mounted on\n/dev/nvme0n1p2 ext4 1000000 400000 600000 40% /\n',
+      shell,
+    );
+    assert.equal(section(storageOut, 'DF_LOCAL_RC').trim(), '0', shell);
   }
 });
 

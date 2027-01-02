@@ -712,6 +712,7 @@ function summarizeNode(
     chip: node.staticInfo.chipLabel,
     status: node.status,
     stale: isStale,
+    ...(node.sleepTolerant === true ? { sleepTolerant: true } : {}),
     observedAt,
     ageMs,
     sshHost: cfg?.host ?? node.host,

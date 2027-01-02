@@ -88,6 +88,7 @@ const ALLOWED_NODE_KEYS = new Set<string>([
   "apiPort",
   "webUiPort",
   "apiKey",
+  "sleepTolerant",
   "enabled",
   "order",
   "tags",
@@ -576,6 +577,11 @@ export function validateNodeConfig(
     }
   }
 
+  if (raw.sleepTolerant !== undefined && typeof raw.sleepTolerant !== "boolean") {
+    throw new ConfigValidationError("sleepTolerant must be a boolean");
+  }
+  const sleepTolerant = raw.sleepTolerant === true ? true : undefined;
+
   if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
     throw new ConfigValidationError("enabled must be a boolean");
   }
@@ -630,6 +636,7 @@ export function validateNodeConfig(
   if (apiPort !== undefined) node.apiPort = apiPort;
   if (webUiPort !== undefined) node.webUiPort = webUiPort;
   if (apiKey !== undefined) node.apiKey = apiKey;
+  if (sleepTolerant === true) node.sleepTolerant = true;
 
   const tags = validateOptionalTags(raw.tags);
   if (tags !== undefined) node.tags = tags;
@@ -1435,6 +1442,7 @@ export class ConfigStore {
       apiPort: current.apiPort,
       webUiPort: current.webUiPort,
       apiKey: current.apiKey,
+      sleepTolerant: current.sleepTolerant,
       enabled: current.enabled,
       order: current.order,
       tags: current.tags,

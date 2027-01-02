@@ -1762,9 +1762,18 @@ export class ClusterManager {
     const now = Date.now();
     const pollIntervalMs = this.configStore.getPollIntervalMs();
     const staleThresholdMs = getNodeStaleThresholdMs(pollIntervalMs);
+    const configById = new Map(
+      this.configStore.getNodes().map((cfg) => [cfg.id, cfg]),
+    );
 
-    // 0. Annotate per-node freshness / initializing metadata (H5, P1-6)
+    // 0. Annotate per-node freshness / initializing / sleepTolerant metadata (H5, P1-6)
     for (const node of nodes) {
+      const cfg = configById.get(node.id);
+      if (cfg?.sleepTolerant === true) {
+        node.sleepTolerant = true;
+      } else {
+        delete node.sleepTolerant;
+      }
       const collectorStale = Boolean(node.stale);
       const isInit =
         Boolean(node.initializing) ||
@@ -1855,15 +1864,23 @@ export class ClusterManager {
       const prevStatus = this.prevNodeStatus.get(node.id);
       if (!node.initializing) {
         if (prevStatus && prevStatus !== node.status) {
+          const isSleepTransition =
+            node.status === "offline" && node.sleepTolerant === true;
           this.activityStore.push({
-            severity: node.status === "offline" ? "critical" : "info",
+            severity: isSleepTransition
+              ? "info"
+              : node.status === "offline"
+                ? "critical"
+                : "info",
             nodeId: node.id,
             nodeName: node.name,
             category: "node",
             message:
               node.status === "online"
                 ? `${node.name} is online`
-                : `${node.name} went ${node.status}`,
+                : isSleepTransition
+                  ? `${node.name} is offline (sleep-tolerant)`
+                  : `${node.name} went ${node.status}`,
             detail: node.error ?? undefined,
           });
         }

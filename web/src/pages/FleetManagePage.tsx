@@ -1069,6 +1069,9 @@ export function FleetManagePage() {
                                 >
                                   {node.id}
                                 </span>
+                                {node.sleepTolerant && (
+                                  <Pill tone="info">Sleep-tolerant</Pill>
+                                )}
                                 {node.tags && node.tags.length > 0 && (
                                   <span
                                     className="mono-num text-[9.5px]"

@@ -65,15 +65,17 @@ export class HealthEvaluator {
       return [];
     }
 
-    // Build an observation fingerprint so hysteresis ONLY advances on distinct observations
+    // Build an observation fingerprint so hysteresis ONLY advances on distinct
+    // observations (and re-evaluates immediately when sleepTolerant toggles).
     const rawObs =
       observationKey !== undefined
         ? observationKey
         : (node.sampleSeq ?? node.observedAt ?? node.lastSeenTs);
+    const sleepFlag = node.sleepTolerant === true ? "st1" : "st0";
     const obsFingerprint =
       node.status === "offline"
-        ? `offline|${rawObs ?? "none"}|${typeof node.error === "string" ? node.error : ""}`
-        : `${node.status}|${rawObs ?? "none"}`;
+        ? `offline|${sleepFlag}|${rawObs ?? "none"}|${typeof node.error === "string" ? node.error : ""}`
+        : `${node.status}|${sleepFlag}|${rawObs ?? "none"}`;
 
     if (
       rawObs !== null &&
@@ -137,21 +139,27 @@ export class HealthEvaluator {
 
     // 1. Node offline / unreachable
     if (node.status === "offline") {
-      checkRule(
-        "node-offline",
-        {
-          severity: "critical",
-          category: "node",
-          title: "Node unreachable",
-          detail:
-            typeof node.error === "string" && node.error.trim()
-              ? node.error.trim()
-              : `SSH connection to ${node.host} failed`,
-          metric: "status",
-          value: "offline",
-        },
-        1,
-      );
+      if (node.sleepTolerant === true) {
+        // Sleep-tolerant nodes stay honestly `offline` / `stale: true` without
+        // raising a critical "Node unreachable" alert (clear any prior alert immediately).
+        checkRule("node-offline", null, 1);
+      } else {
+        checkRule(
+          "node-offline",
+          {
+            severity: "critical",
+            category: "node",
+            title: "Node unreachable",
+            detail:
+              typeof node.error === "string" && node.error.trim()
+                ? node.error.trim()
+                : `Connection to ${node.host} failed`,
+            metric: "status",
+            value: "offline",
+          },
+          1,
+        );
+      }
       this.lastAlerts.set(node.id, alerts);
       return alerts.map((a) => ({ ...a }));
     } else {

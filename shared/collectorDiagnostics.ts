@@ -840,7 +840,10 @@ export function diagnoseNodeCollector(
 
   let summaryReason: string;
   if (primaryState === "offline") {
-    summaryReason = "Node offline — no recent successful collector sample";
+    summaryReason =
+      node.sleepTolerant === true
+        ? "Node offline (sleep-tolerant) — no recent successful collector sample"
+        : "Node offline — no recent successful collector sample";
   } else if (primaryState === "delayed") {
     summaryReason = delayedReasonText;
   } else if (primaryState === "initializing") {

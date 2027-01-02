@@ -45,6 +45,7 @@ export class HealthEvaluator {
   private lastObsKey = new Map<string, string>();
   private lastAlerts = new Map<string, HealthAlert[]>();
   private lastDiskSeq = new Map<string, number>();
+  private lastPrimaryDiskId = new Map<string, string>();
   private missingDiskStreak = new Map<string, number>();
   private retiredAlertIds = new Map<string, Set<string>>();
 
@@ -63,6 +64,7 @@ export class HealthEvaluator {
     this.lastObsKey.delete(nodeId);
     this.lastAlerts.delete(nodeId);
     this.lastDiskSeq.delete(nodeId);
+    this.lastPrimaryDiskId.delete(nodeId);
     this.retiredAlertIds.delete(nodeId);
   }
 
@@ -122,6 +124,7 @@ export class HealthEvaluator {
     ) {
       this.lastObsKey.delete(node.id);
       this.lastDiskSeq.delete(node.id);
+      this.lastPrimaryDiskId.delete(node.id);
       const prefix = `${node.id}:`;
       const diskPrefix = `${node.id}:disk-full`;
       for (const key of Array.from(this.missingDiskStreak.keys())) {
@@ -540,7 +543,12 @@ export class HealthEvaluator {
     };
 
     const storageList = Array.isArray(node.storage) ? node.storage : [];
-    const localVolumes = storageList.filter((v) => !isNetworkStorageVolume(v));
+    // When `storageObservation` is present, strictly require verified `scope === "local"`
+    // so display-only fallback volumes (e.g. macOS `mactop.volumes` with `scope: undefined`)
+    // NEVER generate disk alerts; preserve legacy unclassified handling when `storageObservation` is absent.
+    const localVolumes = storageObs
+      ? storageList.filter((v) => v.scope === "local")
+      : storageList.filter((v) => !isNetworkStorageVolume(v));
 
     if (storageObs) {
       if (storageObs.localStatus === "unsupported") {
@@ -553,14 +561,29 @@ export class HealthEvaluator {
       } else if (storageObs.localStatus !== "ok") {
         // Failed (`unavailable`) or `partial` storage poll: hold all existing disk alerts
         // without advancing clear streaks or emitting false "resolved" activity.
-        // For `partial`, reset `missingDiskStreak` for EVERY positively observed local volume
-        // and raise/refresh alerts for any positively observed volume >= 92%.
+        // For `partial`:
+        // 1. Reset `missingDiskStreak` for EVERY positively observed local volume BEFORE primary/secondary selection.
+        // 2. Match primary STRICTLY against explicit root (`/System/Volumes/Data` or `/`) or established
+        //    `lastPrimaryDiskId` — NEVER promote a secondary disk (e.g. USB) to primary `disk-full` when root is omitted!
         const touchedKeys = new Set<string>();
         if (storageObs.localStatus === "partial" && localVolumes.length > 0) {
-          const primaryVol = selectPrimaryStorageVolume(
-            localVolumes,
-            node.platform,
-          );
+          for (const vol of localVolumes) {
+            const opaqueId = secondaryAlertOpaqueId(vol);
+            this.missingDiskStreak.delete(`${node.id}:disk-full:${opaqueId}`);
+          }
+          const establishedPrimaryId = this.lastPrimaryDiskId.get(node.id);
+          const primaryVol =
+            (node.platform === "apple-silicon"
+              ? localVolumes.find((v) => v.mount === "/System/Volumes/Data")
+              : undefined) ??
+            localVolumes.find((v) => v.mount === "/") ??
+            localVolumes.find((v) => v.mount === "/System/Volumes/Data") ??
+            (establishedPrimaryId
+              ? localVolumes.find(
+                  (v) => secondaryAlertOpaqueId(v) === establishedPrimaryId,
+                )
+              : undefined) ??
+            null;
           const seenFsDevices = new Set<string>();
           if (primaryVol) {
             isExactBindDuplicate(primaryVol, seenFsDevices);
@@ -576,8 +599,6 @@ export class HealthEvaluator {
             const opaqueId = secondaryAlertOpaqueId(vol);
             const ruleKey = `disk-full:${opaqueId}`;
             const fullKey = `${node.id}:${ruleKey}`;
-            // Positive presence invalidates any prior absence streak even if < 92%!
-            this.missingDiskStreak.delete(fullKey);
             if (
               !touchedKeys.has(fullKey) &&
               isFiniteNum(vol.usedPct) &&
@@ -608,6 +629,10 @@ export class HealthEvaluator {
           );
           const seenFsDevices = new Set<string>();
           if (primaryVol) {
+            this.lastPrimaryDiskId.set(
+              node.id,
+              secondaryAlertOpaqueId(primaryVol),
+            );
             isExactBindDuplicate(primaryVol, seenFsDevices);
           }
 

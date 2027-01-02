@@ -1068,6 +1068,7 @@ interface LinuxMountinfoParsed {
     mount: string;
     fsType: string;
     source: string;
+    identity: string;
     majorMinor: string;
   }>;
   parsedLines: number;
@@ -1083,7 +1084,8 @@ interface LinuxStorageCache {
   consecutiveLocalFailures: number;
   hasDetectedNetworkMounts: boolean;
   detectedNetworkMountCount: number;
-  authorizedNetworkMounts: Set<string>;
+  /** Maps raw unredacted mount path -> full mount identity (mountId + major:minor + fsType + rawSource). */
+  authorizedNetworkMounts: Map<string, string>;
   netInventoryGen: number;
   networkVolumesByRawMount: Map<string, StorageVolume>;
   networkVolumes: StorageVolume[];
@@ -1107,7 +1109,7 @@ function emptyLinuxStorageCache(): LinuxStorageCache {
     consecutiveLocalFailures: 0,
     hasDetectedNetworkMounts: false,
     detectedNetworkMountCount: 0,
-    authorizedNetworkMounts: new Set(),
+    authorizedNetworkMounts: new Map(),
     netInventoryGen: 0,
     networkVolumesByRawMount: new Map(),
     networkVolumes: [],
@@ -1121,10 +1123,13 @@ function emptyLinuxStorageCache(): LinuxStorageCache {
   };
 }
 
-function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+function mapsEqual(
+  a: ReadonlyMap<string, string>,
+  b: ReadonlyMap<string, string>,
+): boolean {
   if (a.size !== b.size) return false;
-  for (const item of a) {
-    if (!b.has(item)) return false;
+  for (const [k, v] of a.entries()) {
+    if (b.get(k) !== v) return false;
   }
   return true;
 }
@@ -1168,6 +1173,7 @@ export function parseLinuxMountinfo(text: string): LinuxMountinfoParsed {
     if (!line) continue;
     const fields = line.split(" ");
     if (fields.length < 10) continue;
+    const mountId = fields[0];
     const majorMinor = fields[2];
     const mountPoint = unescapeMountinfoField(fields[4]);
     const dashIdx = fields.indexOf("-", 6);
@@ -1186,6 +1192,7 @@ export function parseLinuxMountinfo(text: string): LinuxMountinfoParsed {
         mount: mountPoint,
         fsType,
         source: classified.sanitizedDevice,
+        identity: `${mountId}|${majorMinor}|${fsType}|${source}`,
         majorMinor,
       });
     } else if (/^\d+:\d+$/.test(majorMinor)) {
@@ -1608,11 +1615,12 @@ export class DgxCollector implements NodeCollector {
 
     const mountinfo = parseLinuxMountinfo(mountinfoText);
     if (mountinfo.parsedLines > 0) {
-      const nextAuthorized = new Set(mountinfo.networkMounts.map((m) => m.mount));
-      const membershipChanged = !setsEqual(
-        nextAuthorized,
-        this.storageCache.authorizedNetworkMounts,
-      );
+      const nextAuthorized = new Map<string, string>();
+      for (const m of mountinfo.networkMounts) {
+        nextAuthorized.set(m.mount, m.identity);
+      }
+      const prevAuthorized = this.storageCache.authorizedNetworkMounts;
+      const membershipChanged = !mapsEqual(nextAuthorized, prevAuthorized);
       this.storageCache.hasDetectedNetworkMounts = nextAuthorized.size > 0;
       this.storageCache.detectedNetworkMountCount = nextAuthorized.size;
 
@@ -1625,11 +1633,14 @@ export class DgxCollector implements NodeCollector {
           this.netStorageAbort = null;
         }
         this.netStorageInFlight = false;
-        // Immediately prune any cached network volumes no longer mounted
+        // Immediately prune any cached network volume that was unmounted OR replaced at the same path
         for (const rawMount of Array.from(
           this.storageCache.networkVolumesByRawMount.keys(),
         )) {
-          if (!nextAuthorized.has(rawMount)) {
+          if (
+            !nextAuthorized.has(rawMount) ||
+            nextAuthorized.get(rawMount) !== prevAuthorized.get(rawMount)
+          ) {
             this.storageCache.networkVolumesByRawMount.delete(rawMount);
           }
         }
@@ -1644,7 +1655,15 @@ export class DgxCollector implements NodeCollector {
           this.storageCache.consecutiveNetFailures = 0;
           this.storageCache.netNextAttemptAt = 0;
         } else {
-          // Allow prompt refresh for newly authorized/changed network mount set
+          if (this.storageCache.networkVolumes.length === 0) {
+            this.storageCache.networkStatus = "unavailable";
+          } else if (
+            this.storageCache.networkVolumes.length < nextAuthorized.size
+          ) {
+            this.storageCache.networkStatus = "partial";
+          }
+          // Schedule immediate fresh network observation for changed/replaced mount set
+          this.storageCache.consecutiveNetFailures = 0;
           this.storageCache.netNextAttemptAt = 0;
         }
       } else if (nextAuthorized.size === 0) {

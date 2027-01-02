@@ -470,6 +470,7 @@ interface MacMountParsed {
     mount: string;
     fsType: string | null;
     source: string;
+    identity: string;
   }>;
   parsedLines: number;
 }
@@ -484,7 +485,8 @@ interface MacStorageCache {
   consecutiveLocalFailures: number;
   hasDetectedNetworkMounts: boolean;
   detectedNetworkMountCount: number;
-  authorizedNetworkMounts: Set<string>;
+  /** Maps raw unredacted mount path -> full mount identity (fsType + rawDevice). */
+  authorizedNetworkMounts: Map<string, string>;
   netInventoryGen: number;
   networkVolumesByRawMount: Map<string, StorageVolume>;
   networkVolumes: StorageVolume[];
@@ -508,7 +510,7 @@ function emptyMacStorageCache(): MacStorageCache {
     consecutiveLocalFailures: 0,
     hasDetectedNetworkMounts: false,
     detectedNetworkMountCount: 0,
-    authorizedNetworkMounts: new Set(),
+    authorizedNetworkMounts: new Map(),
     netInventoryGen: 0,
     networkVolumesByRawMount: new Map(),
     networkVolumes: [],
@@ -522,10 +524,13 @@ function emptyMacStorageCache(): MacStorageCache {
   };
 }
 
-function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+function mapsEqual(
+  a: ReadonlyMap<string, string>,
+  b: ReadonlyMap<string, string>,
+): boolean {
   if (a.size !== b.size) return false;
-  for (const item of a) {
-    if (!b.has(item)) return false;
+  for (const [k, v] of a.entries()) {
+    if (b.get(k) !== v) return false;
   }
   return true;
 }
@@ -581,6 +586,7 @@ export function parseMacMountOutput(text: string): MacMountParsed {
         mount: rawMount,
         fsType,
         source: classified.sanitizedDevice,
+        identity: `${fsType ?? ""}|${rawDevice}`,
       });
     }
   }
@@ -2561,10 +2567,16 @@ export class MacCollector implements NodeCollector {
   }
 
   private buildStorageObservation(): StorageObservationMeta {
+    // When local `df` has zero accepted local volumes (e.g. falling back to display-only
+    // `mactop.volumes`), report `localStatus: "unavailable"` honestly (never `"ok"`).
+    const localStatus =
+      this.storageCache.localVolumes.length === 0
+        ? "unavailable"
+        : this.storageCache.localStatus;
     return {
       localObservedAt: this.storageCache.localObservedAt,
       localSeq: this.storageCache.localSeq,
-      localStatus: this.storageCache.localStatus,
+      localStatus,
       networkObservedAt: this.storageCache.networkObservedAt,
       networkSeq: this.storageCache.networkSeq,
       networkStatus: this.storageCache.networkStatus,
@@ -2580,13 +2592,12 @@ export class MacCollector implements NodeCollector {
 
     const mountParsed = parseMacMountOutput(mountText);
     if (mountParsed.parsedLines > 0) {
-      const nextAuthorized = new Set(
-        mountParsed.networkMounts.map((m) => m.mount),
-      );
-      const membershipChanged = !setsEqual(
-        nextAuthorized,
-        this.storageCache.authorizedNetworkMounts,
-      );
+      const nextAuthorized = new Map<string, string>();
+      for (const m of mountParsed.networkMounts) {
+        nextAuthorized.set(m.mount, m.identity);
+      }
+      const prevAuthorized = this.storageCache.authorizedNetworkMounts;
+      const membershipChanged = !mapsEqual(nextAuthorized, prevAuthorized);
       this.storageCache.hasDetectedNetworkMounts = nextAuthorized.size > 0;
       this.storageCache.detectedNetworkMountCount = nextAuthorized.size;
 
@@ -2598,10 +2609,14 @@ export class MacCollector implements NodeCollector {
           this.netStorageAbort = null;
         }
         this.netStorageInFlight = false;
+        // Immediately prune any cached network volume that was unmounted OR replaced at the same path
         for (const rawMount of Array.from(
           this.storageCache.networkVolumesByRawMount.keys(),
         )) {
-          if (!nextAuthorized.has(rawMount)) {
+          if (
+            !nextAuthorized.has(rawMount) ||
+            nextAuthorized.get(rawMount) !== prevAuthorized.get(rawMount)
+          ) {
             this.storageCache.networkVolumesByRawMount.delete(rawMount);
           }
         }
@@ -2616,6 +2631,14 @@ export class MacCollector implements NodeCollector {
           this.storageCache.consecutiveNetFailures = 0;
           this.storageCache.netNextAttemptAt = 0;
         } else {
+          if (this.storageCache.networkVolumes.length === 0) {
+            this.storageCache.networkStatus = "unavailable";
+          } else if (
+            this.storageCache.networkVolumes.length < nextAuthorized.size
+          ) {
+            this.storageCache.networkStatus = "partial";
+          }
+          this.storageCache.consecutiveNetFailures = 0;
           this.storageCache.netNextAttemptAt = 0;
         }
       } else if (nextAuthorized.size === 0) {
@@ -2633,7 +2656,7 @@ export class MacCollector implements NodeCollector {
       "local",
       mountParsed.metaByMount,
     );
-    if (parsed.volumes.length > 0 || (parsed.sawHeader && dfRc === 0)) {
+    if (parsed.volumes.length > 0) {
       const isPartial =
         (Number.isFinite(dfRc) && dfRc !== 0) || parsed.unparsedLines > 0;
       this.storageCache.localVolumes = parsed.volumes;
@@ -2643,6 +2666,8 @@ export class MacCollector implements NodeCollector {
       this.storageCache.localStatus = isPartial ? "partial" : "ok";
       this.storageCache.consecutiveLocalFailures = 0;
     } else {
+      // Zero accepted local volumes (e.g. df error or filtered-only output):
+      // report unavailable so mactop.volumes fallback is never marked `ok`.
       this.storageCache.consecutiveLocalFailures += 1;
       this.storageCache.localStatus = "unavailable";
     }

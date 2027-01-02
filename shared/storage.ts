@@ -62,7 +62,7 @@ const SAFE_HOST_PORT_PATH_RE =
   /^(?:(?:\[[0-9A-Fa-f:]+\])|(?:[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?))(?::\d{1,5})?(?:\/[^\s?#]*)?$/;
 const SAFE_SCP_HOST_PATH_RE =
   /^((?:\[[0-9A-Fa-f:]+\])|(?:[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?))(?::(\d{1,5}))?:(\/[^\s?#]*)?$/;
-const PRIVATE_HOME_SEGMENT_RE = /(^|\/)(Users|home)\/([^/\s]+)/gi;
+const PRIVATE_HOME_SEGMENT_RE = /(^|\/)(Users|home)\/([^/]+)/gi;
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -976,13 +976,20 @@ export function buildStorageOverview(
     // Collect detected network shares ONLY from fresh-online nodes.
     // Retain cached rows for visibility even when networkStatus is unavailable/stale,
     // but mark `hasUnavailableObs` so aggregateBytes stays strictly `null`.
+    // Treat redacted sources (`<redacted>`) as opaque/ambiguous so distinct private
+    // exports never merge across `<redacted>` labels or report a non-null aggregate.
     if (isFreshOnline && networkVolumes.length > 0) {
-      for (const vol of networkVolumes) {
-        const isOpaqueSource =
-          vol.device === "network-share" || vol.device === "unknown";
+      for (let volIdx = 0; volIdx < networkVolumes.length; volIdx += 1) {
+        const vol = networkVolumes[volIdx];
         const label = vol.poolLabel || vol.device || "network-share";
+        const isRedactedSource =
+          label.includes("<redacted>") || vol.device.includes("<redacted>");
+        const isOpaqueSource =
+          vol.device === "network-share" ||
+          vol.device === "unknown" ||
+          isRedactedSource;
         const groupKey = isOpaqueSource
-          ? `opaque:${node.id}:${vol.volumeId ?? vol.mount}`
+          ? `opaque:${node.id}:${vol.volumeId ?? vol.fsId ?? `${vol.mount}#${volIdx}`}`
           : canonicalizeNetworkShareGroupKey(label);
 
         let group = shareGroups.get(groupKey);
@@ -1137,7 +1144,9 @@ export function buildStorageOverview(
     });
   }
 
-  networkShares.sort((a, b) => a.label.localeCompare(b.label));
+  networkShares.sort(
+    (a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id),
+  );
 
   // Fleet-level network aggregate: ONLY unambiguous when exactly 1 verified fresh share exists
   const networkAggregateBytes: StorageCapacityBytesSummary | null =

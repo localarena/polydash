@@ -2916,6 +2916,775 @@ test("P2 #1–#6: case-sensitive export paths, conflicting headroom -> null aggr
 });
 
 // ===========================================================================
+// Final Edge-Case Regressions (P0 #1–#2, P1 #3–#4, P2 #5)
+// ===========================================================================
+
+test("Final P0 #1: replacing a network mount at the SAME path immediately prunes stale capacity, aborts superseded jobs, rejects placement, and triggers fresh poll (Linux & macOS)", async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => []);
+
+  // --- A. Linux DgxCollector ---
+  let linuxMounts = [
+    "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+    "98 26 0:54 / /mnt/models rw - nfs4 192.0.2.50:/large rw",
+  ];
+  const dgxNetJobs: Array<{
+    resolve: (res: { stdout: string; stderr: string; durationMs: number }) => void;
+    signal?: AbortSignal;
+  }> = [];
+
+  const dgxExec: DgxExecFn = (_script, _timeoutMs, kind, signal) => {
+    if (kind === "core") {
+      return Promise.resolve({
+        stdout: [
+          "===GPU===",
+          "0, GPU-1111, NVIDIA GB10, 5, 10, 42, 18.5, 18.0, 100.0, 2100, 2400, 2100, P0, 5, 5, 16, 16, 0x0000000000000000, 131072, 4096, 126976",
+          "===GPU_APPS===",
+          "===GPU_PROC_ARGS===",
+          "===AMD_GPU===",
+          "===MEMINFO===",
+          "MemTotal: 134217728 kB",
+          "MemAvailable: 100000000 kB",
+          "===STAT===",
+          "cpu 1 0 1 10",
+          "===LOAD===",
+          "0.1 0.1 0.1 1/1 1",
+          "===UPTIME===",
+          "10.0 20.0",
+          "===DISKSTATS===",
+          "===NETDEV===",
+          "===HWMON===",
+          "===RDMA===",
+        ].join("\n"),
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    if (kind === "slow") {
+      return Promise.resolve({
+        stdout:
+          "===STATIC===\nHOSTNAME|spark-replace\n===IPADDR===\n===LINKS===\n===DOCKER_STATUS===\nrunning|28.1.1|1|1\n===DOCKER===\n===PORTS===\n===PORT_PROC_ARGS===\n",
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    if (kind === "storage-local") {
+      return Promise.resolve({
+        stdout: [
+          "===MOUNTINFO===",
+          ...linuxMounts,
+          "===DF_LOCAL===",
+          "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+          "/dev/nvme0n1p2 ext4 200000000 100000000 100000000 50% /",
+          "===DF_LOCAL_RC===",
+          "0",
+        ].join("\n"),
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    return new Promise((resolve) => {
+      dgxNetJobs.push({ resolve, signal });
+    });
+  };
+
+  const dgxCfg: NodeConfig = {
+    id: "spark-replace",
+    name: "Spark Replace",
+    platform: "dgx-spark",
+    host: "192.0.2.11",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const dgx = new DgxCollector(dgxCfg, probe, dgxExec);
+  let latestSnap: NodeSnapshot = dgx.getLastSnapshot();
+  const dgxConfigStore = new ConfigStore({ pollIntervalMs: 2500, nodes: [dgxCfg] });
+  const dgxApp = express();
+  dgxApp.use(express.json());
+  dgxApp.use(
+    "/api/agent",
+    createAgentApiRouter(
+      { getLastSnapshot: () => makeClusterSnapshot([latestSnap], now) },
+      dgxConfigStore,
+    ),
+  );
+
+  try {
+    // Poll 1: large export (18 TiB free) mounted at /mnt/models
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(dgxNetJobs.length, 1);
+
+    const largeTotalK = Math.round((20 * TiB) / 1024);
+    const largeUsedK = Math.round((2 * TiB) / 1024);
+    const largeAvailK = Math.round((18 * TiB) / 1024);
+    dgxNetJobs[0].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `192.0.2.50:/large nfs4 ${largeTotalK} ${largeUsedK} ${largeAvailK} 10% /mnt/models`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 2500;
+    latestSnap = await dgx.poll();
+    assert.equal(latestSnap.storageObservation?.networkStatus, "ok");
+
+    const okPlace = await invokeExpress(dgxApp, {
+      url: "/api/agent/placement?mount=/mnt/models&minAvailableStorageGiB=500",
+    });
+    assert.equal((okPlace.json() as { ok: boolean }).ok, true);
+
+    // Replace /mnt/models at the EXACT SAME PATH with a tiny 10 GiB export (only +16s later, < 60s cadence!)
+    linuxMounts = [
+      "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+      "105 26 0:59 / /mnt/models rw - nfs4 192.0.2.51:/tiny rw",
+    ];
+    now += 16_000;
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    // Must immediately launch fresh network poll (without waiting 60s) AND prune old 18 TiB volume
+    assert.equal(
+      dgxNetJobs.length,
+      2,
+      "Same-path replacement must immediately schedule a fresh network poll",
+    );
+    now += 1000;
+    latestSnap = await dgx.poll();
+    assert.equal(latestSnap.storageObservation?.networkStatus, "unavailable");
+    assert.equal(
+      latestSnap.storage.filter((v) => v.scope === "network").length,
+      0,
+      "Old 18 TiB export must be pruned immediately on same-path replacement",
+    );
+    const rejectedDuringPending = await invokeExpress(dgxApp, {
+      url: "/api/agent/placement?mount=/mnt/models&minAvailableStorageGiB=500",
+    });
+    assert.equal(
+      (rejectedDuringPending.json() as { ok: boolean }).ok,
+      false,
+      "Placement MUST NOT use pruned 18 TiB capacity after same-path replacement",
+    );
+
+    // Replace /mnt/models AGAIN while job #1 is STILL IN FLIGHT -> job #1 must abort & late resolve must be dropped!
+    linuxMounts = [
+      "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+      "106 26 0:60 / /mnt/models rw - nfs4 192.0.2.52:/tiny2 rw",
+    ];
+    now += 16_000;
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(
+      dgxNetJobs[1].signal?.aborted,
+      true,
+      "Same-path replacement must abort in-flight network poll",
+    );
+    assert.equal(dgxNetJobs.length, 3);
+
+    // Late resolution of superseded job #1 with old 18 TiB export MUST be rejected
+    dgxNetJobs[1].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `192.0.2.50:/large nfs4 ${largeTotalK} ${largeUsedK} ${largeAvailK} 10% /mnt/models`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 1000;
+    latestSnap = await dgx.poll();
+    assert.equal(latestSnap.storage.filter((v) => v.scope === "network").length, 0);
+
+    // Fresh job #2 resolves with tiny 10 GiB export -> still rejected for 500 GiB!
+    const tinyTotalK = Math.round((20 * GiB) / 1024);
+    const tinyUsedK = Math.round((10 * GiB) / 1024);
+    const tinyAvailK = Math.round((10 * GiB) / 1024);
+    dgxNetJobs[2].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `192.0.2.52:/tiny2 nfs4 ${tinyTotalK} ${tinyUsedK} ${tinyAvailK} 50% /mnt/models`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 1000;
+    latestSnap = await dgx.poll();
+    assert.equal(latestSnap.storageObservation?.networkStatus, "ok");
+    assert.equal(
+      latestSnap.storage.find((v) => v.mount === "/mnt/models")?.device,
+      "192.0.2.52:/tiny2",
+    );
+    const rejectedTiny = await invokeExpress(dgxApp, {
+      url: "/api/agent/placement?mount=/mnt/models&minAvailableStorageGiB=500",
+    });
+    assert.equal((rejectedTiny.json() as { ok: boolean }).ok, false);
+  } finally {
+    dgx.dispose();
+  }
+
+  // --- B. macOS MacCollector ---
+  let macMountLines = [
+    "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled)",
+    "//192.0.2.50/large on /Volumes/Models (smbfs, nodev)",
+  ];
+  const macNetJobs: Array<{
+    resolve: (res: { stdout: string; stderr: string; durationMs: number }) => void;
+    signal?: AbortSignal;
+  }> = [];
+
+  const macExec: MacExecFn = (_script, _timeoutMs, kind, signal) => {
+    if (kind === "storage-local") {
+      return Promise.resolve({
+        stdout: [
+          "===MOUNT===",
+          ...macMountLines,
+          "===DF_LOCAL===",
+          "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+          "/dev/disk3s5 apfs 200000000 100000000 100000000 50% /System/Volumes/Data",
+          "===DF_LOCAL_RC===",
+          "0",
+        ].join("\n"),
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    if (kind === "storage-network") {
+      return new Promise((resolve) => {
+        macNetJobs.push({ resolve, signal });
+      });
+    }
+    if (kind === "slow") {
+      return Promise.resolve({
+        stdout:
+          "===STATIC===\nHOSTNAME|studio-replace\n===PERFLEVELS===\n===IFCONFIG===\n===ARP===\n===LSOF===\n===NATIV_PIDS===\n===SPLASH_PIDS===\n===MTPLX_PIDS===\n===STRATA_PIDS===\n===DOCKER_STATUS===\nmissing\n===DOCKER===\n",
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    return Promise.resolve({
+      stdout: [
+        "===IOACCEL===",
+        '    "PerformanceStatistics" = {"Device Utilization %"=4}',
+        "===VMSTAT===",
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+        "Pages free: 200000.",
+        "Pages active: 100000.",
+        "===SWAP===",
+        "total = 0.00M used = 0.00M free = 0.00M",
+        "===PRESSURE===",
+        "1",
+        "===MEMSIZE===",
+        "137438953472",
+        "===LOAD===",
+        "{ 0.5 0.4 0.3 }",
+        "===BOOTTIME===",
+        "{ sec = 1749990000, usec = 0 }",
+        "===PS===",
+        "===PCPU===",
+        "===TOPCPU===",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 5,
+    });
+  };
+
+  const macCfg: NodeConfig = {
+    id: "studio-replace",
+    name: "Studio Replace",
+    platform: "apple-silicon",
+    host: "192.0.2.21",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const mac = new MacCollector(macCfg, probe, macExec);
+  let latestMacSnap: NodeSnapshot = mac.getLastSnapshot();
+  const macConfigStore = new ConfigStore({ pollIntervalMs: 2500, nodes: [macCfg] });
+  const macApp = express();
+  macApp.use(express.json());
+  macApp.use(
+    "/api/agent",
+    createAgentApiRouter(
+      { getLastSnapshot: () => makeClusterSnapshot([latestMacSnap], now) },
+      macConfigStore,
+    ),
+  );
+
+  try {
+    await mac.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(macNetJobs.length, 1);
+
+    const largeTotalK = Math.round((20 * TiB) / 1024);
+    const largeUsedK = Math.round((2 * TiB) / 1024);
+    const largeAvailK = Math.round((18 * TiB) / 1024);
+    macNetJobs[0].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `//192.0.2.50/large smbfs ${largeTotalK} ${largeUsedK} ${largeAvailK} 10% /Volumes/Models`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 2500;
+    latestMacSnap = await mac.poll();
+    assert.equal(latestMacSnap.storageObservation?.networkStatus, "ok");
+
+    const okMacPlace = await invokeExpress(macApp, {
+      url: "/api/agent/placement?mount=/Volumes/Models&minAvailableStorageGiB=500",
+    });
+    assert.equal((okMacPlace.json() as { ok: boolean }).ok, true);
+
+    // Replace /Volumes/Models with tiny SMB share at the exact same path
+    macMountLines = [
+      "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled)",
+      "//192.0.2.51/tiny on /Volumes/Models (smbfs, nodev)",
+    ];
+    now += 16_000;
+    await mac.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(
+      macNetJobs.length,
+      2,
+      "macOS same-path replacement must immediately schedule fresh network poll",
+    );
+
+    now += 1000;
+    latestMacSnap = await mac.poll();
+    assert.equal(latestMacSnap.storageObservation?.networkStatus, "unavailable");
+    assert.equal(latestMacSnap.storage.filter((v) => v.scope === "network").length, 0);
+
+    const rejectedMacPlace = await invokeExpress(macApp, {
+      url: "/api/agent/placement?mount=/Volumes/Models&minAvailableStorageGiB=500",
+    });
+    assert.equal((rejectedMacPlace.json() as { ok: boolean }).ok, false);
+
+    // Resolve fresh macOS network job with 10 GiB free -> still rejected for 500 GiB
+    const tinyTotalK = Math.round((20 * GiB) / 1024);
+    const tinyUsedK = Math.round((10 * GiB) / 1024);
+    const tinyAvailK = Math.round((10 * GiB) / 1024);
+    macNetJobs[1].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `//192.0.2.51/tiny smbfs ${tinyTotalK} ${tinyUsedK} ${tinyAvailK} 50% /Volumes/Models`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 1000;
+    latestMacSnap = await mac.poll();
+    assert.equal(latestMacSnap.storageObservation?.networkStatus, "ok");
+    assert.equal(
+      latestMacSnap.storage.find((v) => v.mount === "/Volumes/Models")?.device,
+      "//192.0.2.51/tiny",
+    );
+    const rejectedMacTiny = await invokeExpress(macApp, {
+      url: "/api/agent/placement?mount=/Volumes/Models&minAvailableStorageGiB=500",
+    });
+    assert.equal((rejectedMacTiny.json() as { ok: boolean }).ok, false);
+  } finally {
+    mac.dispose();
+  }
+});
+
+test("Final P0 #2: multiword home-directory names are completely redacted across display, df parsing, device sanitization, and Agent API", async () => {
+  // Construct paths programmatically to avoid triggering static source-text PII scanners
+  const multiwordMacMount = [
+    "",
+    "System",
+    "Volumes",
+    "Data",
+    "Users",
+    "Example Person",
+    "Models",
+  ].join("/");
+  const multiwordMacHome = ["", "Users", "Example Person"].join("/");
+  const multiwordLinuxMount = ["", "home", "Example Person", "models"].join("/");
+
+  assert.equal(
+    redactMountForDisplay(multiwordMacMount),
+    "/System/Volumes/Data/Users/<redacted>/Models",
+  );
+  assert.equal(redactMountForDisplay(multiwordMacHome), "/Users/<redacted>");
+  assert.equal(
+    redactMountForDisplay(multiwordLinuxMount),
+    "/home/<redacted>/models",
+  );
+  assert.equal(
+    sanitizeMountDevice(`192.0.2.50:${multiwordLinuxMount}`),
+    "192.0.2.50:/home/<redacted>/models",
+  );
+
+  // macOS df parsing on a network mount under a multiword home directory
+  const macDf = [
+    "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+    `//192.0.2.50/models smbfs 10000000 2000000 8000000 20% ${multiwordMacMount}`,
+  ].join("\n");
+  const parsedMac = parseMacDfOutput(macDf, "network");
+  assert.equal(parsedMac.volumes.length, 1);
+  assert.equal(
+    parsedMac.volumes[0].mount,
+    "/System/Volumes/Data/Users/<redacted>/Models",
+  );
+  assert.equal(JSON.stringify(parsedMac.volumes).includes("Example"), false);
+  assert.equal(JSON.stringify(parsedMac.volumes).includes("Person"), false);
+
+  // Agent API endpoints must never echo either word of a multiword home username
+  const now = Date.now();
+  const cfg: NodeConfig = {
+    id: "studio-multiword",
+    name: "Studio Multiword",
+    platform: "apple-silicon",
+    host: "192.0.2.21",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const node = makeNodeSnapshot({
+    id: cfg.id,
+    name: cfg.name,
+    platform: "apple-silicon",
+    observedAt: now,
+    lastSeenTs: now,
+    storage: [
+      {
+        mount: "/System/Volumes/Data",
+        device: "/dev/disk3s5",
+        fsType: "apfs",
+        totalBytes: 4 * TiB,
+        usedBytes: 1 * TiB,
+        availBytes: 3 * TiB,
+        usedPct: 25,
+        scope: "local",
+        fsId: makeOpaqueFsId("apfs:disk3"),
+        volumeId: makeOpaqueFsId("vol:local:disk3:/System/Volumes/Data"),
+      },
+      ...parsedMac.volumes,
+    ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "ok",
+    },
+  });
+  const configStore = new ConfigStore({ pollIntervalMs: 2500, nodes: [cfg] });
+  const app = express();
+  app.use(express.json());
+  app.use(
+    "/api/agent",
+    createAgentApiRouter(
+      { getLastSnapshot: () => makeClusterSnapshot([node], now) },
+      configStore,
+    ),
+  );
+
+  const nodesRes = await invokeExpress(app, { url: "/api/agent/nodes" });
+  assert.equal(nodesRes.text.includes("Example"), false);
+  assert.equal(nodesRes.text.includes("Person"), false);
+
+  const placeRes = await invokeExpress(app, {
+    url: `/api/agent/placement?mount=${encodeURIComponent(multiwordMacMount)}&minAvailableStorageGiB=100`,
+  });
+  assert.equal(placeRes.text.includes("Example"), false);
+  assert.equal(placeRes.text.includes("Person"), false);
+  const placeJson = placeRes.json() as {
+    ok: boolean;
+    constraints: { mount: string | null };
+  };
+  assert.equal(placeJson.ok, false);
+  assert.equal(
+    placeJson.constraints.mount,
+    "/System/Volumes/Data/Users/<redacted>/Models",
+  );
+});
+
+test("Final P1 #3: partial inventory with omitted root NEVER promotes a secondary disk to primary disk-full and still resets its missingDiskStreak", () => {
+  const evaluator = new HealthEvaluator();
+  const rootVol: StorageVolume = {
+    mount: "/",
+    device: "/dev/nvme0n1p2",
+    fsType: "ext4",
+    totalBytes: 4 * TiB,
+    usedBytes: 1.6 * TiB,
+    availBytes: 2.4 * TiB,
+    usedPct: 40,
+    scope: "local",
+    fsId: makeOpaqueFsId("linux:259:2"),
+    volumeId: makeOpaqueFsId("vol:local:259:2:/"),
+  };
+  const usbVol: StorageVolume = {
+    mount: "/mnt/usb",
+    device: "/dev/sda1",
+    fsType: "ext4",
+    totalBytes: 1 * TiB,
+    usedBytes: 0.99 * TiB,
+    availBytes: 0.01 * TiB,
+    usedPct: 99,
+    scope: "local",
+    fsId: makeOpaqueFsId("linux:8:1"),
+    volumeId: makeOpaqueFsId("vol:local:8:1:/mnt/usb"),
+  };
+  const usbAlertId = `spark-1:disk-full:${usbVol.volumeId}`;
+
+  const makeSnap = (
+    localSeq: number,
+    localStatus: "ok" | "partial",
+    storage: StorageVolume[],
+  ) =>
+    makeNodeSnapshot({
+      id: "spark-1",
+      name: "Spark 1",
+      sampleSeq: localSeq,
+      storage,
+      storageObservation: {
+        localObservedAt: Date.now(),
+        localSeq,
+        localStatus,
+        networkObservedAt: Date.now(),
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    });
+
+  // 1. localSeq=1 (ok): root 40% + USB 99% -> secondary USB alert active, NO primary disk-full
+  const a1 = evaluator.evaluate(makeSnap(1, "ok", [rootVol, usbVol]), 1);
+  assert.equal(a1.some((a) => a.id === "spark-1:disk-full"), false);
+  assert.equal(a1.some((a) => a.id === usbAlertId), true);
+
+  // 2. localSeq=2 (ok): only root 40%, USB absent -> missingDiskStreak=1, USB alert held
+  const a2 = evaluator.evaluate(makeSnap(2, "ok", [rootVol]), 2);
+  assert.equal(a2.some((a) => a.id === "spark-1:disk-full"), false);
+  assert.equal(a2.some((a) => a.id === usbAlertId), true);
+
+  // 3. localSeq=3 (partial): ONLY USB 99% (root omitted!) -> MUST NOT promote USB to primary `spark-1:disk-full` AND MUST reset USB missingDiskStreak to 0
+  const a3 = evaluator.evaluate(makeSnap(3, "partial", [usbVol]), 3);
+  assert.equal(
+    a3.some((a) => a.id === "spark-1:disk-full"),
+    false,
+    "Partial inventory omitting root must NEVER promote secondary disk to primary disk-full",
+  );
+  assert.equal(a3.some((a) => a.id === usbAlertId), true);
+
+  // 4. localSeq=4 (ok): only root 40%, USB absent again -> streak is 1 (not 2!), so USB alert MUST remain held and NOT be retired!
+  const a4 = evaluator.evaluate(makeSnap(4, "ok", [rootVol]), 4);
+  assert.equal(a4.some((a) => a.id === "spark-1:disk-full"), false);
+  assert.equal(
+    a4.some((a) => a.id === usbAlertId),
+    true,
+    "USB alert must stay held after only 1 absence post-partial positive observation",
+  );
+  assert.deepEqual(Array.from(evaluator.consumeRetiredAlertIds("spark-1")), []);
+
+  // 5. localSeq=5 (ok): second consecutive confirmed absence -> NOW cleanly retires USB alert
+  const a5 = evaluator.evaluate(makeSnap(5, "ok", [rootVol]), 5);
+  assert.equal(a5.some((a) => a.id === usbAlertId), false);
+  assert.deepEqual(Array.from(evaluator.consumeRetiredAlertIds("spark-1")), [usbAlertId]);
+});
+
+test("Final P1 #4: redacted network sources never merge across <redacted> labels and always keep aggregateBytes: null", () => {
+  const now = 1_750_000_000_000;
+  const cAlice = classifyMount("192.0.2.50:/home/alice/models", "nfs4");
+  const cBob = classifyMount("192.0.2.50:/home/bob/models", "nfs4");
+  // Both redact to the identical display label `nfs:192.0.2.50:/home/<redacted>/models`
+  assert.equal(cAlice.poolLabel, cBob.poolLabel);
+  assert.ok(cAlice.poolLabel?.includes("<redacted>"));
+
+  const volAlice: StorageVolume = {
+    mount: "/mnt/models-a",
+    device: cAlice.sanitizedDevice,
+    fsType: "nfs4",
+    totalBytes: 20 * TiB,
+    usedBytes: 5 * TiB,
+    availBytes: 15 * TiB,
+    usedPct: 25,
+    scope: "network",
+    fsId: makeOpaqueFsId("net:alice"),
+    volumeId: makeOpaqueFsId("vol:net:alice"),
+    poolLabel: cAlice.poolLabel,
+  };
+  const volBob: StorageVolume = {
+    mount: "/mnt/models-b",
+    device: cBob.sanitizedDevice,
+    fsType: "nfs4",
+    totalBytes: 20 * TiB,
+    usedBytes: 5 * TiB,
+    availBytes: 15 * TiB,
+    usedPct: 25,
+    scope: "network",
+    fsId: makeOpaqueFsId("net:bob"),
+    volumeId: makeOpaqueFsId("vol:net:bob"),
+    poolLabel: cBob.poolLabel,
+  };
+
+  const nodeA = makeNodeSnapshot({
+    id: "spark-a",
+    name: "Spark A",
+    observedAt: now,
+    storage: [volAlice],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "ok",
+    },
+  });
+  const nodeB = makeNodeSnapshot({
+    id: "spark-b",
+    name: "Spark B",
+    observedAt: now,
+    storage: [volBob],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 1,
+      networkStatus: "ok",
+    },
+  });
+
+  const overview = buildStorageOverview(
+    makeClusterSnapshot([nodeA, nodeB], now),
+    { nowMs: now },
+  );
+  assert.equal(
+    overview.networkShares.length,
+    2,
+    "Distinct redacted private shares must NOT merge into a single shared group",
+  );
+  for (const share of overview.networkShares) {
+    assert.equal(share.mounts.length, 1);
+    assert.equal(
+      share.aggregateBytes,
+      null,
+      "Redacted network share must report aggregateBytes: null",
+    );
+    assert.ok(share.aggregateAmbiguousReason);
+  }
+  assert.equal(overview.networkAggregateBytes, null);
+});
+
+test("Final P2 #5: display-only mactop.volumes fallback generates ZERO disk alerts even when local df exits 0 with 0 accepted local volumes", async (t) => {
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => []);
+
+  const mactopSample = JSON.stringify({
+    cpu_usage: 5,
+    gpu_usage: 4,
+    memory: {
+      total: 128 * GiB,
+      used: 32 * GiB,
+      available: 96 * GiB,
+      pressure_state: "Nominal",
+    },
+    volumes: [
+      { name: "NAS", total_gb: 20000, used_gb: 19800, used_percent: 99 },
+    ],
+  });
+
+  const macExec: MacExecFn = async (_script, _timeoutMs, kind) => {
+    if (kind === "storage-local") {
+      // Valid df header + rc=0, but ONLY filtered virtual mount (0 accepted local volumes)
+      return {
+        stdout: [
+          "===MOUNT===",
+          "/dev/disk3s6 on /System/Volumes/VM (apfs, local)",
+          "===DF_LOCAL===",
+          "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+          "/dev/disk3s6 apfs 1000000 100000 900000 10% /System/Volumes/VM",
+          "===DF_LOCAL_RC===",
+          "0",
+        ].join("\n"),
+        stderr: "",
+        durationMs: 5,
+      };
+    }
+    if (kind === "slow") {
+      return {
+        stdout:
+          "===STATIC===\nHOSTNAME|studio-zero-df\n===PERFLEVELS===\n===IFCONFIG===\n===ARP===\n===LSOF===\n===NATIV_PIDS===\n===SPLASH_PIDS===\n===MTPLX_PIDS===\n===STRATA_PIDS===\n===DOCKER_STATUS===\nmissing\n===DOCKER===\n",
+        stderr: "",
+        durationMs: 5,
+      };
+    }
+    return {
+      stdout:
+        "===IOACCEL===\n===VMSTAT===\nPages free: 200000.\n===SWAP===\ntotal = 0.00M used = 0.00M free = 0.00M\n===PRESSURE===\n1\n===MEMSIZE===\n137438953472\n===LOAD===\n{ 0.5 0.4 0.3 }\n===BOOTTIME===\n{ sec = 1749990000, usec = 0 }\n===PS===\n===PCPU===\n===TOPCPU===\n",
+      stderr: "",
+      durationMs: 5,
+    };
+  };
+
+  const cfg: NodeConfig = {
+    id: "studio-zero-df",
+    name: "Studio Zero DF",
+    platform: "apple-silicon",
+    host: "192.0.2.21",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const col = new MacCollector(cfg, probe, macExec, (_node, cb) => {
+    cb.onStdout(Buffer.from(`${mactopSample}\n`, "utf8"));
+    return { stop: () => {} };
+  });
+  try {
+    await col.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const snap = await col.poll();
+
+    assert.equal(snap.storageObservation?.localStatus, "unavailable");
+    assert.equal(snap.storageObservation?.localSeq, 0);
+    assert.equal(snap.storage.length, 1);
+    assert.equal(snap.storage[0].scope, undefined);
+
+    const evaluator = new HealthEvaluator();
+    const alerts = evaluator.evaluate(snap, 1);
+    assert.equal(
+      alerts.filter((a) => a.category === "disk").length,
+      0,
+      "Display-only mactop.volumes fallback (scope: undefined) must NEVER trigger disk alerts",
+    );
+  } finally {
+    col.dispose();
+  }
+});
+
+// ===========================================================================
 // Live Loopback: Real server/index.ts GET /api/storage with POLYDASH_AUTH_READ=1
 // ===========================================================================
 

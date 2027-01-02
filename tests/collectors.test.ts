@@ -5771,7 +5771,7 @@ test('DgxCollector metadata-only updateConfig mid-flight does not wedge slowInFl
   }
 });
 
-test('MacCollector metadata-only updateConfig mid-flight does not wedge slowInFlight or mactopInFlight', async (t) => {
+test('MacCollector metadata-only updateConfig mid-flight does not wedge slowInFlight or respawn persistent mactop stream', async (t) => {
   let now = 1_750_000_100_000;
   t.mock.method(Date, 'now', () => now);
 
@@ -5874,17 +5874,15 @@ test('MacCollector metadata-only updateConfig mid-flight does not wedge slowInFl
     signal?: AbortSignal;
   }
   const slowCalls: DeferredExec[] = [];
-  const mactopCalls: DeferredExec[] = [];
+  const streamInstances: Array<{
+    emitStdout: (text: string) => void;
+    stopped: boolean;
+  }> = [];
 
   const execFn: MacExecFn = (_script, _timeoutMs, kind, signal) => {
     if (kind === 'slow') {
       return new Promise((resolve) => {
         slowCalls.push({ resolve, signal });
-      });
-    }
-    if (kind === 'mactop') {
-      return new Promise((resolve) => {
-        mactopCalls.push({ resolve, signal });
       });
     }
     return Promise.resolve({
@@ -5894,70 +5892,75 @@ test('MacCollector metadata-only updateConfig mid-flight does not wedge slowInFl
     });
   };
 
-  const collector = new MacCollector(baseCfg, probe, execFn);
+  const streamFactory: import('../server/collectors/ssh.ts').MactopStreamFactory = (
+    _node,
+    callbacks,
+  ) => {
+    const inst = {
+      emitStdout: (text: string) => callbacks.onStdout(Buffer.from(text, 'utf8')),
+      stopped: false,
+    };
+    streamInstances.push(inst);
+    return {
+      stop: () => {
+        inst.stopped = true;
+      },
+    };
+  };
+
+  const collector = new MacCollector(baseCfg, probe, execFn, streamFactory);
   try {
-    // Poll 1 launches both mactop #1 and slow #1 in background while core completes
+    // Poll 1 launches both persistent mactop stream #1 and slow #1 in background while core completes
     const snap1 = await collector.poll();
     assert.equal(snap1.status, 'online');
     assert.equal(slowCalls.length, 1);
-    assert.equal(mactopCalls.length, 1);
+    assert.equal(streamInstances.length, 1);
 
-    // Same-target updateConfig (name + tags) while BOTH slow #1 and mactop #1 are in flight
+    // Same-target updateConfig (name + tags + sleepTolerant) while slow #1 & mactop stream #1 are active
     collector.updateConfig({
       ...baseCfg,
       name: 'Studio Node 1 Renamed',
       tags: ['apple-silicon', 'updated'],
+      sleepTolerant: true,
     });
     assert.equal(slowCalls[0].signal?.aborted, false);
-    assert.equal(mactopCalls[0].signal?.aborted, false);
+    assert.equal(streamInstances[0].stopped, false, 'metadata-only updateConfig must NOT stop persistent mactop stream');
 
-    // Resolve slow #1 and mactop #1 after configGen bumped
+    // Resolve slow #1 and emit sample #1 on stream #1 after configGen bumped
     slowCalls[0].resolve({
       stdout: makeSlowStdout(8080, 'mlx-serve'),
       stderr: '',
       durationMs: 110,
     });
-    mactopCalls[0].resolve({
-      stdout: makeMactopStdout(42.5),
-      stderr: '',
-      durationMs: 220,
-    });
+    streamInstances[0].emitStdout(`${makeMactopStdout(42.5)}\n`);
     await new Promise((r) => setImmediate(r));
 
-    // Poll 2 surfaces slow #1 ports + mactop #1 telemetry AND triggers mactop #2 (proving mactopInFlight is NOT wedged)
+    // Poll 2 surfaces slow #1 ports + mactop sample #1 and reuses the SAME stream (0 extra spawns)
     now += 2500;
     const snap2 = await collector.poll();
     assert.equal(snap2.name, 'Studio Node 1 Renamed');
     assert.equal(snap2.metricsSource, 'mactop');
     assert.equal(snap2.gpu?.powerW, 42.5);
     assert.deepEqual(snap2.listeningPorts.map((p) => p.port), [8080]);
-    assert.equal(mactopCalls.length, 2, 'mactopInFlight must be released so subsequent mactop refreshes execute');
+    assert.equal(streamInstances.length, 1, 'persistent mactop stream must not respawn across polls or metadata edits');
 
-    mactopCalls[1].resolve({
-      stdout: makeMactopStdout(67.5),
-      stderr: '',
-      durationMs: 200,
-    });
+    // Emit sample #2 on the SAME stream
+    now += 2000;
+    streamInstances[0].emitStdout(`${makeMactopStdout(67.5)}\n`);
     await new Promise((r) => setImmediate(r));
 
     // Advance past SLOW_POLL_INTERVAL_MS (10s): slow #2 MUST trigger (proving slowInFlight is NOT wedged)
-    now += 15_000;
+    now += 10_000;
     const snap3 = await collector.poll();
     assert.equal(snap3.gpu?.powerW, 67.5);
     assert.equal(slowCalls.length, 2, 'slowInFlight must be released so subsequent slow refreshes execute');
+    assert.equal(streamInstances.length, 1, 'persistent mactop stream remains single-instance');
 
     slowCalls[1].resolve({
       stdout: makeSlowStdout(8081, 'sushi'),
       stderr: '',
       durationMs: 90,
     });
-    if (mactopCalls.length >= 3) {
-      mactopCalls[2].resolve({
-        stdout: makeMactopStdout(67.5),
-        stderr: '',
-        durationMs: 180,
-      });
-    }
     await new Promise((r) => setImmediate(r));
 
     now += 2500;
@@ -5967,9 +5970,11 @@ test('MacCollector metadata-only updateConfig mid-flight does not wedge slowInFl
       [8081],
       'subsequent slow refresh must update listeningPorts',
     );
+    assert.equal(streamInstances.length, 1);
   } finally {
     collector.dispose();
   }
+  assert.equal(streamInstances[0].stopped, true, 'dispose must stop persistent mactop stream');
 });
 
 test('ClusterManager.syncCollectors skips updateConfig on unchanged nodes when unrelated nodes or power meters mutate', async () => {

@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import type {
   AneMetrics,
   ContainerInfo,
@@ -30,7 +31,12 @@ import {
   isAbortError,
   isHostUnreachable,
   localExec,
+  spawnMactopStream,
   sshExec,
+  type MactopStreamCallbacks,
+  type MactopStreamExitInfo,
+  type MactopStreamFactory,
+  type MactopStreamHandle,
   type SshExecResult,
 } from "./ssh.ts";
 
@@ -62,33 +68,6 @@ ps -axo pcpu= 2>/dev/null || true
 echo "===TOPCPU==="
 if ! command -v mactop >/dev/null 2>&1; then
   top -l 2 -n 0 -s 0 2>/dev/null | awk '/CPU usage:/ {line=$0} END {print line}' || true
-fi
-`;
-
-/**
- * Isolated mactop invocation with a bounded remote timeout even when GNU
- * timeout/gtimeout is absent on macOS (falls back to perl alarm or shell watchdog).
- */
-const MACTOP_SCRIPT = `
-export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
-if command -v mactop >/dev/null 2>&1; then
-  if command -v timeout >/dev/null 2>&1; then
-    timeout -k 2 8 mactop --headless --count 1 -i 200 2>/dev/null
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout -k 2 8 mactop --headless --count 1 -i 200 2>/dev/null
-  elif command -v perl >/dev/null 2>&1; then
-    perl -e 'alarm 8; exec @ARGV' mactop --headless --count 1 -i 200 2>/dev/null
-  else
-    mactop --headless --count 1 -i 200 2>/dev/null &
-    mpid=$!
-    (sleep 8; kill -TERM "$mpid" 2>/dev/null; sleep 2; kill -KILL "$mpid" 2>/dev/null) &
-    wpid=$!
-    wait "$mpid"
-    rc=$?
-    kill "$wpid" 2>/dev/null || true
-    wait "$wpid" 2>/dev/null || true
-    exit "$rc"
-  fi
 fi
 `;
 
@@ -186,12 +165,27 @@ function wrapForRemoteSh(script: string): string {
 }
 
 const CORE_POLL_TIMEOUT_MS = 10_000;
-const MACTOP_EXEC_TIMEOUT_MS = 11_000;
 const SLOW_POLL_TIMEOUT_MS = 10_000;
 const SLOW_POLL_INTERVAL_MS = 10_000;
 const SLOW_DISCOVERY_MAX_AGE_MS = 60_000;
 const PORTS_CACHE_MAX_AGE_MS = 60_000;
 const MACTOP_LIVE_PREFER_AGE_MS = 10_000;
+
+/** Sampling interval for the persistent `mactop --headless --count 0` stream */
+export const MACTOP_STREAM_INTERVAL_MS = 2_000;
+/** Hard minimum cooldown before respawning a persistent `mactop` stream */
+export const MACTOP_STREAM_MIN_RESPAWN_MS = 5_000;
+/** Cap on exponential respawn backoff for failing/short-lived `mactop` streams */
+export const MACTOP_STREAM_MAX_BACKOFF_MS = 60_000;
+/** Minimum uptime (with >=1 valid sample) or sample count (>=2) to mark a stream stable */
+export const MACTOP_STREAM_STABLE_MS = 10_000;
+export const MACTOP_STREAM_STABLE_SAMPLES = 2;
+/** Watchdog silence limit before killing a wedged `mactop` stream (< MACTOP_STALE_MAX_AGE_MS) */
+export const MACTOP_STREAM_STALL_MS = 20_000;
+/** Backoff when `mactop` is absent on the host (exit code 127) */
+export const MACTOP_MISSING_BACKOFF_MS = 300_000;
+/** Maximum buffered bytes per line or multi-line JSON frame in `MactopStreamParser` */
+export const MACTOP_STREAM_MAX_BUFFER_BYTES = 256 * 1024;
 
 /** Number of consecutive mactop failures before switching from stale-while-revalidate to fallback */
 export const MACTOP_PERSISTENT_FAIL_THRESHOLD = 3;
@@ -1126,6 +1120,314 @@ export function extractMactopSample(raw: string): MactopSample | null {
   return best;
 }
 
+function isLikelyJsonStart(line: string, openIdx: number): boolean {
+  const openCh = line[openIdx];
+  let nextIdx = openIdx + 1;
+  while (nextIdx < line.length && /\s/.test(line[nextIdx])) {
+    nextIdx += 1;
+  }
+  if (nextIdx >= line.length) {
+    // Pretty-printed opening `{` or `[` at end of line
+    return true;
+  }
+  const nextCh = line[nextIdx];
+  if (openCh === "{") {
+    return nextCh === '"' || nextCh === "}";
+  }
+  return (
+    nextCh === "{" ||
+    nextCh === "[" ||
+    nextCh === '"' ||
+    nextCh === "]" ||
+    nextCh === "-" ||
+    (nextCh >= "0" && nextCh <= "9") ||
+    nextCh === "t" ||
+    nextCh === "f" ||
+    nextCh === "n"
+  );
+}
+
+/**
+ * Bounded incremental NDJSON / JSON-frame parser for persistent
+ * `mactop --headless --count 0` stdout streams.
+ *
+ * Handles:
+ * - arbitrary UTF-8 chunk boundaries (`StringDecoder`)
+ * - multiple NDJSON lines per chunk and `\r\n` endings
+ * - single-line `{...}` and legacy array-wrapped `[{...}]` samples
+ * - pretty-printed multi-line JSON objects/arrays from older `mactop` builds
+ * - stray warnings, ANSI escapes, malformed lines, and oversized payloads
+ *   (strictly bounded at `maxBufferBytes` with clean recovery on the next line)
+ */
+export class MactopStreamParser {
+  private readonly maxBufferBytes: number;
+  private decoder = new StringDecoder("utf8");
+  private lineBuf = "";
+  private lineBytes = 0;
+  private discardUntilNewline = false;
+
+  private frameBuf = "";
+  private frameBytes = 0;
+  private frameOpenCh: "{" | "[" | null = null;
+  private frameDepth = 0;
+  private frameInString = false;
+  private frameEscaped = false;
+
+  constructor(maxBufferBytes = MACTOP_STREAM_MAX_BUFFER_BYTES) {
+    this.maxBufferBytes = Math.max(1024, Math.floor(maxBufferBytes));
+  }
+
+  push(chunk: string | Buffer): MactopSample[] {
+    const text =
+      typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    if (!text) return [];
+    const out: MactopSample[] = [];
+    this.consumeText(text, out);
+    return out;
+  }
+
+  flush(): MactopSample[] {
+    const out: MactopSample[] = [];
+    const tail = this.decoder.end();
+    if (tail) {
+      this.consumeText(tail, out);
+    }
+    if (!this.discardUntilNewline && this.lineBuf.length > 0) {
+      const rem = this.lineBuf;
+      this.lineBuf = "";
+      this.lineBytes = 0;
+      this.processLine(rem, out);
+    }
+    this.reset();
+    return out;
+  }
+
+  reset(): void {
+    this.decoder = new StringDecoder("utf8");
+    this.lineBuf = "";
+    this.lineBytes = 0;
+    this.discardUntilNewline = false;
+    this.resetFrame();
+  }
+
+  private resetFrame(): void {
+    this.frameBuf = "";
+    this.frameBytes = 0;
+    this.frameOpenCh = null;
+    this.frameDepth = 0;
+    this.frameInString = false;
+    this.frameEscaped = false;
+  }
+
+  private consumeText(text: string, out: MactopSample[]): void {
+    let start = 0;
+    while (start < text.length) {
+      const nl = text.indexOf("\n", start);
+      if (nl === -1) {
+        const segment = text.slice(start);
+        if (!this.discardUntilNewline && segment.length > 0) {
+          const segBytes = Buffer.byteLength(segment, "utf8");
+          if (this.lineBytes + segBytes > this.maxBufferBytes) {
+            this.lineBuf = "";
+            this.lineBytes = 0;
+            this.discardUntilNewline = true;
+            this.resetFrame();
+          } else {
+            this.lineBuf += segment;
+            this.lineBytes += segBytes;
+          }
+        }
+        return;
+      }
+
+      const segment = text.slice(start, nl);
+      start = nl + 1;
+
+      if (this.discardUntilNewline) {
+        this.discardUntilNewline = false;
+        this.lineBuf = "";
+        this.lineBytes = 0;
+        continue;
+      }
+
+      const segBytes = Buffer.byteLength(segment, "utf8");
+      if (this.lineBytes + segBytes > this.maxBufferBytes) {
+        this.lineBuf = "";
+        this.lineBytes = 0;
+        this.resetFrame();
+        continue;
+      }
+
+      const fullLine = this.lineBuf + segment;
+      this.lineBuf = "";
+      this.lineBytes = 0;
+      this.processLine(fullLine, out);
+    }
+  }
+
+  private tryParseFrame(raw: string, out: MactopSample[]): boolean {
+    try {
+      const parsed = JSON.parse(raw);
+      const sample = unwrapMactopParsed(parsed);
+      if (sample) {
+        out.push(sample);
+        return true;
+      }
+    } catch {
+      // Malformed JSON — never log raw payloads or parse errors
+    }
+    return false;
+  }
+
+  private processLine(rawLine: string, out: MactopSample[]): void {
+    const line = rawLine.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").trim();
+    if (!line) return;
+
+    // If inside an active multi-line JSON frame, feed into it first
+    if (this.frameOpenCh !== null) {
+      // Fast recovery if an earlier unclosed `{...` line was truncated and a
+      // fresh standalone NDJSON object arrives on the next line.
+      if (
+        this.frameOpenCh === "{" &&
+        !this.frameInString &&
+        line.startsWith("{") &&
+        line.endsWith("}") &&
+        isLikelyJsonStart(line, 0)
+      ) {
+        if (this.tryParseFrame(line, out)) {
+          this.resetFrame();
+          return;
+        }
+      }
+
+      const addedBytes = Buffer.byteLength(line, "utf8") + 1;
+      if (this.frameBytes + addedBytes > this.maxBufferBytes) {
+        this.resetFrame();
+        // Fall through so if this line itself is a valid sample we still parse it
+      } else {
+        const closeCh = this.frameOpenCh === "{" ? "}" : "]";
+        let endIdx = -1;
+        for (let j = 0; j < line.length; j++) {
+          const c = line[j];
+          if (this.frameInString) {
+            if (this.frameEscaped) {
+              this.frameEscaped = false;
+            } else if (c === "\\") {
+              this.frameEscaped = true;
+            } else if (c === '"') {
+              this.frameInString = false;
+            }
+            continue;
+          }
+          if (c === '"') {
+            this.frameInString = true;
+          } else if (c === this.frameOpenCh) {
+            this.frameDepth += 1;
+          } else if (c === closeCh) {
+            this.frameDepth -= 1;
+            if (this.frameDepth === 0) {
+              endIdx = j;
+              break;
+            }
+          }
+        }
+
+        if (endIdx !== -1) {
+          const completed = `${this.frameBuf}\n${line.slice(0, endIdx + 1)}`;
+          this.resetFrame();
+          this.tryParseFrame(completed, out);
+          const rest = line.slice(endIdx + 1).trim();
+          if (rest) {
+            this.scanFreshLine(rest, out);
+          }
+          return;
+        }
+
+        this.frameBuf = `${this.frameBuf}\n${line}`;
+        this.frameBytes += addedBytes;
+        return;
+      }
+    }
+
+    this.scanFreshLine(line, out);
+  }
+
+  private scanFreshLine(line: string, out: MactopSample[]): void {
+    // Fast path: compact single-line NDJSON object or single-element array
+    if (
+      (line.startsWith("{") && line.endsWith("}")) ||
+      (line.startsWith("[") && line.endsWith("]"))
+    ) {
+      if (this.tryParseFrame(line, out)) {
+        return;
+      }
+    }
+
+    let i = 0;
+    const len = line.length;
+    while (i < len) {
+      const ch = line[i];
+      if (ch !== "{" && ch !== "[") {
+        i += 1;
+        continue;
+      }
+      if (!isLikelyJsonStart(line, i)) {
+        i += 1;
+        continue;
+      }
+
+      const openCh: "{" | "[" = ch;
+      const closeCh = openCh === "{" ? "}" : "]";
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let endIdx = -1;
+
+      for (let j = i; j < len; j++) {
+        const c = line[j];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (c === "\\") {
+            escaped = true;
+          } else if (c === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (c === '"') {
+          inString = true;
+        } else if (c === openCh) {
+          depth += 1;
+        } else if (c === closeCh) {
+          depth -= 1;
+          if (depth === 0) {
+            endIdx = j;
+            break;
+          }
+        }
+      }
+
+      if (endIdx !== -1) {
+        this.tryParseFrame(line.slice(i, endIdx + 1), out);
+        i = endIdx + 1;
+      } else {
+        const partial = line.slice(i);
+        const partialBytes = Buffer.byteLength(partial, "utf8");
+        if (partialBytes <= this.maxBufferBytes) {
+          this.frameOpenCh = openCh;
+          this.frameDepth = depth;
+          this.frameInString = inString;
+          this.frameEscaped = escaped;
+          this.frameBuf = partial;
+          this.frameBytes = partialBytes;
+        }
+        return;
+      }
+    }
+  }
+}
+
 export interface VmStatFallback {
   totalBytes: number | null;
   usedBytes: number | null;
@@ -1360,11 +1662,22 @@ function isTargetChanged(a: NodeConfig, b: NodeConfig): boolean {
   );
 }
 
+interface ActiveMactopStream {
+  handle: MactopStreamHandle;
+  parser: MactopStreamParser;
+  startedAt: number;
+  lastActivityTs: number;
+  validSamples: number;
+  stabilized: boolean;
+}
+
 export class MacCollector implements NodeCollector {
   private config: NodeConfig;
   private configGen = 0;
+  private targetGen = 0;
   private engineProbe: EngineProbe;
   private customExec?: MacExecFn;
+  private customMactopStream?: MactopStreamFactory;
   private backoff = new HostBackoff();
   private slowCache: SlowCache = emptySlowCache();
   private slowLastAttemptAt = 0;
@@ -1380,9 +1693,13 @@ export class MacCollector implements NodeCollector {
   private lastSnapshot: NodeSnapshot;
   private disposed = false;
 
+  // Persistent streaming mactop state (at most 1 active stream per collector)
+  private mactopStream: ActiveMactopStream | null = null;
+  private mactopStreamFailures = 0;
+  private mactopNextStartTs = 0;
+  private mactopMissingUntilTs = 0;
+
   // Single-flight background refresh guards and cancellation controllers
-  private mactopInFlight = false;
-  private mactopAbort: AbortController | null = null;
   private slowInFlight = false;
   private slowAbort: AbortController | null = null;
   private coreAbort: AbortController | null = null;
@@ -1391,10 +1708,12 @@ export class MacCollector implements NodeCollector {
     config: NodeConfig,
     engineProbe: EngineProbe,
     customExec?: MacExecFn,
+    customMactopStream?: MactopStreamFactory,
   ) {
     this.config = structuredClone(config);
     this.engineProbe = engineProbe;
     this.customExec = customExec;
+    this.customMactopStream = customMactopStream;
     this.lastSnapshot = this.makeInitialSnapshot(this.config);
   }
 
@@ -1406,20 +1725,28 @@ export class MacCollector implements NodeCollector {
     return Boolean(cfg.isLocal || cfg.connection === "local");
   }
 
+  private stopMactopStream(): void {
+    const active = this.mactopStream;
+    if (!active) return;
+    // Clear active reference BEFORE stopping so any synchronous onExit is ignored
+    this.mactopStream = null;
+    try {
+      active.handle.stop();
+    } catch {
+      // Ignore stream teardown errors
+    }
+  }
+
   private abortAllInFlight(): void {
     if (this.coreAbort) {
       this.coreAbort.abort();
       this.coreAbort = null;
     }
-    if (this.mactopAbort) {
-      this.mactopAbort.abort();
-      this.mactopAbort = null;
-    }
+    this.stopMactopStream();
     if (this.slowAbort) {
       this.slowAbort.abort();
       this.slowAbort = null;
     }
-    this.mactopInFlight = false;
     this.slowInFlight = false;
   }
 
@@ -1433,6 +1760,7 @@ export class MacCollector implements NodeCollector {
     this.configGen += 1;
 
     if (targetChanged) {
+      this.targetGen += 1;
       this.abortAllInFlight();
       this.backoff = new HostBackoff();
       this.slowCache = emptySlowCache();
@@ -1443,10 +1771,15 @@ export class MacCollector implements NodeCollector {
       this.lastGoodPorts = [];
       this.lastGoodPortsTs = 0;
       this.consecutiveMactopFailures = 0;
+      this.mactopStreamFailures = 0;
+      this.mactopNextStartTs = 0;
+      this.mactopMissingUntilTs = 0;
       this.consecutivePollFailures = 0;
       this.hasEverSucceeded = false;
       this.lastSnapshot = this.makeInitialSnapshot(nextCfg);
     } else {
+      // Metadata-only update (name/tags/sleepTolerant/llmPorts/etc.): keep
+      // the persistent mactop stream alive with zero extra spawns.
       this.lastSnapshot = {
         ...this.lastSnapshot,
         name: nextCfg.name,
@@ -1463,6 +1796,7 @@ export class MacCollector implements NodeCollector {
   dispose(): void {
     this.disposed = true;
     this.configGen += 1;
+    this.targetGen += 1;
     this.abortAllInFlight();
     this.slowCache = emptySlowCache();
     this.slowLastAttemptAt = 0;
@@ -1474,24 +1808,37 @@ export class MacCollector implements NodeCollector {
     cfg: NodeConfig,
     script: string,
     timeoutMs: number,
-    kind: "core" | "mactop" | "slow",
+    kind: "core" | "slow",
     signal?: AbortSignal,
   ): Promise<SshExecResult> {
     if (this.customExec) {
       return this.customExec(script, timeoutMs, kind, signal);
     }
     if (this.isLocalConfig(cfg)) {
-      const label =
-        kind === "mactop"
-          ? "Local mactop"
-          : kind === "slow"
-            ? "Local slow poll"
-            : "Local poll";
+      const label = kind === "slow" ? "Local slow poll" : "Local poll";
       return localExec(script, timeoutMs, label, { signal });
     }
     return sshExec(cfg, wrapForRemoteSh(script), timeoutMs, {
       signal,
       channel: kind === "core" ? "default" : "optional",
+    });
+  }
+
+  private createMactopStream(
+    cfg: NodeConfig,
+    callbacks: MactopStreamCallbacks,
+  ): MactopStreamHandle | null {
+    if (this.customMactopStream) {
+      return this.customMactopStream(cfg, callbacks, {
+        intervalMs: MACTOP_STREAM_INTERVAL_MS,
+      });
+    }
+    // Never spawn real OS mactop/ssh when tests inject customExec without customMactopStream
+    if (this.customExec) {
+      return null;
+    }
+    return spawnMactopStream(cfg, callbacks, {
+      intervalMs: MACTOP_STREAM_INTERVAL_MS,
     });
   }
 
@@ -1556,46 +1903,139 @@ export class MacCollector implements NodeCollector {
     };
   }
 
+  private applyMactopSamples(
+    active: ActiveMactopStream,
+    samples: MactopSample[],
+    now: number,
+  ): void {
+    if (samples.length === 0) return;
+    const latest = samples[samples.length - 1];
+    active.lastActivityTs = now;
+    active.validSamples += samples.length;
+    this.lastGoodMactop = { sample: latest, ts: now };
+    this.consecutiveMactopFailures = 0;
+    this.mactopMissingUntilTs = 0;
+
+    if (
+      !active.stabilized &&
+      (active.validSamples >= MACTOP_STREAM_STABLE_SAMPLES ||
+        now - active.startedAt >= MACTOP_STREAM_STABLE_MS)
+    ) {
+      active.stabilized = true;
+      this.mactopStreamFailures = 0;
+    }
+  }
+
+  private recordMactopStreamFailure(now: number, exitCode: number | null): void {
+    if (exitCode === 127) {
+      // Binary absent on host: immediately report macOS native fallback and
+      // back off for 5 minutes so we never spam SSH or tight-loop.
+      this.consecutiveMactopFailures = Math.max(
+        this.consecutiveMactopFailures,
+        MACTOP_PERSISTENT_FAIL_THRESHOLD,
+      );
+      this.mactopStreamFailures = Math.max(this.mactopStreamFailures + 1, 1);
+      this.mactopMissingUntilTs = now + MACTOP_MISSING_BACKOFF_MS;
+      this.mactopNextStartTs = Math.max(
+        this.mactopNextStartTs,
+        this.mactopMissingUntilTs,
+      );
+      return;
+    }
+
+    this.mactopStreamFailures += 1;
+    this.consecutiveMactopFailures += 1;
+    const delayMs = Math.min(
+      MACTOP_STREAM_MAX_BACKOFF_MS,
+      MACTOP_STREAM_MIN_RESPAWN_MS * Math.pow(2, this.mactopStreamFailures - 1),
+    );
+    this.mactopNextStartTs = now + delayMs;
+  }
+
   /**
-   * Independent single-flight background refresh for mactop so a slow/hung
-   * IOReport/SMC sample NEVER blocks the fast core poll critical path.
+   * Ensure at most one persistent `mactop --headless --count 0` stream is
+   * running for this target, enforcing stall detection, absent-binary backoff,
+   * and anti-tight-loop exponential respawn backoff.
    */
-  private triggerMactopRefresh(cfg: NodeConfig, gen: number): void {
-    if (this.disposed || this.configGen !== gen || this.mactopInFlight) return;
+  private ensureMactopStream(
+    cfg: NodeConfig,
+    tGen: number,
+    now: number,
+  ): void {
+    if (this.disposed || this.targetGen !== tGen) return;
 
-    this.mactopInFlight = true;
-    const ctrl = new AbortController();
-    this.mactopAbort = ctrl;
+    if (this.mactopStream !== null) {
+      if (now - this.mactopStream.lastActivityTs >= MACTOP_STREAM_STALL_MS) {
+        this.stopMactopStream();
+        this.recordMactopStreamFailure(now, null);
+      }
+      return;
+    }
 
-    void this.execScript(
-      cfg,
-      MACTOP_SCRIPT,
-      MACTOP_EXEC_TIMEOUT_MS,
-      "mactop",
-      ctrl.signal,
-    )
-      .then((res) => {
-        if (this.disposed || this.mactopAbort !== ctrl) return;
-        const sample = extractMactopSample(res.stdout);
-        if (sample) {
-          this.lastGoodMactop = { sample, ts: Date.now() };
-          this.consecutiveMactopFailures = 0;
-        } else {
-          this.consecutiveMactopFailures += 1;
-        }
-      })
-      .catch((err) => {
-        if (this.disposed || this.mactopAbort !== ctrl || isAbortError(err)) {
+    if (now < this.mactopMissingUntilTs || now < this.mactopNextStartTs) {
+      return;
+    }
+
+    const active: ActiveMactopStream = {
+      handle: { stop: () => {} },
+      parser: new MactopStreamParser(),
+      startedAt: now,
+      lastActivityTs: now,
+      validSamples: 0,
+      stabilized: false,
+    };
+    this.mactopStream = active;
+
+    const callbacks: MactopStreamCallbacks = {
+      onStdout: (chunk: Buffer) => {
+        if (
+          this.disposed ||
+          this.targetGen !== tGen ||
+          this.mactopStream !== active
+        ) {
           return;
         }
-        this.consecutiveMactopFailures += 1;
-      })
-      .finally(() => {
-        if (this.mactopAbort === ctrl) {
-          this.mactopAbort = null;
-          this.mactopInFlight = false;
+        const samples = active.parser.push(chunk);
+        if (samples.length > 0) {
+          this.applyMactopSamples(active, samples, Date.now());
         }
-      });
+      },
+      onExit: (info: MactopStreamExitInfo) => {
+        if (
+          this.disposed ||
+          this.targetGen !== tGen ||
+          this.mactopStream !== active
+        ) {
+          return;
+        }
+        const exitNow = Date.now();
+        const flushed = active.parser.flush();
+        if (flushed.length > 0) {
+          this.applyMactopSamples(active, flushed, exitNow);
+        }
+        this.mactopStream = null;
+        this.recordMactopStreamFailure(exitNow, info.code);
+      },
+    };
+
+    const handle = this.createMactopStream(cfg, callbacks);
+    if (!handle) {
+      if (this.mactopStream === active) {
+        this.mactopStream = null;
+      }
+      return;
+    }
+
+    if (this.mactopStream === active) {
+      active.handle = handle;
+    } else {
+      // Stream already exited or was stopped synchronously during startup
+      try {
+        handle.stop();
+      } catch {
+        // Ignore
+      }
+    }
   }
 
   /**
@@ -1646,6 +2086,7 @@ export class MacCollector implements NodeCollector {
     // Snapshot immutable config + generation at poll start (H11)
     const cfg: NodeConfig = { ...this.config };
     const gen = this.configGen;
+    const tGen = this.targetGen;
     const pollStartMs = Date.now();
 
     if (!this.backoff.canAttempt(pollStartMs)) {
@@ -1656,15 +2097,15 @@ export class MacCollector implements NodeCollector {
     const needSlow =
       this.slowLastAttemptAt === 0 ||
       pollStartMs - this.slowLastAttemptAt >= SLOW_POLL_INTERVAL_MS;
-    const triggerBackground = () => {
-      this.triggerMactopRefresh(cfg, gen);
+    const triggerBackground = (atMs: number) => {
+      this.ensureMactopStream(cfg, tGen, atMs);
       if (needSlow) {
         this.triggerSlowRefresh(cfg, gen);
       }
     };
     // After an attempt that never connected, try only the core poll until it gets through
     const unreachable = this.backoff.isUnreachable();
-    if (!unreachable) triggerBackground();
+    if (!unreachable) triggerBackground(pollStartMs);
 
     const coreCtrl = new AbortController();
     this.coreAbort = coreCtrl;
@@ -1687,7 +2128,7 @@ export class MacCollector implements NodeCollector {
         return this.lastSnapshot;
       }
 
-      if (unreachable) triggerBackground();
+      if (unreachable) triggerBackground(Date.now());
 
       const sections = splitSections(coreRes.stdout);
       const unavailable: UnavailableMetric[] = [
@@ -2026,6 +2467,10 @@ export class MacCollector implements NodeCollector {
         };
         return this.lastSnapshot;
       }
+
+      // Stop persistent mactop stream on offline transition without poisoning
+      // crash/missing-binary backoff so recovery can resume cleanly.
+      this.stopMactopStream();
 
       this.backoff.recordFailure(
         failedAt,

@@ -381,10 +381,10 @@ echo "$df_rc"
 const LINUX_NETWORK_STORAGE_SCRIPT = `
 echo "===DF_NET==="
 if command -v timeout >/dev/null 2>&1; then
-  timeout 5 df -kP -T -t nfs -t nfs4 -t cifs -t smbfs -t fuse.sshfs -t webdav -t davfs -t glusterfs -t ceph 2>/dev/null
+  timeout 5 df -kP -T -t nfs -t nfs3 -t nfs4 -t cifs -t smb -t smb2 -t smb3 -t smbfs -t afpfs -t fuse.sshfs -t sshfs -t webdav -t davfs -t fuse.davfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t fuse.rclone -t rclone 2>/dev/null
   df_rc=$?
 else
-  df -kP -T -t nfs -t nfs4 -t cifs -t smbfs -t fuse.sshfs -t webdav -t davfs -t glusterfs -t ceph 2>/dev/null
+  df -kP -T -t nfs -t nfs3 -t nfs4 -t cifs -t smb -t smb2 -t smb3 -t smbfs -t afpfs -t fuse.sshfs -t sshfs -t webdav -t davfs -t fuse.davfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t fuse.rclone -t rclone 2>/dev/null
   df_rc=$?
 fi
 echo "===DF_NET_RC==="

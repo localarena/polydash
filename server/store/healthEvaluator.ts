@@ -121,6 +121,13 @@ export class HealthEvaluator {
         node.error === "Initializing...")
     ) {
       this.lastObsKey.delete(node.id);
+      this.lastDiskSeq.delete(node.id);
+      const prefix = `${node.id}:`;
+      for (const key of Array.from(this.missingDiskStreak.keys())) {
+        if (key.startsWith(prefix)) {
+          this.missingDiskStreak.delete(key);
+        }
+      }
       this.lastAlerts.set(node.id, []);
       return [];
     }
@@ -559,9 +566,10 @@ export class HealthEvaluator {
         }
       } else {
         // Confirmed healthy local inventory (`localStatus === "ok"`):
-        // advance disk hysteresis ONLY when `localSeq` strictly advances!
+        // advance disk hysteresis ONLY when `localSeq` changes (hold on `<= 0` or unchanged `=== prevSeq`;
+        // treat `localSeq < prevSeq` as a collector reset so disk evaluation never freezes).
         const prevSeq = this.lastDiskSeq.get(node.id) ?? 0;
-        if (storageObs.localSeq <= 0 || storageObs.localSeq <= prevSeq) {
+        if (storageObs.localSeq <= 0 || storageObs.localSeq === prevSeq) {
           holdAllDiskAlerts();
         } else {
           this.lastDiskSeq.set(node.id, storageObs.localSeq);

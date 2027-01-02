@@ -1602,3 +1602,289 @@ test("DgxCollector & MacCollector storage jobs survive metadata-only updateConfi
     collector.dispose();
   }
 });
+
+test("Audit regressions: Bonjour _ hostnames, single-call macOS df probe, Linux smb3/FUSE -t flags, localSeq reset & poolLabel defense-in-depth", async (t) => {
+  // 1. Bonjour/DNS-SD `_` hostnames preserved across sanitizeMountDevice, classifyMount, and cross-node grouping
+  assert.equal(
+    sanitizeMountDevice("//alice:s3cr3t@nas-1._smb._tcp.local/Models"),
+    "//nas-1._smb._tcp.local/Models",
+  );
+  assert.equal(
+    sanitizeMountDevice("alice@nas-1._nfs._tcp.local:/export/models"),
+    "nas-1._nfs._tcp.local:/export/models",
+  );
+  const bonjourClass = classifyMount(
+    "//alice:s3cr3t@nas-1._smb._tcp.local/Models",
+    "smbfs",
+  );
+  assert.equal(bonjourClass.scope, "network");
+  assert.equal(bonjourClass.sanitizedDevice, "//nas-1._smb._tcp.local/Models");
+  assert.equal(bonjourClass.poolLabel, "smb://nas-1._smb._tcp.local/Models");
+  assert.ok(
+    bonjourClass.poolLabel &&
+      !bonjourClass.poolLabel.includes("s3cr3t") &&
+      !bonjourClass.poolLabel.includes("alice"),
+  );
+
+  const now = 1_750_000_000_000;
+  const n1 = makeNodeSnapshot({
+    id: "studio-1",
+    name: "Studio 1",
+    platform: "apple-silicon",
+    observedAt: now,
+    storage: [
+      {
+        mount: "/Volumes/Models",
+        device: "//alice:s3cr3t@nas-1._smb._tcp.local/Models",
+        fsType: "smbfs",
+        totalBytes: 20 * TiB,
+        usedBytes: 5 * TiB,
+        availBytes: 15 * TiB,
+        usedPct: 25,
+        scope: "network",
+        poolLabel: "smb://alice:s3cr3t@nas-1._smb._tcp.local/Models/Users/alice/leak",
+      },
+    ],
+  });
+  const n2 = makeNodeSnapshot({
+    id: "studio-2",
+    name: "Studio 2",
+    platform: "apple-silicon",
+    observedAt: now,
+    storage: [
+      {
+        mount: "/Volumes/Models",
+        device: "//bob:otherPass@nas-1._smb._tcp.local/Models",
+        fsType: "smbfs",
+        totalBytes: 20 * TiB,
+        usedBytes: 5 * TiB,
+        availBytes: 15 * TiB,
+        usedPct: 25,
+        scope: "network",
+        poolLabel: "smb://bob:otherPass@nas-1._smb._tcp.local/Models",
+      },
+    ],
+  });
+  const bonjourOverview = buildStorageOverview(
+    makeClusterSnapshot([n1, n2], now),
+    { nowMs: now },
+  );
+  assert.equal(bonjourOverview.networkShares.length, 1, "Same Bonjour SMB share on 2 nodes must group together");
+  assert.equal(bonjourOverview.networkShares[0].nodeCount, 2);
+  assert.equal(bonjourOverview.networkShares[0].aggregateBytes?.totalBytes, 20 * TiB);
+  const overviewJson = JSON.stringify(bonjourOverview);
+  assert.equal(overviewJson.includes("s3cr3t"), false, "Dirty pre-populated poolLabel must never leak credentials");
+  assert.equal(overviewJson.includes("/Users/alice"), false, "Dirty pre-populated poolLabel must never leak /Users/<name>");
+
+  // 2. macOS local & network storage scripts probe -kPY on `/` once and run `df` once (no `|| df -kP` double-hang/schema-mix)
+  const macScripts: Record<string, string> = {};
+  const macProbe = new EngineProbe();
+  t.mock.method(macProbe, "probeNodeEngines", async () => []);
+  const macCol = new MacCollector(
+    {
+      id: "mac-script-check",
+      name: "Mac Script Check",
+      platform: "apple-silicon",
+      host: "192.0.2.21",
+      connection: "ssh",
+      enabled: true,
+      order: 0,
+    },
+    macProbe,
+    async (script, _timeoutMs, kind) => {
+      macScripts[kind] = script;
+      if (kind === "storage-local") {
+        return {
+          stdout: [
+            "===MOUNT===",
+            "//nas-1._smb._tcp.local/Models on /Volumes/Models (smbfs, nodev)",
+            "===DF_LOCAL===",
+            "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+            "/dev/disk3s5 apfs 1000000 200000 800000 20% /System/Volumes/Data",
+            "===DF_LOCAL_RC===",
+            "0",
+          ].join("\n"),
+          stderr: "",
+          durationMs: 5,
+        };
+      }
+      return { stdout: "", stderr: "", durationMs: 5 };
+    },
+  );
+  await macCol.poll();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  macCol.dispose();
+  assert.ok(macScripts["storage-local"]?.includes("if df -kPY / >/dev/null 2>&1; then"));
+  assert.equal(macScripts["storage-local"]?.includes("|| df -l -kP"), false);
+  assert.ok(macScripts["storage-network"]?.includes("if df -kPY / >/dev/null 2>&1; then"));
+  assert.equal(macScripts["storage-network"]?.includes("|| timeout 5 df -kP"), false);
+  assert.equal(macScripts["storage-network"]?.includes("|| df -kP"), false);
+
+  // 3. Linux network storage script includes smb3 and FUSE network fs types
+  const dgxScripts: Record<string, string> = {};
+  const dgxProbe = new EngineProbe();
+  t.mock.method(dgxProbe, "probeNodeEngines", async () => []);
+  const dgxCol = new DgxCollector(
+    {
+      id: "dgx-script-check",
+      name: "DGX Script Check",
+      platform: "dgx-spark",
+      host: "192.0.2.11",
+      connection: "ssh",
+      enabled: true,
+      order: 0,
+    },
+    dgxProbe,
+    async (script, _timeoutMs, kind) => {
+      dgxScripts[kind] = script;
+      if (kind === "storage-local") {
+        return {
+          stdout: [
+            "===MOUNTINFO===",
+            "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+            "99 26 0:54 / /mnt/smb3 rw - smb3 //192.0.2.50/models rw",
+            "===DF_LOCAL===",
+            "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+            "/dev/nvme0n1p2 ext4 1000000 200000 800000 20% /",
+            "===DF_LOCAL_RC===",
+            "0",
+          ].join("\n"),
+          stderr: "",
+          durationMs: 5,
+        };
+      }
+      return { stdout: "", stderr: "", durationMs: 5 };
+    },
+  );
+  await dgxCol.poll();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  dgxCol.dispose();
+  for (const requiredType of [
+    "-t smb3",
+    "-t fuse.davfs",
+    "-t fuse.glusterfs",
+    "-t fuse.ceph",
+    "-t fuse.rclone",
+  ]) {
+    assert.ok(
+      dgxScripts["storage-network"]?.includes(requiredType),
+      `LINUX_NETWORK_STORAGE_SCRIPT must include ${requiredType}`,
+    );
+  }
+
+  // 4. HealthEvaluator clears lastDiskSeq on initializing AND handles localSeq < prevSeq reset without freezing
+  const evaluator = new HealthEvaluator();
+  const rootFsId = makeOpaqueFsId("linux:259:2");
+  const fullVol: StorageVolume = {
+    mount: "/",
+    device: "/dev/nvme0n1p2",
+    fsType: "ext4",
+    totalBytes: 1000 * GiB,
+    usedBytes: 950 * GiB,
+    availBytes: 50 * GiB,
+    usedPct: 95,
+    scope: "local",
+    fsId: rootFsId,
+  };
+  const okVol: StorageVolume = {
+    ...fullVol,
+    usedBytes: 400 * GiB,
+    availBytes: 600 * GiB,
+    usedPct: 40,
+  };
+
+  // Reach localSeq=10 with healthy disk
+  evaluator.evaluate(
+    makeNodeSnapshot({
+      sampleSeq: 10,
+      storage: [okVol],
+      storageObservation: {
+        localObservedAt: 10_000,
+        localSeq: 10,
+        localStatus: "ok",
+        networkObservedAt: 10_000,
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+    10,
+  );
+  // Target swap emits initializing=true
+  evaluator.evaluate(
+    makeNodeSnapshot({
+      status: "offline",
+      initializing: true,
+      lastSeenTs: null,
+      error: "Initializing...",
+      storage: [],
+      storageObservation: {
+        localObservedAt: null,
+        localSeq: 0,
+        localStatus: "unavailable",
+        networkObservedAt: null,
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+    0,
+  );
+  // New target starts at localSeq=1 with 95% full disk -> MUST alert immediately (not frozen waiting for > 10!)
+  const afterInitAlerts = evaluator.evaluate(
+    makeNodeSnapshot({
+      sampleSeq: 1,
+      storage: [fullVol],
+      storageObservation: {
+        localObservedAt: 20_000,
+        localSeq: 1,
+        localStatus: "ok",
+        networkObservedAt: 20_000,
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+    1,
+  );
+  assert.ok(
+    afterInitAlerts.some((a) => a.id === "spark-1:disk-full"),
+    "Initializing reset must clear lastDiskSeq so localSeq=1 triggers disk-full immediately",
+  );
+
+  // Even WITHOUT an initializing frame, localSeq reset (10 -> 1) must not freeze evaluation
+  const evalNoInit = new HealthEvaluator();
+  evalNoInit.evaluate(
+    makeNodeSnapshot({
+      sampleSeq: 10,
+      storage: [okVol],
+      storageObservation: {
+        localObservedAt: 10_000,
+        localSeq: 10,
+        localStatus: "ok",
+        networkObservedAt: 10_000,
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+    10,
+  );
+  const afterResetAlerts = evalNoInit.evaluate(
+    makeNodeSnapshot({
+      sampleSeq: 11,
+      storage: [fullVol],
+      storageObservation: {
+        localObservedAt: 20_000,
+        localSeq: 1,
+        localStatus: "ok",
+        networkObservedAt: 20_000,
+        networkSeq: 0,
+        networkStatus: "none",
+      },
+    }),
+    11,
+  );
+  assert.ok(
+    afterResetAlerts.some((a) => a.id === "spark-1:disk-full"),
+    "localSeq < prevSeq reset must advance evaluation instead of freezing disk alerts",
+  );
+});

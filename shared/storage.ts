@@ -55,9 +55,9 @@ const CREDENTIAL_PARAM_RE =
   /(?:^|[?,;&\s])(?:pass(?:word)?|pwd|secret|token|auth|api[_-]?key|user(?:name)?)=/i;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 const SAFE_HOST_PORT_PATH_RE =
-  /^(?:(?:\[[0-9A-Fa-f:]+\])|(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?))(?::\d{1,5})?(?:\/[^\s?#]*)?$/;
+  /^(?:(?:\[[0-9A-Fa-f:]+\])|(?:[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?))(?::\d{1,5})?(?:\/[^\s?#]*)?$/;
 const SAFE_SCP_HOST_PATH_RE =
-  /^((?:\[[0-9A-Fa-f:]+\])|(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?))(?::(\d{1,5}))?:(\/[^\s?#]*)?$/;
+  /^((?:\[[0-9A-Fa-f:]+\])|(?:[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?))(?::(\d{1,5}))?:(\/[^\s?#]*)?$/;
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -588,10 +588,7 @@ function sanitizeVolumeForOverview(vol: StorageVolume): StorageVolume {
     mount: safeMount,
     device: classified.sanitizedDevice,
     scope,
-    poolLabel:
-      scope === "network"
-        ? (vol.poolLabel ?? classified.poolLabel)
-        : null,
+    poolLabel: scope === "network" ? classified.poolLabel : null,
   };
 }
 

@@ -177,8 +177,13 @@ const MAC_LOCAL_STORAGE_SCRIPT = `
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 echo "===MOUNT==="
 mount 2>/dev/null || true
+if df -kPY / >/dev/null 2>&1; then
+  df_flags="-kPY"
+else
+  df_flags="-kP"
+fi
 echo "===DF_LOCAL==="
-df -l -kPY 2>/dev/null || df -l -kP 2>/dev/null
+df -l $df_flags 2>/dev/null
 df_rc=$?
 echo "===DF_LOCAL_RC==="
 echo "$df_rc"
@@ -190,18 +195,23 @@ echo "$df_rc"
  */
 const MAC_NETWORK_STORAGE_SCRIPT = `
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+if df -kPY / >/dev/null 2>&1; then
+  df_flags="-kPY"
+else
+  df_flags="-kP"
+fi
 echo "===DF_NET==="
 if command -v timeout >/dev/null 2>&1; then
-  timeout 5 df -kPY -T smbfs,nfs,afpfs,webdav 2>/dev/null || timeout 5 df -kP -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  timeout 5 df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
   df_rc=$?
 elif command -v gtimeout >/dev/null 2>&1; then
-  gtimeout 5 df -kPY -T smbfs,nfs,afpfs,webdav 2>/dev/null || gtimeout 5 df -kP -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  gtimeout 5 df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
   df_rc=$?
 elif command -v perl >/dev/null 2>&1; then
-  perl -e 'alarm 5; exec @ARGV' df -kPY -T smbfs,nfs,afpfs,webdav 2>/dev/null || perl -e 'alarm 5; exec @ARGV' df -kP -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  perl -e 'alarm 5; exec @ARGV' df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
   df_rc=$?
 else
-  df -kPY -T smbfs,nfs,afpfs,webdav 2>/dev/null || df -kP -T smbfs,nfs,afpfs,webdav 2>/dev/null
+  df $df_flags -T smbfs,nfs,afpfs,webdav 2>/dev/null
   df_rc=$?
 fi
 echo "===DF_NET_RC==="

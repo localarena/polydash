@@ -1797,10 +1797,7 @@ export class ClusterManager {
             mount: redactMountForDisplay(vol.mount),
             device: classified.sanitizedDevice,
             scope,
-            poolLabel:
-              scope === "network"
-                ? (vol.poolLabel ?? classified.poolLabel)
-                : null,
+            poolLabel: scope === "network" ? classified.poolLabel : null,
           };
         });
       }

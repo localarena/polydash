@@ -537,6 +537,26 @@ test("Meross LAN collector builds valid MD5 signature, parses Electricity & Elec
   });
   assert.equal(snapAggErr.status, "offline");
   assert.equal(snapAggErr.error, "fetch failed (ECONNREFUSED)");
+
+  // 9. Cyclic or deeply nested cause chains terminate cleanly under traversal budget
+  const snapDeepCycleErr = await pollPowerMeter(meter, {
+    fetchImpl: async () => {
+      const deepLeaf = Object.assign(new Error("too deep"), {
+        code: "ETIMEDOUT",
+      });
+      let chain: Error = deepLeaf;
+      for (let i = 0; i < 20; i += 1) {
+        chain = new Error(`layer-${i}`, { cause: chain });
+      }
+      const cyclic: { cause?: unknown } = {};
+      cyclic.cause = cyclic;
+      const agg = new AggregateError([cyclic, chain], "bounded walk");
+      throw new TypeError("fetch failed", { cause: agg });
+    },
+    retryDelayMs: 0,
+  });
+  assert.equal(snapDeepCycleErr.status, "offline");
+  assert.equal(snapDeepCycleErr.error, "fetch failed");
 });
 
 test("Shelly Gen2, Tasmota, Home Assistant, and HTTP-JSON collectors parse readings and enforce security checks", async () => {

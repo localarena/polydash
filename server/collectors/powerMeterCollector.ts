@@ -62,11 +62,13 @@ function buildOrigin(meter: PowerMeterConfig): string {
     : `${scheme}://${urlHost}:${port}`;
 }
 
+const MAX_ERROR_CAUSE_NODES = 16;
+
 function extractErrorCauseCode(err: unknown): string | null {
   if (!err || typeof err !== "object") return null;
   const seen = new Set<unknown>();
   const queue: unknown[] = [(err as { cause?: unknown }).cause];
-  while (queue.length > 0) {
+  while (queue.length > 0 && seen.size < MAX_ERROR_CAUSE_NODES) {
     const cur = queue.shift();
     if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
     seen.add(cur);

@@ -232,23 +232,19 @@ export class HealthEvaluator {
         checkRule("gpu-thermal", null, 6);
       }
 
-      // GPU throttling check (ignore idle/app-clock bits and idle P8 sw_power_cap)
+      // GPU throttling check (ignore idle/app-clock bits and normal GPU Boost sw_power_cap)
       if (!node.gpu || !Array.isArray(node.gpu.throttleReasons)) {
         holdUnknown("gpu-throttle");
       } else {
-        const gpuUtil = isFiniteNum(node.gpu.utilPct) ? node.gpu.utilPct : 0;
-        const isGpuActive = gpuUtil >= 20 || node.gpu.pstate === "P0";
         const activeThrottle = node.gpu.throttleReasons.filter((r) => {
           if (typeof r !== "string") return false;
           const low = r.toLowerCase();
           if (
             low.includes("idle") ||
             low.includes("applications_clocks") ||
+            low.includes("sw_power_cap") ||
             low.includes("none")
           ) {
-            return false;
-          }
-          if (low.includes("sw_power_cap") && !isGpuActive) {
             return false;
           }
           return true;

@@ -668,18 +668,17 @@ export class ClusterManager {
       }
     }
 
-    let unlockedOnSync = false;
     if (this.bootstrapped) {
       const newlyUnlocked = this.achievementStore.observeConfiguredNodeCount(
         allConfigNodes.length,
       );
       if (newlyUnlocked.length > 0) {
         this.emitAchievementUnlockActivity(newlyUnlocked);
-        unlockedOnSync = true;
       }
     }
     this.syncPowerMeters();
-    if (unlockedOnSync && this.lastSnapshot !== null) {
+    // Reads show the saved config at once; clients and fleet history keep the broadcast cadence
+    if (this.lastSnapshot !== null) {
       this.safePublishSnapshot(false);
     }
   }
@@ -722,7 +721,6 @@ export class ClusterManager {
     const allMeterIds = new Set(allMeters.map((m) => m.id));
     const desiredMeters = allMeters.filter((m) => m.enabled);
     const desiredIds = new Set(desiredMeters.map((m) => m.id));
-    let metersChanged = false;
 
     // Handle completely deleted meters (including meters that were disabled before deletion)
     for (const prevId of Array.from(this.lastKnownMeterConfigs.keys())) {
@@ -743,7 +741,6 @@ export class ClusterManager {
 
     for (const [id, entry] of Array.from(this.meterSchedulers.entries())) {
       if (!desiredIds.has(id)) {
-        metersChanged = true;
         this.meterSchedulers.delete(id);
         this.powerMeterHealth.clearMeter(id);
         this.energyStore.resetMeterBaseline(id);
@@ -766,7 +763,6 @@ export class ClusterManager {
       const existing = this.meterSchedulers.get(meter.id);
       if (existing) {
         if (meterTargetChanged(existing.config, meter)) {
-          metersChanged = true;
           if (existing.timer) {
             clearTimeout(existing.timer);
             existing.timer = null;
@@ -782,7 +778,6 @@ export class ClusterManager {
             void this.runMeterLoop(recreated);
           }
         } else if (JSON.stringify(existing.config) !== JSON.stringify(meter)) {
-          metersChanged = true;
           existing.config = structuredClone(meter);
           const { publicName, safeName } = computeMeterDisplayNames(meter);
           const { safeName: _prevSafeName, ...restSnap } = existing.lastSnapshot;
@@ -794,7 +789,6 @@ export class ClusterManager {
           };
         }
       } else {
-        metersChanged = true;
         const created = this.registerMeterScheduler(meter);
         if (this.running) {
           void this.runMeterLoop(created);
@@ -806,10 +800,6 @@ export class ClusterManager {
       allMeters,
       this.configStore.getNodes(),
     );
-
-    if (metersChanged && this.lastSnapshot !== null) {
-      this.safePublishSnapshot(false);
-    }
   }
 
   private registerMeterScheduler(meter: PowerMeterConfig): MeterSchedulerEntry {

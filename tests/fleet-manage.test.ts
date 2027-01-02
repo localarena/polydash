@@ -6,7 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { EngineSnapshot, NodeConfig } from '../shared/types.ts';
+import type { EngineSnapshot, NodeConfig, NodeSnapshot } from '../shared/types.ts';
 import {
   ConfigPersistenceError,
   ConfigStore,
@@ -670,6 +670,105 @@ test('ConfigStore + ClusterManager deleting a node removes it from config/snapsh
     assert.equal(finalSummary.archivedCachedTokens, 3_000);
     assert.equal(finalSummary.outputTokens, 6_000);
     assert.equal(finalSummary.promptTokens, 17_000);
+  } finally {
+    await manager.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('every node edit shows in the snapshot at once and records no telemetry twice', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polydash-instant-edits-'));
+  const configStore = new ConfigStore({ filePath: path.join(tmpDir, 'nodes.json') });
+  for (const id of ['spark-1', 'spark-2', 'spark-3']) {
+    configStore.addNode(
+      makeNodeConfig({ id, platform: 'dgx-spark', host: `192.0.2.1${id.at(-1)}`, order: Number(id.at(-1)) }),
+    );
+  }
+  const manager = new ClusterManager(configStore);
+  const internal = manager as unknown as {
+    schedulers: Map<string, { collector: { lastSnapshot: NodeSnapshot } }>;
+    historyStore: HistoryStore;
+    safePublishSnapshot(broadcastToClients: boolean): void;
+  };
+  // Never started, so nothing is polled: samples are written into the real collectors
+  const sample = (seq: number, observedAt: number) => {
+    for (const [id, { collector }] of internal.schedulers) {
+      const engine = makeEngine({
+        id: `${id}:mlx-serve:8080`,
+        nodeId: id,
+        outputTokensTotal: 1_000 * seq,
+      });
+      collector.lastSnapshot = {
+        ...collector.lastSnapshot,
+        status: 'online',
+        initializing: false,
+        error: null,
+        observedAt,
+        lastSeenTs: observedAt,
+        sampleSeq: seq,
+        engines: [engine],
+      };
+    }
+  };
+  const recorded = () => {
+    const { summary, activity, achievementsSummary } = manager.getLastSnapshot();
+    return {
+      nodePoints: manager.getNodeHistory('spark-1', '2h').length,
+      fleetPoints: internal.historyStore.getFleetHistory().length,
+      outputTokens: summary.totalOutputTokens,
+      problems: activity.filter((event) => event.severity !== 'info').length,
+      nodeEvents: activity.filter((event) => event.nodeId !== null).length,
+      badges: achievementsSummary?.unlockedCount,
+    };
+  };
+  const ids = () => manager.getLastSnapshot().nodes.map((node) => node.id);
+  let broadcasts = 0;
+
+  try {
+    const now = Date.now();
+    sample(1, now - 2_500);
+    internal.safePublishSnapshot(true);
+    sample(2, now);
+    internal.safePublishSnapshot(true);
+    manager.onSnapshot(() => {
+      broadcasts += 1;
+    });
+    const before = recorded();
+
+    for (let i = 0; i < 20; i++) {
+      configStore.updateNode('spark-1', { name: `Renamed ${i}` });
+      manager.syncCollectors();
+      assert.equal(manager.getLastSnapshot().nodes[0].name, `Renamed ${i}`);
+    }
+    configStore.reorderNodes(['spark-3', 'spark-1', 'spark-2']);
+    manager.syncCollectors();
+    assert.deepEqual(ids(), ['spark-3', 'spark-1', 'spark-2']);
+    assert.deepEqual(recorded(), before);
+
+    configStore.updateNode('spark-2', { enabled: false });
+    manager.syncCollectors();
+    assert.deepEqual(ids(), ['spark-3', 'spark-1']);
+    assert.equal(manager.getLastSnapshot().summary.nodesDisabled, 1);
+
+    configStore.updateNode('spark-2', { enabled: true });
+    configStore.addNode(
+      makeNodeConfig({ id: 'spark-4', platform: 'dgx-spark', host: '192.0.2.14', order: 9 }),
+    );
+    manager.syncCollectors();
+    const { nodes, alerts } = manager.getLastSnapshot();
+    assert.deepEqual(nodes.map((node) => node.id), ['spark-3', 'spark-1', 'spark-2', 'spark-4']);
+    for (const node of nodes.slice(2)) {
+      assert.equal(node.initializing, true, 'a node awaiting its first poll is not offline');
+      assert.equal(node.stale, false);
+    }
+    assert.deepEqual(alerts, []);
+    // The fourth node may unlock a fleet-size badge; nothing else may move
+    assert.deepEqual({ ...recorded(), badges: before.badges }, before);
+
+    configStore.removeNode('spark-3');
+    manager.syncCollectors();
+    assert.deepEqual(ids(), ['spark-1', 'spark-2', 'spark-4']);
+    assert.equal(broadcasts, 0, 'other tabs keep the regular broadcast cadence');
   } finally {
     await manager.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });

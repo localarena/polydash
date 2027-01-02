@@ -163,6 +163,7 @@ const MAX_CONCURRENT_PER_HOST = 3; // Per-host probe concurrency cap (H8)
 const MAX_CONCURRENT_GLOBAL = 8; // Global probe concurrency cap (H8)
 const NODE_DISCOVERY_DEADLINE_MS = 6_000; // Per-node overall discovery deadline (H8)
 const DIRECT_BREAKER_THRESHOLD = 3;
+const DIRECT_REFUSAL_MAX_MS = 500; // A refusal slower than this costs time, so it counts as a failure
 const DIRECT_BREAKER_COOLDOWN_MS = 60_000; // Half-open retry after 60s (M6)
 const PROBE_STATE_TTL_MS = 30 * 60 * 1000; // 30m TTL eviction (M11)
 const KAILLM_CONTAINER_GRACE_MS = 90_000; // Bounded grace window for transient slow-poll Docker omission
@@ -3132,110 +3133,158 @@ export class EngineProbe {
       !isBreakerOpen &&
       (breaker.openUntil === 0 || isHalfOpenReady);
 
-    if (canDirectNonLoopback || canDirectHttpOnlyLoopback) {
-      if (isHalfOpenReady) {
-        breaker.halfOpenInFlight = true;
-        this.directBreaker.set(key, breaker);
+    const recordDirectFailure = () => {
+      const ts = Date.now();
+      const live = this.directBreaker.get(key) ?? breaker;
+      live.failures += 1;
+      live.halfOpenInFlight = false;
+      live.lastTouchedAt = ts;
+      if (isHalfOpenReady || live.failures >= DIRECT_BREAKER_THRESHOLD) {
+        live.openUntil = ts + DIRECT_BREAKER_COOLDOWN_MS;
       }
-      try {
-        const directTimeoutMs = isLocalNode
-          ? Math.min(800, reqTimeoutMs)
-          : reqTimeoutMs;
-        // Security: generic EngineProbe requests never read NodeConfig.apiKey.
-        // Only explicit per-port headers passed by HttpInferenceCollector for
-        // `connection: "http"` nodes are forwarded to their exact origin port.
-        const directHeaders = isHttpOnlyNode
-          ? options?.directHeadersByPort?.get(target.port)
-          : undefined;
-        const res = await httpGet(
-          normalizedDirectHost,
-          target.port,
-          urlPath,
-          directTimeoutMs,
-          directHeaders,
-          options?.signal,
-        );
-        if (res) {
-          breaker.failures = 0;
-          breaker.openUntil = 0;
-          breaker.halfOpenInFlight = false;
-          breaker.lastTouchedAt = Date.now();
+      this.directBreaker.set(key, live);
+      halfOpenOwned = false;
+    };
+
+    const resetDirectBreaker = () => {
+      const ts = Date.now();
+      const live = this.directBreaker.get(key) ?? breaker;
+      live.failures = 0;
+      live.openUntil = 0;
+      live.halfOpenInFlight = false;
+      live.lastTouchedAt = ts;
+      this.directBreaker.set(key, live);
+      halfOpenOwned = false;
+    };
+
+    let halfOpenOwned = false;
+    let refused = false;
+
+    try {
+      if (canDirectNonLoopback || canDirectHttpOnlyLoopback) {
+        if (isHalfOpenReady) {
+          breaker.halfOpenInFlight = true;
           this.directBreaker.set(key, breaker);
-          return {
-            res,
-            via: "direct",
-            directHostProbed: normalizedDirectHost,
-          };
+          halfOpenOwned = true;
         }
-        breaker.failures += 1;
-        breaker.halfOpenInFlight = false;
-        breaker.lastTouchedAt = Date.now();
-        if (isHalfOpenReady || breaker.failures >= DIRECT_BREAKER_THRESHOLD) {
-          breaker.openUntil = Date.now() + DIRECT_BREAKER_COOLDOWN_MS;
-        }
-        this.directBreaker.set(key, breaker);
-      } catch {
-        breaker.failures += 1;
-        breaker.halfOpenInFlight = false;
-        breaker.lastTouchedAt = Date.now();
-        if (isHalfOpenReady || breaker.failures >= DIRECT_BREAKER_THRESHOLD) {
-          breaker.openUntil = Date.now() + DIRECT_BREAKER_COOLDOWN_MS;
-        }
-        this.directBreaker.set(key, breaker);
-      }
-    }
-
-    // Security: HTTP-only nodes MUST NEVER fall back to SSH.
-    if (isHttpOnlyNode) {
-      return { res: null, via: "direct", directHostProbed: null };
-    }
-
-    if (isLocalNode) {
-      const remLoopback = deadlineMs - Date.now();
-      if (remLoopback < 300) {
-        return { res: null, via: "direct", directHostProbed: null };
-      }
-      let probedHost = preferredLoopback;
-      let res = await httpGet(
-        preferredLoopback,
-        target.port,
-        urlPath,
-        Math.min(1800, remLoopback),
-        undefined,
-        options?.signal,
-      );
-      if (!res && preferredLoopback === "::1") {
-        // Dual-stack wildcard `::` may listen on IPv4 loopback when IPv6 fails
-        const remAfter = deadlineMs - Date.now();
-        if (!target.loopbackOnly && remAfter >= 300) {
-          probedHost = "127.0.0.1";
-          res = await httpGet(
-            "127.0.0.1",
+        try {
+          const directTimeoutMs = isLocalNode
+            ? Math.min(800, reqTimeoutMs)
+            : reqTimeoutMs;
+          // Security: generic EngineProbe requests never read NodeConfig.apiKey.
+          // Only explicit per-port headers passed by HttpInferenceCollector for
+          // `connection: "http"` nodes are forwarded to their exact origin port.
+          const directHeaders = isHttpOnlyNode
+            ? options?.directHeadersByPort?.get(target.port)
+            : undefined;
+          const res = await httpGet(
+            normalizedDirectHost,
             target.port,
             urlPath,
-            Math.min(1200, remAfter),
-            undefined,
+            directTimeoutMs,
+            directHeaders,
             options?.signal,
+            () => {
+              refused = Date.now() - now <= DIRECT_REFUSAL_MAX_MS;
+            },
           );
+          if (res) {
+            resetDirectBreaker();
+            return {
+              res,
+              via: "direct",
+              directHostProbed: normalizedDirectHost,
+            };
+          }
+          if (!refused) {
+            recordDirectFailure();
+          }
+          // When `refused && halfOpenOwned`, keep `halfOpenInFlight` held until
+          // fallback finishes so concurrent probes cannot bypass the half-open gate
+          // before we know whether only the direct path is blocked.
+        } catch {
+          recordDirectFailure();
         }
       }
-      return {
-        res,
-        via: "direct",
-        directHostProbed: res ? probedHost : null,
-      };
-    }
 
-    // Fallback to SSH curl (strictly validating host/user/port before SSH invocation — C1)
-    const sshRemainingMs = deadlineMs - Date.now();
-    if (sshRemainingMs < 500 || safeNormalizeHost(node.host) === null) {
-      return { res: null, via: "ssh-tunnel", directHostProbed: null };
+      // Security: HTTP-only nodes MUST NEVER fall back to SSH.
+      if (isHttpOnlyNode) {
+        if (refused && halfOpenOwned) resetDirectBreaker();
+        return { res: null, via: "direct", directHostProbed: null };
+      }
+
+      if (isLocalNode) {
+        const remLoopback = deadlineMs - Date.now();
+        if (remLoopback < 300) {
+          if (refused && halfOpenOwned) resetDirectBreaker();
+          return { res: null, via: "direct", directHostProbed: null };
+        }
+        let probedHost = preferredLoopback;
+        let res = await httpGet(
+          preferredLoopback,
+          target.port,
+          urlPath,
+          Math.min(1800, remLoopback),
+          undefined,
+          options?.signal,
+        );
+        if (!res && preferredLoopback === "::1") {
+          // Dual-stack wildcard `::` may listen on IPv4 loopback when IPv6 fails
+          const remAfter = deadlineMs - Date.now();
+          if (!target.loopbackOnly && remAfter >= 300) {
+            probedHost = "127.0.0.1";
+            res = await httpGet(
+              "127.0.0.1",
+              target.port,
+              urlPath,
+              Math.min(1200, remAfter),
+              undefined,
+              options?.signal,
+            );
+          }
+        }
+        if (refused) {
+          if (res) {
+            // The engine answers on loopback while refusing the LAN address: pause direct LAN probes
+            recordDirectFailure();
+          } else if (halfOpenOwned) {
+            // Nothing is listening but asking is cheap again, so stop skipping direct requests
+            resetDirectBreaker();
+          }
+        }
+        return {
+          res,
+          via: "direct",
+          directHostProbed: res ? probedHost : null,
+        };
+      }
+
+      // Fallback to SSH curl (strictly validating host/user/port before SSH invocation — C1)
+      const sshRemainingMs = deadlineMs - Date.now();
+      if (sshRemainingMs < 500 || safeNormalizeHost(node.host) === null) {
+        if (refused && halfOpenOwned) resetDirectBreaker();
+        return { res: null, via: "ssh-tunnel", directHostProbed: null };
+      }
+      const sshTimeoutSec = Math.max(1, Math.min(2, Math.floor(sshRemainingMs / 1000)));
+      const res = await sshHttpGet(node, target.port, urlPath, sshTimeoutSec, {
+        probeHost: preferredLoopback,
+      });
+      if (refused) {
+        if (res) {
+          // The engine is up and only the direct path is blocked: stop trying it every poll
+          recordDirectFailure();
+        } else if (halfOpenOwned) {
+          // Nothing is listening but asking is cheap again, so stop skipping direct requests
+          resetDirectBreaker();
+        }
+      }
+      return { res, via: "ssh-tunnel", directHostProbed: null };
+    } finally {
+      if (halfOpenOwned) {
+        const live = this.directBreaker.get(key);
+        if (live) live.halfOpenInFlight = false;
+      }
     }
-    const sshTimeoutSec = Math.max(1, Math.min(2, Math.floor(sshRemainingMs / 1000)));
-    const res = await sshHttpGet(node, target.port, urlPath, sshTimeoutSec, {
-      probeHost: preferredLoopback,
-    });
-    return { res, via: "ssh-tunnel", directHostProbed: null };
   }
 
   private buildUnreachableProcessSnapshot(

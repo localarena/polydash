@@ -1145,6 +1145,7 @@ async function cancelFetchBody(res: Response): Promise<void> {
 async function readBoundedFetchText(
   res: Response,
   maxBytes = MAX_DIRECT_HTTP_BODY_BYTES,
+  onRefused?: () => void,
 ): Promise<string | null> {
   const contentLengthHeader = res.headers.get("content-length");
   if (contentLengthHeader) {
@@ -1176,7 +1177,8 @@ async function readBoundedFetchText(
       }
       chunks.push(value);
     }
-  } catch {
+  } catch (err) {
+    if (isConnectionRefused(err)) onRefused?.();
     await reader.cancel().catch(() => undefined);
     return null;
   }
@@ -1190,10 +1192,49 @@ async function readBoundedFetchText(
   return out;
 }
 
+const REFUSED_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "UND_ERR_SOCKET",
+]);
+
+/**
+ * Inspect `fetch` and body-read errors for connection refusals, resets, or
+ * abrupt socket closes (`UND_ERR_SOCKET`), including Node `AggregateError`
+ * wrappers from dual-stack connects.
+ */
+function isConnectionRefused(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  const check = (value: unknown, depth: number): boolean => {
+    if (!value || typeof value !== "object" || depth > 4 || seen.has(value)) {
+      return false;
+    }
+    seen.add(value);
+    const code = "code" in value ? (value as { code?: unknown }).code : null;
+    if (typeof code === "string" && REFUSED_ERROR_CODES.has(code)) {
+      return true;
+    }
+    if (
+      "errors" in value &&
+      Array.isArray((value as { errors?: unknown }).errors) &&
+      (value as { errors: unknown[] }).errors.some((sub) => check(sub, depth + 1))
+    ) {
+      return true;
+    }
+    if ("cause" in value) {
+      return check((value as { cause?: unknown }).cause, depth + 1);
+    }
+    return false;
+  };
+  return check(err, 0);
+}
+
 /**
  * Direct HTTP GET probe with bounded timeout, bounded response size, optional
  * request headers (e.g. Bearer auth; never logged), and `Server` response
  * header capture. Strictly uses `GET` (never `HEAD` or `OPTIONS`).
+ * Failures resolve to `null`; `onRefused` runs first when the port refused,
+ * reset or closed the connection instead of answering.
  */
 export async function directHttpGet(
   host: string,
@@ -1202,6 +1243,7 @@ export async function directHttpGet(
   timeoutMs = 1800,
   headers?: Record<string, string>,
   signal?: AbortSignal,
+  onRefused?: () => void,
 ): Promise<HttpProbeResponse | null> {
   if (
     !Number.isInteger(port) ||
@@ -1268,7 +1310,11 @@ export async function directHttpGet(
         ...(serverHeader ? { server: serverHeader } : {}),
       };
     }
-    const body = await readBoundedFetchText(res, MAX_DIRECT_HTTP_BODY_BYTES);
+    const body = await readBoundedFetchText(
+      res,
+      MAX_DIRECT_HTTP_BODY_BYTES,
+      onRefused,
+    );
     if (body === null) {
       return null;
     }
@@ -1278,7 +1324,8 @@ export async function directHttpGet(
       body,
       ...(serverHeader ? { server: serverHeader } : {}),
     };
-  } catch {
+  } catch (err) {
+    if (isConnectionRefused(err)) onRefused?.();
     return null;
   }
 }

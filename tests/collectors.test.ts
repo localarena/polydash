@@ -7761,27 +7761,53 @@ test('LiteLLM proxy is excluded from auto-discovery, explicit/dual-stack/Docker/
     [],
   );
 
-  // 4. Docker-published :8000 with uniquely matched LiteLLM container -> excluded before any HTTP probe
-  assert.deepEqual(
-    await probe.probeNodeEngines(
-      baseNode,
-      '192.0.2.21',
-      [{ port: 8000, bind: '0.0.0.0', process: 'docker-proxy', pid: 4004 }],
-      [
-        {
-          id: 'c-lite',
-          name: 'litellm-proxy',
-          image: 'ghcr.io/berriai/litellm:main-stable',
-          state: 'running',
-          status: 'Up 2 hours',
-          command: 'litellm --port 4000',
-          ports: '0.0.0.0:8000->4000/tcp',
-        },
-      ],
-      '192.0.2.21',
-    ),
-    [],
-  );
+  // 4. Docker-published :8000 with uniquely matched LiteLLM container (standard image,
+  //    registry:port image, and shell-wrapped exec / python -m commands) -> excluded with 0 HTTP probes
+  for (const dockerCase of [
+    {
+      id: 'c-lite-ghcr',
+      name: 'litellm-proxy',
+      image: 'ghcr.io/berriai/litellm:main-stable',
+      command: 'litellm --port 4000',
+    },
+    {
+      id: 'c-lite-reg-port',
+      name: 'api-gateway',
+      image: 'registry.example:5000/team/litellm:stable',
+      command: '/entrypoint.sh',
+    },
+    {
+      id: 'c-lite-sh-exec',
+      name: 'api-gateway',
+      image: 'python:3.12-slim',
+      command: "sh -c 'exec litellm --port 4000'",
+    },
+    {
+      id: 'c-lite-sh-py',
+      name: 'api-gateway',
+      image: 'python:3.12-slim',
+      command: "sh -c 'python -m litellm --port 4000'",
+    },
+  ]) {
+    assert.deepEqual(
+      await probe.probeNodeEngines(
+        baseNode,
+        '192.0.2.21',
+        [{ port: 8000, bind: '0.0.0.0', process: 'docker-proxy', pid: 4004 }],
+        [
+          {
+            ...dockerCase,
+            state: 'running',
+            status: 'Up 2 hours',
+            ports: '0.0.0.0:8000->4000/tcp',
+          },
+        ],
+        '192.0.2.21',
+      ),
+      [],
+      `${dockerCase.id} must be excluded before probing`,
+    );
+  }
   assert.deepEqual(probedUrls, []);
 
   // 5. P1: Explicit HTTP-only LiteLLM targets on :4000 (including Bearer-authenticated)

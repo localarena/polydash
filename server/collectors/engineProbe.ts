@@ -39,7 +39,14 @@ const IGNORED_PORTS = new Set<number>([
 ]);
 
 function isLiteLlmContainerCommand(command: string): boolean {
-  const trimmed = stripOuterQuotes(command.trim());
+  let trimmed = command.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
   if (!trimmed) return false;
   const tokens: string[] = [];
   const tokenRe = /"([^"]+)"|'([^']+)'|([^\s;|&()]+)/g;
@@ -48,23 +55,40 @@ function isLiteLlmContainerCommand(command: string): boolean {
     tokens.push(m[1] ?? m[2] ?? m[3] ?? "");
   }
   if (tokens.length === 0) return false;
-  for (let i = 0; i + 1 < tokens.length; i++) {
+
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    const lower = tok.toLowerCase();
+    if (lower === "exec" || lower === "env") {
+      idx += 1;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  if (idx >= tokens.length) return false;
+
+  for (let i = idx; i + 1 < tokens.length; i++) {
     const flag = tokens[i].toLowerCase();
     if (flag === "-c" || flag === "-lc") {
       if (isLiteLlmContainerCommand(tokens[i + 1])) return true;
     }
   }
-  const argv0 = tokens[0].toLowerCase();
+  const argv0 = tokens[idx].toLowerCase();
   if (/(?:^|\/)litellm(?:-proxy)?$/.test(argv0)) return true;
   if (/(?:^|\/)python[0-9.]*$/.test(argv0)) {
-    for (let i = 1; i + 1 < tokens.length; i++) {
+    for (let i = idx + 1; i + 1 < tokens.length; i++) {
       if (tokens[i] === "-m" && /^litellm(?:\.|$)/i.test(tokens[i + 1])) {
         return true;
       }
     }
   }
   if (/(?:^|\/)(?:uvicorn|gunicorn)$/.test(argv0)) {
-    for (let i = 1; i < tokens.length; i++) {
+    for (let i = idx + 1; i < tokens.length; i++) {
       if (
         !tokens[i].startsWith("-") &&
         /^litellm(?:\.|:|$)/i.test(tokens[i])
@@ -77,8 +101,12 @@ function isLiteLlmContainerCommand(command: string): boolean {
 }
 
 function isLiteLlmContainer(c: ContainerInfo): boolean {
-  const imageRepo = c.image.toLowerCase().split("@")[0].split(":")[0];
-  if (/(?:^|\/)litellm(?:-proxy|-database)?$/.test(imageRepo)) {
+  const withoutDigest = c.image.trim().toLowerCase().split("@")[0];
+  const lastSlash = withoutDigest.lastIndexOf("/");
+  const lastSegment =
+    lastSlash >= 0 ? withoutDigest.slice(lastSlash + 1) : withoutDigest;
+  const repoName = lastSegment.split(":")[0];
+  if (/^litellm(?:-proxy|-database)?$/.test(repoName)) {
     return true;
   }
   return isLiteLlmContainerCommand(c.command);

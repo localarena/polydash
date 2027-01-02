@@ -547,16 +547,14 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
               luceboxAuthDegraded && luceboxAuthCode !== null
                 ? isLucebox
                   ? `Inference API returned ${luceboxAuthCode} ${luceboxAuthCode === 403 ? 'Forbidden' : 'Unauthorized'} — configure a valid API key for this LuceBox node.`
-                  : `Inference endpoint returned ${luceboxAuthCode} ${luceboxAuthCode === 403 ? 'Forbidden' : 'Unauthorized'} — authentication required (no credentials sent by generic HTTP endpoints).`
+                  : `Inference endpoint returned ${luceboxAuthCode} ${luceboxAuthCode === 403 ? 'Forbidden' : 'Unauthorized'} — configure a valid API key for this HTTP endpoint node.`
                 : (isLucebox || isHttpEndpoint) && node.error
                   ? node.error
                   : undefined
             }
           >
             {luceboxAuthDegraded && luceboxAuthCode !== null
-              ? isLucebox
-                ? `API key ${luceboxAuthCode === 403 ? 'forbidden' : 'required or invalid'} — :${primaryLuceboxEngine?.port ?? 8081} returned ${luceboxAuthCode}`
-                : `Auth required — :${primaryLuceboxEngine?.port ?? 8080} returned ${luceboxAuthCode}`
+              ? `API key ${luceboxAuthCode === 403 ? 'forbidden' : 'required or invalid'} — :${primaryLuceboxEngine?.port ?? (isHttpEndpoint ? 8080 : 8081)} returned ${luceboxAuthCode}`
               : isLucebox || isHttpEndpoint
                 ? fmtConciseError(node.error, 72) ||
                   (luceboxHttpStatus !== null
@@ -654,9 +652,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                 {primaryLuceboxEngine?.model
                   ? fmtShortModelName(primaryLuceboxEngine.model)
                   : luceboxAuthDegraded
-                    ? isLucebox
-                      ? 'Configure API key to query model'
-                      : 'Authentication required'
+                    ? 'Configure API key to query model'
                     : node.status === 'degraded'
                       ? 'Inference API unavailable'
                       : 'No model reported'}

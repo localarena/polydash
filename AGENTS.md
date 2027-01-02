@@ -73,7 +73,7 @@ avahi-browse -rt _ssh._tcp --terminate 2>/dev/null || true
 
 **Ask the user:** Present a compact table of discovered machines (local host, SSH aliases, Tailscale peers, mDNS hosts) and ask:
 1. Which machines should be added to `polydash`?
-2. Which platform type each belongs to (`dgx-spark`, `linux-gpu`, `apple-silicon`, or `lucebox`)?
+2. Which platform type each belongs to (`dgx-spark`, `linux-gpu`, `apple-silicon`, `lucebox`, or `http-endpoint`)?
 3. Preferred short `id`, display `name`, optional `tags`, and whether the local machine should be monitored with `connection: "local"`.
 
 ---
@@ -159,7 +159,7 @@ ssh -o BatchMode=yes -o ConnectTimeout=5 <mac-host> '
 
 #### LuceBox Inference Appliances (`lucebox`, `connection: "http"` or `"ssh"`)
 
-LuceBox appliances support **two connection modes** (`connection: "local"` is rejected for `lucebox`, and `connection: "http"` remains restricted strictly to `platform: "lucebox"`):
+LuceBox appliances support **two connection modes** (`connection: "local"` is rejected for `lucebox`, and `connection: "http"` is restricted strictly to `platform: "lucebox"` and `platform: "http-endpoint"`):
 
 1. **HTTP-Only Appliance Mode (`connection: "http"`, zero SSH):** Requires **no SSH keys**. `polydash` uses read-only HTTP **`GET`** requests only (LuceBox returns `501` on `HEAD`/`OPTIONS`):
    - `GET http://<host>:<apiPort>/health` & `GET http://<host>:<apiPort>/v1/models` (default `apiPort: 8081`, sending `Authorization: Bearer <apiKey>` when configured)
@@ -177,7 +177,7 @@ LuceBox appliances support **two connection modes** (`connection: "local"` is re
    ```
 
    - **Plaintext HTTP Bearer transport & trusted network requirement:** Because LuceBox serves its private inference API over plaintext HTTP (`http://<host>:8081`), Bearer `apiKey` headers are transmitted in plaintext on the wire. Only enable LuceBox API keys on a trusted, segmented private lab LAN or encrypted overlay network (e.g., Tailscale / WireGuard), never across untrusted networks.
-   - **Origin-scoped secret storage & `0600` permissions:** `apiKey` is stored only for `platform: "lucebox"` + `connection: "http"` in gitignored `config/nodes.json`, written atomically with strict **`0600`** permissions (and `0700` for newly created config directories, plus `0600` corrupt backups). Keys are strictly bound to the configured `(host, apiPort)` LuceBox origin — changing `host` or `apiPort` requires re-entering or explicitly clearing `apiKey`, switching to `connection: "ssh"` or another platform automatically clears it, generic port probing never sends stored keys, and `apiKey` is redacted from `GET /api/config` / `POST /api/nodes` / `PATCH /api/nodes/:id` (`hasApiKey: true`) and never emitted into `/api/snapshot`, `/api/agent/*`, or parse/error logs.
+   - **Origin-scoped secret storage & `0600` permissions:** Node `apiKey` is stored only for `platform: "lucebox"` or `platform: "http-endpoint"` with `connection: "http"` in gitignored `config/nodes.json`, written atomically with strict **`0600`** permissions (and `0700` for newly created config directories, plus `0600` corrupt backups). Keys are strictly bound to the configured `(host, effective apiPort)` origin — changing `host` or `apiPort` requires re-entering or explicitly clearing `apiKey`, switching to `connection: "ssh"` or another platform automatically clears it, generic port probing never sends stored keys, and `apiKey` is redacted from `GET /api/config` / `POST /api/nodes` / `PATCH /api/nodes/:id` (`hasApiKey: true`) and never emitted into `/api/snapshot`, `/api/agent/*`, or parse/error logs.
    - **Honest hardware telemetry:** Over HTTP, LuceBox exposes inference liveness, served model metadata, context length, and optional `/v1/lucebox/thermal` & `/v1/residency` live stats (no host GPU util/temp/power/CPU/RAM/fan counters), so unavailable hardware metrics are honestly reported as `null`.
 
 2. **SSH Full-Telemetry Mode (`connection: "ssh"`, zero `sudo`):** Uses passwordless multiplexed SSH (`BatchMode=yes`, no HTTP `apiKey` needed) to collect complete AMD hardware + native `luce_server` telemetry while preserving the clickable **Manage `:7744`** link (`webUiPort`, default `7744`):
@@ -194,6 +194,13 @@ LuceBox appliances support **two connection modes** (`connection: "local"` is re
      ss -tlnp 2>/dev/null | grep -E "luce_server|:8080|:7744" || true
    '
    ```
+
+#### HTTP-Only Inference Endpoints (`http-endpoint`, `connection: "http"`)
+
+For standalone OpenAI-compatible, TensorFold, or Prometheus-enabled inference servers without SSH (e.g., mobile devices or lightweight appliances on a private LAN/Tailscale), use `platform: "http-endpoint"` with `connection: "http"` (`connection: "ssh"` and `"local"` are rejected):
+- Polls `http://<host>:<apiPort>` (default `8080`, plus optional `llmPorts`/`extraPorts`, honoring `ignoredPorts`) directly with `redirect: "error"` and zero SSH fallback.
+- Optional plaintext HTTP Bearer `apiKey` is origin-scoped strictly to `(host, effective apiPort)` (never sent to `llmPorts`, `extraPorts`, or `webUiPort`), stored with `0600` permissions, redacted via `hasApiKey: true`, and auto-cleared on platform switch — enable only on a trusted private LAN or encrypted overlay (e.g., Tailscale/WireGuard).
+- Unavailable host hardware telemetry (GPU/CPU/RAM/thermals/power/storage/fans/RDMA) remains honestly `null` (`collectorSource: "http-inference"`).
 
 ---
 
@@ -352,15 +359,15 @@ Optional top-level `powerMeters` entries in `config/nodes.json` (and admin CRUD 
 | `pollIntervalMs` | No | Top-level integer `1000..60000` (default `2500`). |
 | `id` | **Yes** | Unique slug matching `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`. Immutable after creation. |
 | `name` | No | Display label (defaults to `id`, max 120 chars, no control chars). |
-| `platform` | **Yes** | One of `"dgx-spark"`, `"apple-silicon"`, `"linux-gpu"`, or `"lucebox"`. |
-| `connection` | No | `"ssh"` (default for Linux/macOS; also supported for `lucebox` full AMD hardware + `luce_server` telemetry), `"local"` (rejected for `lucebox`), or `"http"` (allowed **only** when `platform === "lucebox"`, and default when omitted on `lucebox`). |
+| `platform` | **Yes** | One of `"dgx-spark"`, `"apple-silicon"`, `"linux-gpu"`, `"lucebox"`, or `"http-endpoint"`. |
+| `connection` | No | `"ssh"` (default for Linux/macOS; also supported for `lucebox` full AMD hardware + `luce_server` telemetry; rejected for `http-endpoint`), `"local"` (rejected for `lucebox` and `http-endpoint`), or `"http"` (allowed **only** when `platform === "lucebox"` or `"http-endpoint"`, and default when omitted on both). |
 | `isLocal` | No | Boolean; automatically kept in sync with `connection: "local"`. |
 | `host` | **Yes** | Safe hostname, SSH alias, IPv4, or IPv6 address (bare `::1` / `fd00::1` or bracketed `[::1]`; no leading `-`, spaces, or `..`). |
 | `sshUser` | No | Safe username (`^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}$`). Omit to inherit from `~/.ssh/config`. |
 | `sshPort` | No | Integer `1..65535`. Omit to inherit from `~/.ssh/config` (default `22`). |
-| `apiPort` | No | HTTP inference API port (`1..65535`, default `8081` for `lucebox`). |
-| `webUiPort` | No | HTTP management UI port (`1..65535`, default `7744` for `lucebox`). |
-| `apiKey` | No | Optional plaintext HTTP Bearer API key for `lucebox` + `connection: "http"` nodes only (max 512 chars, no control chars/newlines; use only on a trusted LAN/overlay). Stored in `0600` `config/nodes.json`, redacted from `GET /api/config` (`hasApiKey: true`), preserved ONLY on same-origin `(host, apiPort)` metadata edits (changing `host`/`apiPort` requires re-entry or explicit `null`/`""` clear; switching to `connection: "ssh"` or away from `lucebox` clears it automatically). |
+| `apiPort` | No | HTTP inference API port (`1..65535`, default `8081` for `lucebox`, `8080` for `http-endpoint`). |
+| `webUiPort` | No | HTTP management UI port (`1..65535`, default `7744` for `lucebox`, optional/unset by default for `http-endpoint`). |
+| `apiKey` | No | Optional plaintext HTTP Bearer API key for `lucebox` or `http-endpoint` with `connection: "http"` only (max 512 chars, no control chars/newlines; use only on a trusted LAN/overlay). Stored in `0600` `config/nodes.json`, redacted from `GET /api/config` (`hasApiKey: true`), preserved ONLY on same-origin `(host, effective apiPort)` metadata edits (changing `host`/`apiPort` requires re-entry or explicit `null`/`""` clear; switching to `connection: "ssh"` or switching platforms clears it automatically). |
 | `lanIp`, `tailscaleIp`, `ringIp` | No | Optional IP/host overrides for display, direct probing, and topology labeling (prioritized over auto-detected IPs). |
 | `enabled` | No | Boolean (default `true`). Disabled nodes stay in config without polling. |
 | `order` | No | Integer `-1000..100000` controlling dashboard sort order. |

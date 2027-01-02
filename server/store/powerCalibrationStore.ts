@@ -135,7 +135,9 @@ export function computeMeterBindingHash(
         (n.platform === "http-endpoint"
           ? DEFAULT_HTTP_ENDPOINT_API_PORT
           : DEFAULT_LUCEBOX_API_PORT),
-      webUiPort: n.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT,
+      webUiPort:
+        n.webUiPort ??
+        (n.platform === "http-endpoint" ? null : DEFAULT_LUCEBOX_WEBUI_PORT),
       apiKeyHash:
         typeof n.apiKey === "string" && n.apiKey.length > 0
           ? sha256Hex(n.apiKey)

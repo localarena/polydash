@@ -2811,7 +2811,12 @@ export class EngineProbe {
     node: NodeConfig,
     listeningPorts: ListeningPort[],
   ): ProbeTarget[] {
-    const ignored = new Set(IGNORED_PORTS);
+    // On `http-endpoint` nodes, all candidate ports come from explicit user config
+    // (`apiPort`/`llmPorts`/`extraPorts`), so static SSH-discovery `IGNORED_PORTS`
+    // (e.g. 80, 3000, 5000, 7000) must not silently drop them; still honor `node.ignoredPorts`.
+    const ignored = new Set<number>(
+      node.platform === "http-endpoint" ? [] : IGNORED_PORTS,
+    );
     for (const p of node.ignoredPorts ?? []) {
       if (isValidPort(p)) ignored.add(p);
     }
@@ -3119,17 +3124,42 @@ export class EngineProbe {
     ) {
       return { res: null, via: "direct", directHostProbed: null };
     }
+
+    // Security & reliability: HTTP-only nodes have NO SSH fallback and use
+    // `HttpInferenceCollector`'s `HostBackoff` for retries. Bypass `directBreaker`
+    // completely so a single offline poll never triggers a 60s breaker blackout
+    // or half-open `Promise.all` starvation of sibling `/v1/models` & `/metrics` calls.
+    if (isHttpOnlyNode) {
+      if (normalizedDirectHost === null) {
+        return { res: null, via: "direct", directHostProbed: null };
+      }
+      // Security: generic EngineProbe requests never read NodeConfig.apiKey.
+      // Only explicit per-port headers passed by HttpInferenceCollector for
+      // `connection: "http"` nodes are forwarded to their exact origin port.
+      const directHeaders = options?.directHeadersByPort?.get(target.port);
+      try {
+        const res = await httpGet(
+          normalizedDirectHost,
+          target.port,
+          urlPath,
+          reqTimeoutMs,
+          directHeaders,
+          options?.signal,
+        );
+        return {
+          res,
+          via: "direct",
+          directHostProbed: res ? normalizedDirectHost : null,
+        };
+      } catch {
+        return { res: null, via: "direct", directHostProbed: null };
+      }
+    }
+
     const canDirectNonLoopback =
       !target.loopbackOnly &&
       normalizedDirectHost !== null &&
       !isLoopbackBind(normalizedDirectHost) &&
-      !isBreakerOpen &&
-      (breaker.openUntil === 0 || isHalfOpenReady);
-
-    const canDirectHttpOnlyLoopback =
-      isHttpOnlyNode &&
-      normalizedDirectHost !== null &&
-      isLoopbackBind(normalizedDirectHost) &&
       !isBreakerOpen &&
       (breaker.openUntil === 0 || isHalfOpenReady);
 
@@ -3161,7 +3191,7 @@ export class EngineProbe {
     let refused = false;
 
     try {
-      if (canDirectNonLoopback || canDirectHttpOnlyLoopback) {
+      if (canDirectNonLoopback) {
         if (isHalfOpenReady) {
           breaker.halfOpenInFlight = true;
           this.directBreaker.set(key, breaker);
@@ -3171,18 +3201,12 @@ export class EngineProbe {
           const directTimeoutMs = isLocalNode
             ? Math.min(800, reqTimeoutMs)
             : reqTimeoutMs;
-          // Security: generic EngineProbe requests never read NodeConfig.apiKey.
-          // Only explicit per-port headers passed by HttpInferenceCollector for
-          // `connection: "http"` nodes are forwarded to their exact origin port.
-          const directHeaders = isHttpOnlyNode
-            ? options?.directHeadersByPort?.get(target.port)
-            : undefined;
           const res = await httpGet(
             normalizedDirectHost,
             target.port,
             urlPath,
             directTimeoutMs,
-            directHeaders,
+            undefined,
             options?.signal,
             () => {
               refused = Date.now() - now <= DIRECT_REFUSAL_MAX_MS;
@@ -3205,12 +3229,6 @@ export class EngineProbe {
         } catch {
           recordDirectFailure();
         }
-      }
-
-      // Security: HTTP-only nodes MUST NEVER fall back to SSH.
-      if (isHttpOnlyNode) {
-        if (refused && halfOpenOwned) resetDirectBreaker();
-        return { res: null, via: "direct", directHostProbed: null };
       }
 
       if (isLocalNode) {
@@ -4449,12 +4467,9 @@ export class EngineProbe {
       !hasOllama &&
       !slotsJson
     ) {
-      if (
-        node.platform === "http-endpoint" &&
-        (modelsOut.res?.status === 401 || modelsOut.res?.status === 403)
-      ) {
+      if (node.platform === "http-endpoint" && httpEndpointAuthStatus !== null) {
         return {
-          engine: buildHttpEndpointAuthSnapshot(modelsOut.res.status),
+          engine: buildHttpEndpointAuthSnapshot(httpEndpointAuthStatus),
           directNonLoopbackHosts,
         };
       }

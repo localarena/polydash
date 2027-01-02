@@ -108,10 +108,14 @@ export function resolveHttpEndpointPorts(cfg: NodeConfig): number[] {
       ports.push(p);
     }
   };
+  const hasExplicitConfig =
+    cfg.apiPort !== undefined ||
+    (cfg.llmPorts?.length ?? 0) > 0 ||
+    (cfg.extraPorts?.length ?? 0) > 0;
   if (cfg.apiPort !== undefined) add(cfg.apiPort);
   for (const p of cfg.llmPorts ?? []) add(p);
   for (const p of cfg.extraPorts ?? []) add(p);
-  if (ports.length === 0 && !ignored.has(DEFAULT_HTTP_ENDPOINT_API_PORT)) {
+  if (!hasExplicitConfig && !ignored.has(DEFAULT_HTTP_ENDPOINT_API_PORT)) {
     ports.push(DEFAULT_HTTP_ENDPOINT_API_PORT);
   }
   return ports.slice(0, MAX_CONFIGURED_PORTS);
@@ -132,7 +136,8 @@ function isTargetChanged(a: NodeConfig, b: NodeConfig): boolean {
     a.platform !== b.platform ||
     a.host !== b.host ||
     a.connection !== b.connection ||
-    (a.apiPort ?? null) !== (b.apiPort ?? null) ||
+    (a.apiPort ?? DEFAULT_HTTP_ENDPOINT_API_PORT) !==
+      (b.apiPort ?? DEFAULT_HTTP_ENDPOINT_API_PORT) ||
     (a.webUiPort ?? null) !== (b.webUiPort ?? null) ||
     (a.apiKey ?? "") !== (b.apiKey ?? "") ||
     !samePortList(a.llmPorts, b.llmPorts) ||
@@ -409,7 +414,7 @@ export class HttpInferenceCollector implements NodeCollector {
       }
     }
 
-    if (this.disposed || this.configGen !== pollGen) {
+    if (this.disposed || ac.signal.aborted || this.configGen !== pollGen) {
       return this.lastSnapshot;
     }
 

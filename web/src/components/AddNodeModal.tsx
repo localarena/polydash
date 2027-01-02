@@ -328,6 +328,10 @@ export function AddNodeModal({
         setApiPort(String(DEFAULT_LUCEBOX_API_PORT));
       }
       if (!webUiPort.trim()) setWebUiPort(String(DEFAULT_LUCEBOX_WEB_UI_PORT));
+      if (platform !== 'lucebox') {
+        setApiKey('');
+        setClearApiKey(false);
+      }
     } else if (next === 'http-endpoint') {
       setConnection('http');
       if (!apiPort.trim() || platform === 'lucebox') {

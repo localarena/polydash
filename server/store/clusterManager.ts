@@ -248,7 +248,14 @@ function defaultNodeApiPort(platform: NodeConfig["platform"]): number {
     : DEFAULT_LUCEBOX_API_PORT;
 }
 
-function collectorIdentityChanged(prev: NodeConfig, next: NodeConfig): boolean {
+function defaultNodeWebUiPort(platform: NodeConfig["platform"]): number | null {
+  return platform === "http-endpoint" ? null : DEFAULT_LUCEBOX_WEBUI_PORT;
+}
+
+export function collectorIdentityChanged(
+  prev: NodeConfig,
+  next: NodeConfig,
+): boolean {
   return (
     prev.platform !== next.platform ||
     prev.host !== next.host ||
@@ -256,8 +263,8 @@ function collectorIdentityChanged(prev: NodeConfig, next: NodeConfig): boolean {
     (prev.sshPort ?? 22) !== (next.sshPort ?? 22) ||
     (prev.apiPort ?? defaultNodeApiPort(prev.platform)) !==
       (next.apiPort ?? defaultNodeApiPort(next.platform)) ||
-    (prev.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT) !==
-      (next.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT) ||
+    (prev.webUiPort ?? defaultNodeWebUiPort(prev.platform)) !==
+      (next.webUiPort ?? defaultNodeWebUiPort(next.platform)) ||
     (prev.apiKey ?? "") !== (next.apiKey ?? "") ||
     prev.connection !== next.connection ||
     Boolean(prev.isLocal) !== Boolean(next.isLocal)

@@ -17,10 +17,18 @@ import {
   ConfigValidationError,
 } from "../server/config.ts";
 import { createAgentApiRouter } from "../server/routes/agentApi.ts";
-import { ClusterManager } from "../server/store/clusterManager.ts";
+import {
+  ClusterManager,
+  collectorIdentityChanged,
+} from "../server/store/clusterManager.ts";
+import { computeMeterBindingHash } from "../server/store/powerCalibrationStore.ts";
 import { diagnoseNodeCollector } from "../shared/collectorDiagnostics.ts";
 import { detectNodeGpuVendor } from "../web/src/lib/vendorFilter.ts";
-import type { NodeConfig, NodeSnapshot } from "../shared/types.ts";
+import type {
+  NodeConfig,
+  NodeSnapshot,
+  PowerMeterConfig,
+} from "../shared/types.ts";
 
 const FAKE_PHONE_IP = "192.0.2.60";
 const FAKE_TABLET_IP = "198.51.100.61";
@@ -1170,4 +1178,270 @@ test("ClusterManager & Agent API: http-endpoint supports ?platform=http-endpoint
     await cm.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Regression tests for review findings (directBreaker bypass, IGNORED_PORTS,
+//    /metrics-only 401/403, and default apiPort/webUiPort normalization)
+// ---------------------------------------------------------------------------
+
+test("HttpInferenceCollector: bypasses EngineProbe directBreaker so offline polls never cause 60s blackouts or half-open starvation", async () => {
+  let online = false;
+  const requestedPaths: string[] = [];
+
+  const mockHttpGet: typeof directHttpGet = async (
+    _host,
+    _port,
+    urlPath,
+  ): Promise<HttpProbeResponse | null> => {
+    requestedPaths.push(urlPath);
+    if (!online) return null;
+    if (urlPath === "/health") {
+      return {
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: "ok" }),
+      };
+    }
+    if (urlPath === "/v1/models") {
+      return {
+        status: 200,
+        contentType: "application/json",
+        body: makeModelsBody("recovered-qwen3-4b"),
+      };
+    }
+    if (urlPath === "/metrics") {
+      return {
+        status: 200,
+        contentType: "text/plain; version=0.0.4",
+        body: [
+          "# TYPE generation_tokens_total counter",
+          "generation_tokens_total 77",
+          "# TYPE prompt_tokens_total counter",
+          "prompt_tokens_total 210",
+        ].join("\n"),
+      };
+    }
+    return null;
+  };
+
+  const probe = new EngineProbe();
+  const collector = new HttpInferenceCollector(
+    makeHttpNodeConfig({ id: "phone-breaker" }),
+    probe,
+    { httpGet: mockHttpGet },
+  );
+
+  // Two consecutive failed polls produce 6 failures (well past DIRECT_BREAKER_THRESHOLD=3).
+  const off1 = await collector.poll();
+  assert.equal(off1.status, "offline");
+  const off2 = await collector.poll();
+  assert.equal(off2.status, "offline");
+  assert.equal(
+    (probe as unknown as { directBreaker: Map<string, unknown> }).directBreaker
+      .size,
+    0,
+    "HTTP-only nodes must never populate or trip EngineProbe.directBreaker",
+  );
+
+  // Immediately recover on the very next poll: /health, /v1/models, and /metrics MUST all run.
+  requestedPaths.length = 0;
+  online = true;
+  const recovered = await collector.poll();
+  assert.equal(recovered.status, "online");
+  assert.equal(recovered.engines.length, 1);
+  assert.equal(recovered.engines[0].model, "recovered-qwen3-4b");
+  assert.equal(recovered.engines[0].outputTokensTotal, 77);
+  assert.equal(recovered.engines[0].promptTokensTotal, 210);
+  assert.ok(requestedPaths.includes("/health"));
+  assert.ok(requestedPaths.includes("/v1/models"));
+  assert.ok(requestedPaths.includes("/metrics"));
+
+  collector.dispose();
+});
+
+test("HttpInferenceCollector: explicit apiPort in static IGNORED_PORTS (e.g. 3000, 5000, 80) is discovered and probed unless in node.ignoredPorts", async () => {
+  for (const port of [80, 3000, 5000] as const) {
+    const seenPorts = new Set<number>();
+    const collector = new HttpInferenceCollector(
+      makeHttpNodeConfig({ id: `phone-port-${port}`, apiPort: port }),
+      new EngineProbe(),
+      {
+        httpGet: async (_host, reqPort, urlPath) => {
+          seenPorts.add(reqPort);
+          if (reqPort === port && urlPath === "/v1/models") {
+            return {
+              status: 200,
+              contentType: "application/json",
+              body: makeModelsBody(`model-on-${port}`),
+            };
+          }
+          return null;
+        },
+      },
+    );
+    const snap = await collector.poll();
+    assert.equal(snap.status, "online", `Expected port ${port} to be probed`);
+    assert.equal(snap.engines.length, 1);
+    assert.equal(snap.engines[0].port, port);
+    assert.equal(snap.engines[0].model, `model-on-${port}`);
+    assert.equal(seenPorts.has(port), true);
+    collector.dispose();
+  }
+
+  // User-configured node.ignoredPorts MUST still be honored even on http-endpoint.
+  let called = false;
+  const ignoredCollector = new HttpInferenceCollector(
+    makeHttpNodeConfig({
+      id: "phone-port-ignored",
+      apiPort: 3000,
+      ignoredPorts: [3000],
+    }),
+    new EngineProbe(),
+    {
+      httpGet: async () => {
+        called = true;
+        return null;
+      },
+    },
+  );
+  const ignoredSnap = await ignoredCollector.poll();
+  assert.equal(ignoredSnap.status, "offline");
+  assert.equal(called, false);
+  ignoredCollector.dispose();
+});
+
+test("HttpInferenceCollector: /health 200 + /v1/models 404 + /metrics 401/403 reports auth-degraded rather than offline", async () => {
+  for (const code of [401, 403] as const) {
+    const collector = new HttpInferenceCollector(
+      makeHttpNodeConfig({ id: `phone-metrics-auth-${code}` }),
+      new EngineProbe(),
+      {
+        httpGet: async (_h, _p, urlPath) => {
+          if (urlPath === "/health") {
+            return {
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({ status: "ok" }),
+            };
+          }
+          if (urlPath === "/v1/models") {
+            return {
+              status: 404,
+              contentType: "application/json",
+              body: JSON.stringify({ error: "not found" }),
+            };
+          }
+          if (urlPath === "/metrics") {
+            return {
+              status: code,
+              contentType: "text/plain",
+              body: "auth required",
+            };
+          }
+          return null;
+        },
+      },
+    );
+
+    const snap = await collector.poll();
+    assert.equal(snap.status, "degraded");
+    assert.equal(snap.engines.length, 1);
+    assert.equal(snap.engines[0].status, "degraded");
+    assert.equal(snap.engines[0].extra?.authRequired, true);
+    assert.equal(snap.engines[0].extra?.authStatusCode, code);
+    assert.equal(snap.engines[0].directHttpReachable, false);
+    collector.dispose();
+  }
+});
+
+test("http-endpoint identity normalization: apiPort undefined === 8080 and webUiPort is not defaulted to 7744", async () => {
+  const baseImplicit = makeHttpNodeConfig({
+    apiPort: undefined,
+    webUiPort: undefined,
+  });
+  const explicitDefaultApi = makeHttpNodeConfig({
+    apiPort: DEFAULT_HTTP_ENDPOINT_API_PORT,
+    webUiPort: undefined,
+  });
+  const explicitWebUi7744 = makeHttpNodeConfig({
+    apiPort: undefined,
+    webUiPort: 7744,
+  });
+
+  // collectorIdentityChanged treats undefined apiPort === 8080 on http-endpoint,
+  // and does NOT treat undefined webUiPort as 7744.
+  assert.equal(collectorIdentityChanged(baseImplicit, explicitDefaultApi), false);
+  assert.equal(collectorIdentityChanged(baseImplicit, explicitWebUi7744), true);
+
+  // LuceBox retains its default 7744 webUiPort equivalence.
+  const luceImplicit: NodeConfig = {
+    id: "lucebox-1",
+    name: "LuceBox 1",
+    platform: "lucebox",
+    host: "203.0.113.50",
+    connection: "http",
+    enabled: true,
+    order: 0,
+  };
+  const luceExplicit7744: NodeConfig = { ...luceImplicit, webUiPort: 7744 };
+  assert.equal(collectorIdentityChanged(luceImplicit, luceExplicit7744), false);
+
+  // computeMeterBindingHash matches the same normalization rules.
+  const meter: PowerMeterConfig = {
+    id: "meter-1",
+    name: "Meter 1",
+    type: "http-json",
+    host: "192.0.2.80",
+    nodeIds: ["phone-1"],
+    enabled: true,
+  };
+  assert.equal(
+    computeMeterBindingHash(meter, [baseImplicit]),
+    computeMeterBindingHash(meter, [explicitDefaultApi]),
+  );
+  assert.notEqual(
+    computeMeterBindingHash(meter, [baseImplicit]),
+    computeMeterBindingHash(meter, [explicitWebUi7744]),
+  );
+
+  // HttpInferenceCollector.updateConfig treats apiPort undefined -> 8080 mid-poll
+  // as non-target-changing (does NOT abort or reset snapshot).
+  let started!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let aborted = false;
+
+  const collector = new HttpInferenceCollector(baseImplicit, new EngineProbe(), {
+    httpGet: async (_h, _p, urlPath, _t, _hdr, signal) => {
+      if (urlPath === "/v1/models") {
+        started();
+        signal?.addEventListener("abort", () => {
+          aborted = true;
+        });
+        await gate;
+        return {
+          status: 200,
+          contentType: "application/json",
+          body: makeModelsBody(),
+        };
+      }
+      return null;
+    },
+  });
+
+  const pollPromise = collector.poll();
+  await startedPromise;
+  collector.updateConfig({ ...explicitDefaultApi, name: "Phone Updated" });
+  release();
+  const snap = await pollPromise;
+  assert.equal(aborted, false);
+  assert.equal(snap.status, "online");
+  assert.equal(snap.name, "Phone Updated");
+  collector.dispose();
 });

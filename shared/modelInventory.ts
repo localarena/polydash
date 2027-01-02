@@ -29,11 +29,81 @@ import {
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 const PRIVATE_HOME_PREFIX_RE = /(?:^|\/)(?:Users|home)\/[^/]+/gi;
 const QUANT_STRIP_RE =
-  /(?:^|[-_./:\s])(UD-I?Q[1-8]_[0-9A-Z]+(?:_[A-Z0-9]+)?|I?Q[1-8]_[0-9A-Z]+(?:_[A-Z0-9]+)?|TQ[12]_[0-9A-Z]+|FROST\d+(?:\.\d+)?|NVFP4|MXFP4|MXFP8|FP8(?:_E[45]M[23])?|FP4(?:_E2M1)?|BF16|FP16|FP32|F16|F32|INT8|INT4|W4A16|W8A8|W4A8|AWQ|GPTQ|EXL2|[23468]bit)(?=$|[-_./:\s])/gi;
+  /(?:^|[-_./:\s])(UD-I?Q[1-8]_[0-9A-Z]+(?:_[A-Z0-9]+)?|I?Q[1-8]_[0-9A-Z]+(?:_[A-Z0-9]+)?|TQ[12]_[0-9A-Z]+|FROST\d+(?:\.\d+)?|NVFP4|MXFP4|MXFP8|FP8(?:_E[45]M[23])?|FP4(?:_E2M1)?|BF16|FP16|FP32|F16|F32|INT8|INT4|W4A16|W8A8|W4A8|AWQ|GPTQ|EXL2|[2-8]bit)(?=$|[-_./:\s])/gi;
 const FORMAT_SUFFIX_RE = /(?:[-_.]?(?:gguf|mlx|safetensors|fp16|bf16))+$/i;
 
+const ALLOWED_QUANT_TOKEN_RE =
+  /^(?:UD-I?Q[1-8]_[0-9A-Z]+(?:_[A-Z0-9]+)?|I?Q[1-8]_[0-9A-Z]+(?:_[A-Z0-9]+)?|TQ[12]_[0-9A-Z]+|FROST\d+(?:\.\d+)?|NVFP4|MXFP4|MXFP8|FP8(?:_E[45]M[23])?|FP4(?:_E2M1)?|BF16|FP16|FP32|F16|F32|INT8|INT4|W4A16|W8A8|W4A8|AWQ|GPTQ|EXL2|[2-8]bit)$/i;
+
+const STRICT_SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const STRICT_SHA256_SET_RE = /^sha256-set:[0-9a-f]{32}$/;
+
 /**
- * Deterministic short opaque ID (`mdl-<12-hex-chars>` / `dup-<12-hex-chars>`)
+ * Strictly allowlist recognized weight quantization tokens and discard arbitrary
+ * untrusted strings (e.g., poisoned `quantization_config.quant_method`).
+ */
+export function sanitizeAllowedQuantization(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.replace(CONTROL_CHARS_RE, "").trim();
+  if (!trimmed || trimmed.length > 32) return null;
+  if (!ALLOWED_QUANT_TOKEN_RE.test(trimmed)) return null;
+  return /^[2-8]bit$/i.test(trimmed)
+    ? trimmed.toLowerCase()
+    : trimmed.toUpperCase();
+}
+
+/**
+ * Strictly validate SHA-256 content digests (`sha256:<64-hex>` or `sha256-set:<32-hex>`).
+ * Rejects malformed or path-like digest strings.
+ */
+export function sanitizePublicDigest(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (STRICT_SHA256_DIGEST_RE.test(lower) || STRICT_SHA256_SET_RE.test(lower)) {
+    return lower;
+  }
+  return null;
+}
+
+/**
+ * Sanitize optional `servedModel` routable API identifiers for public model responses.
+ * Preserves legitimate routable aliases (`kaillm`, `qwen4`, `org/model`, `llama3.3:70b`)
+ * while omitting unsafe filesystem-path-like values (`/home/...`, `C:\...`, `a/b/c`, `..`).
+ */
+export function sanitizePublicServedModel(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.replace(CONTROL_CHARS_RE, "").trim();
+  if (!trimmed || trimmed.length > 160) return null;
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("~") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("..") ||
+    /^[A-Za-z]:[\\/]/.test(trimmed)
+  ) {
+    return null;
+  }
+  if (PRIVATE_HOME_PREFIX_RE.test(trimmed)) {
+    PRIVATE_HOME_PREFIX_RE.lastIndex = 0;
+    return null;
+  }
+  PRIVATE_HOME_PREFIX_RE.lastIndex = 0;
+  const segments = trimmed.split("/");
+  if (segments.length > 2) return null;
+  if (segments.some((s) => s.length === 0 || s === "." || s === "..")) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Deterministic short opaque ID (`mdl-<12-hex-chars>` / `dup-<12-hex-chars>` / `bk-<12-hex-chars>`)
  * with zero Node-only imports (browser + server safe).
  */
 export function makeOpaqueModelId(prefix: string, seed: string): string {
@@ -67,7 +137,7 @@ export function makeOpaqueModelId(prefix: string, seed: string): string {
 /**
  * Sanitize a model identifier or display name so no control chars, path
  * traversals, or per-user home directory paths (`/Users/<name>`, `/home/<name>`)
- * can ever enter API responses.
+ * can ever enter API responses, capping to at most 2 path segments (`org/model`).
  */
 export function sanitizeModelDisplayName(raw: string): string {
   if (typeof raw !== "string") return "unknown-model";
@@ -77,9 +147,8 @@ export function sanitizeModelDisplayName(raw: string): string {
     .trim();
   if (!cleaned) return "unknown-model";
 
-  // Strip any accidental leading absolute/relative home or deep nested directory paths,
-  // capping to at most 2 safe path segments (`org/model`) so arbitrary folder trees never leak.
   cleaned = cleaned.replace(PRIVATE_HOME_PREFIX_RE, "");
+  PRIVATE_HOME_PREFIX_RE.lastIndex = 0;
   const parts = cleaned
     .split("/")
     .map((p) => p.trim())
@@ -99,6 +168,13 @@ function stripOrgPrefix(name: string): string {
   return name;
 }
 
+function extractExplicitOrg(name: string): string | null {
+  const slash = name.indexOf("/");
+  if (slash <= 0 || slash >= name.length - 1) return null;
+  const org = name.slice(0, slash).trim().toLowerCase();
+  return org.length > 0 ? org : null;
+}
+
 /**
  * Normalize a model name into a canonical family key (lowercase, no org prefix,
  * no `.gguf`, no quantization token, no `-gguf`/`-mlx` suffix, collapsed separators)
@@ -108,7 +184,6 @@ export function canonicalizeModelFamilyKey(raw: string): string {
   const safe = sanitizeModelDisplayName(raw);
   const ggufNorm = normalizeGgufFilename(safe) ?? safe;
   let leaf = stripOrgPrefix(ggufNorm).trim().toLowerCase();
-  // Preserve ollama tag size indicator like `:32b` by converting `:` to `-`
   leaf = leaf.replace(/:/g, "-");
   leaf = leaf.replace(QUANT_STRIP_RE, "");
   leaf = leaf.replace(FORMAT_SUFFIX_RE, "");
@@ -127,7 +202,12 @@ export function canonicalizeModelLabel(raw: string): string {
   const safe = sanitizeModelDisplayName(raw);
   const ggufNorm = normalizeGgufFilename(safe);
   const base = ggufNorm ?? safe;
-  return base.replace(QUANT_STRIP_RE, "").replace(/[-_.]{2,}/g, "-").replace(/^[-_.]+|[-_.]+$/g, "") || base;
+  return (
+    base
+      .replace(QUANT_STRIP_RE, "")
+      .replace(/[-_.]{2,}/g, "-")
+      .replace(/^[-_.]+|[-_.]+$/g, "") || base
+  );
 }
 
 function normalizeModelMatchToken(raw: string): string {
@@ -141,35 +221,83 @@ function normalizeModelMatchToken(raw: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function extractQuantForMatch(raw: string): string | null {
-  return extractGgufQuantization(raw);
+function hasConflictingExplicitNamespaces(a: string, b: string): boolean {
+  const orgA = extractExplicitOrg(a);
+  const orgB = extractExplicitOrg(b);
+  return orgA !== null && orgB !== null && orgA !== orgB;
 }
 
 /**
- * Determine whether a cached on-disk model entry matches a live engine model ID.
- * - Auxiliary files (mmproj/draft/dflash/lora/cvec) only match exact IDs.
- * - Primary models match exact normalized ID, leaf name (ignoring org prefix),
- *   or canonical family when quantization does not conflict.
+ * Strict normalized identity match (no fuzzy family merging) used to decide
+ * whether a live served engine model is already represented by a cached entry.
+ * Never merges conflicting explicit `org/Model` namespaces (`orgA/M !== orgB/M`).
  */
-export function doesModelMatchEngineModelId(
-  entry: Pick<ModelInventoryEntry, "modelId" | "displayName" | "quantization" | "auxiliary" | "format">,
+export function isExactModelMatchForEngineModelId(
+  entry: Pick<ModelInventoryEntry, "modelId" | "displayName" | "auxiliary">,
   engineModelId: string,
 ): boolean {
   if (!engineModelId || typeof engineModelId !== "string") return false;
   const engNorm = normalizeModelMatchToken(engineModelId);
   if (!engNorm) return false;
+  const entryModelNorm = normalizeModelMatchToken(entry.modelId);
+  const entryDispNorm = normalizeModelMatchToken(entry.displayName);
 
-  const entryIds = [
-    normalizeModelMatchToken(entry.modelId),
-    normalizeModelMatchToken(entry.displayName),
-  ].filter((s) => s.length > 0);
+  // Never merge conflicting explicit org namespaces
+  if (
+    hasConflictingExplicitNamespaces(entryModelNorm, engNorm) ||
+    hasConflictingExplicitNamespaces(entryDispNorm, engNorm)
+  ) {
+    return false;
+  }
 
-  // 1. Exact match (with or without org prefix)
   const engLeaf = stripOrgPrefix(engNorm);
-  for (const cand of entryIds) {
+  for (const cand of [entryModelNorm, entryDispNorm]) {
+    if (!cand) continue;
     if (cand === engNorm) return true;
     const candLeaf = stripOrgPrefix(cand);
     if (candLeaf === engLeaf && candLeaf.length >= 3) return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether a cached on-disk model entry matches a live engine model ID.
+ * - Auxiliary files (mmproj/draft/dflash/lora/cvec) only match exact IDs.
+ * - Never merges conflicting explicit `org/Model` namespaces (`other-org/Model !== org/Model`).
+ * - Primary models match exact normalized ID, org-optional leaf name, or canonical
+ *   family when quantization does not conflict.
+ */
+export function doesModelMatchEngineModelId(
+  entry: Pick<
+    ModelInventoryEntry,
+    "modelId" | "displayName" | "quantization" | "auxiliary" | "format"
+  >,
+  engineModelId: string,
+): boolean {
+  if (!engineModelId || typeof engineModelId !== "string") return false;
+  const engNorm = normalizeModelMatchToken(engineModelId);
+  if (!engNorm) return false;
+  const entryModelNorm = normalizeModelMatchToken(entry.modelId);
+  const entryDispNorm = normalizeModelMatchToken(entry.displayName);
+
+  if (
+    hasConflictingExplicitNamespaces(entryModelNorm, engNorm) ||
+    hasConflictingExplicitNamespaces(entryDispNorm, engNorm)
+  ) {
+    return false;
+  }
+
+  // Opaque custom-dir identifiers never fuzzy-match live engine names
+  if (
+    entryModelNorm.startsWith("custom-gguf:") ||
+    entryModelNorm.startsWith("custom-model:")
+  ) {
+    return false;
+  }
+
+  // 1. Exact match (with compatible org namespace)
+  if (isExactModelMatchForEngineModelId(entry, engineModelId)) {
+    return true;
   }
 
   // Auxiliary artifacts never fuzzy-match primary model names
@@ -184,8 +312,10 @@ export function doesModelMatchEngineModelId(
     return false;
   }
 
-  const entryQuant = (entry.quantization ?? extractQuantForMatch(entry.modelId))?.toLowerCase() ?? null;
-  const engQuant = extractQuantForMatch(engineModelId)?.toLowerCase() ?? null;
+  const entryQuant =
+    (entry.quantization ?? extractGgufQuantization(entry.modelId))?.toLowerCase() ??
+    null;
+  const engQuant = extractGgufQuantization(engineModelId)?.toLowerCase() ?? null;
   if (entryQuant && engQuant && entryQuant !== engQuant) {
     return false;
   }
@@ -230,7 +360,11 @@ function isNodeFreshOnline(
   nowMs: number,
   pollIntervalMs: number,
 ): boolean {
-  if (node.status !== "online" || isNodeInitializing(node) || node.stale === true) {
+  if (
+    node.status !== "online" ||
+    isNodeInitializing(node) ||
+    node.stale === true
+  ) {
     return false;
   }
   const observedAt = getNodeObservedAt(node);
@@ -248,32 +382,34 @@ function collectEngineModelSets(eng: EngineSnapshot): {
   active: string[];
   servedModel: string | null;
 } {
-  const servedModel =
+  const rawServed =
     typeof eng.servedModel === "string" && eng.servedModel.trim().length > 0
       ? eng.servedModel.trim()
       : typeof eng.extra?.servedModel === "string" &&
           eng.extra.servedModel.trim().length > 0
         ? eng.extra.servedModel.trim()
         : null;
+  const servedModel = sanitizePublicServedModel(rawServed);
 
   const catalogSet = new Set<string>();
   if (eng.model) catalogSet.add(eng.model);
   if (Array.isArray(eng.models)) {
     for (const m of eng.models) if (m) catalogSet.add(m);
   }
-  if (servedModel) catalogSet.add(servedModel);
+  if (rawServed) catalogSet.add(rawServed);
   if (Array.isArray(eng.servedModels)) {
     for (const m of eng.servedModels) if (m) catalogSet.add(m);
   }
 
-  // Strictly preserve explicitly empty residentModels: [] (never collapse catalog into loaded!)
+  // Strictly require explicit residency:
+  // - If `residentModels` is present (including `[]`), trust it exclusively.
+  // - Otherwise, ONLY treat single explicit `eng.model` as loaded; NEVER promote
+  //   a catalog-only `eng.models: ["cat1", "cat2"]` array (with `model: null`) into loaded!
   const loadedSet = new Set<string>();
   if (Array.isArray(eng.residentModels)) {
     for (const m of eng.residentModels) if (m) loadedSet.add(m);
-  } else if (eng.model) {
+  } else if (eng.model && eng.model.trim().length > 0) {
     loadedSet.add(eng.model);
-  } else if (Array.isArray(eng.models)) {
-    for (const m of eng.models) if (m) loadedSet.add(m);
   }
 
   // Strictly preserve currentlyActiveModels when present
@@ -311,7 +447,7 @@ export interface LiveEngineMatchResult {
 
 /**
  * Compute live overlapping state flags (`cached`, `catalog`, `loaded`, `active`)
- * for an on-disk `ModelInventoryEntry` against a node's live engines.
+ * for an on-disk `ModelInventoryEntry` against a node's live non-sidecar engines.
  * Keeps all 4 flags strictly independent.
  */
 export function matchLiveEngineStates(
@@ -378,20 +514,10 @@ interface CandidateCopyRef {
   nodeId: string;
   nodeName: string;
   nodeTruncated: boolean;
+  backingKey: string | null;
   entry: ModelInventoryEntry;
   canonicalFamily: string;
   canonicalLabel: string;
-}
-
-function toDuplicateCopy(ref: CandidateCopyRef): DuplicateCandidateCopy {
-  return {
-    nodeId: ref.nodeId,
-    nodeName: ref.nodeName,
-    rootLabel: ref.entry.rootLabel,
-    logicalBytes: ref.entry.logicalBytes,
-    allocatedBytes: ref.entry.allocatedBytes,
-    states: { ...ref.entry.states },
-  };
 }
 
 function buildDuplicateGroup(
@@ -411,13 +537,57 @@ function buildDuplicateGroup(
         a.entry.rootLabel.localeCompare(b.entry.rootLabel) ||
         a.entry.id.localeCompare(b.entry.id),
     );
-  const copies = sortedRefs.map(toDuplicateCopy);
+
+  // Track same-node shared backing-object identities (`(nodeId, backingKey)`) so
+  // tag aliases / hardlinks sharing one physical blob are NOT counted as redundant physical copies!
+  const backingCounts = new Map<string, number>();
+  for (const ref of sortedRefs) {
+    if (ref.backingKey) {
+      const k = `${ref.nodeId}\0${ref.backingKey}`;
+      backingCounts.set(k, (backingCounts.get(k) ?? 0) + 1);
+    }
+  }
+
+  const seenPhysicalKeys = new Set<string>();
+  let distinctPhysicalLogicalSum = 0;
+  let maxPhysicalCopyBytes = 0;
+
+  const copies: DuplicateCandidateCopy[] = sortedRefs.map((ref) => {
+    const sharedKey = ref.backingKey ? `${ref.nodeId}\0${ref.backingKey}` : null;
+    const isShared =
+      sharedKey !== null && (backingCounts.get(sharedKey) ?? 0) > 1;
+    const physKey = sharedKey ?? ref.uid;
+    if (!seenPhysicalKeys.has(physKey)) {
+      seenPhysicalKeys.add(physKey);
+      distinctPhysicalLogicalSum += ref.entry.logicalBytes;
+      if (ref.entry.logicalBytes > maxPhysicalCopyBytes) {
+        maxPhysicalCopyBytes = ref.entry.logicalBytes;
+      }
+    }
+    return {
+      nodeId: ref.nodeId,
+      nodeName: ref.nodeName,
+      rootLabel: ref.entry.rootLabel,
+      logicalBytes: ref.entry.logicalBytes,
+      allocatedBytes: ref.entry.allocatedBytes,
+      ...(isShared ? { sharedBacking: true } : {}),
+      states: { ...ref.entry.states },
+    };
+  });
+
+  const distinctPhysicalCopies = seenPhysicalKeys.size;
   const totalLogicalBytes = copies.reduce((s, c) => s + c.logicalBytes, 0);
-  const maxCopyBytes = copies.reduce(
-    (m, c) => Math.max(m, c.logicalBytes),
+  const excessLogicalBytes = Math.max(
     0,
+    distinctPhysicalLogicalSum - maxPhysicalCopyBytes,
   );
-  const excessLogicalBytes = Math.max(0, totalLogicalBytes - maxCopyBytes);
+
+  const finalEvidence =
+    distinctPhysicalCopies < copies.length
+      ? distinctPhysicalCopies === 1
+        ? `${evidence}; shared physical backing on one node (tag/hardlink alias — 0 extra physical copies)`
+        : `${evidence}; ${distinctPhysicalCopies} distinct physical copies (${copies.length - distinctPhysicalCopies} shared-backing alias${copies.length - distinctPhysicalCopies === 1 ? "" : "es"})`
+      : evidence;
 
   return {
     id: makeOpaqueModelId("dup", seed),
@@ -425,9 +595,10 @@ function buildDuplicateGroup(
     format,
     quantization,
     confidence,
-    evidence,
+    evidence: finalEvidence,
     copies,
     copyCount: copies.length,
+    distinctPhysicalCopies,
     totalLogicalBytes,
     excessLogicalBytes,
   };
@@ -440,17 +611,9 @@ function confidenceRank(c: DuplicateConfidence): number {
 /**
  * Compute conservative Duplicate Candidates across scanned nodes with 3 explicit
  * confidence tiers (`verified`, `probable`, `possible`), distinguishing logical
- * vs. allocated bytes and NEVER claiming exact reclaimable capacity from
- * filename similarity.
- *
- * - Auxiliary artifacts (`auxiliary === true`) and incomplete downloads
- *   (`complete === false`) are excluded.
- * - `verified`: exact matching non-null `contentDigest`, OR exact same HF repo
- *   `modelId` + non-null commit `revision` + identical `logicalBytes`.
- * - `probable`: same canonical model + same `format` + matching `quantization`
- *   and `logicalBytes` within ±2% (not already grouped as `verified`).
- * - `possible`: same canonical model family across different formats,
- *   quantizations, or >2% size differences (not already all in one higher-confidence group).
+ * vs. allocated bytes and shared-backing aliases vs. independently allocated copies.
+ * NEVER claims exact reclaimable capacity from filename similarity, and NEVER
+ * promotes entries from truncated scans into `verified`.
  */
 export function computeDuplicateCandidates(
   nodes: readonly NodeModelInventory[],
@@ -463,14 +626,22 @@ export function computeDuplicateCandidates(
       if (entry.auxiliary || !entry.complete || entry.logicalBytes <= 0) {
         continue;
       }
+      const isOpaqueCustom =
+        entry.modelId.startsWith("custom-gguf:") ||
+        entry.modelId.startsWith("custom-model:");
       allRefs.push({
         uid: `${node.nodeId}\0${entry.rootLabel}\0${entry.id}`,
         nodeId: node.nodeId,
         nodeName: node.nodeName,
         nodeTruncated: Boolean(node.truncated || node.status === "truncated"),
+        backingKey: entry.backingKey ?? null,
         entry,
-        canonicalFamily: canonicalizeModelFamilyKey(entry.modelId),
-        canonicalLabel: canonicalizeModelLabel(entry.displayName || entry.modelId),
+        canonicalFamily: isOpaqueCustom
+          ? ""
+          : canonicalizeModelFamilyKey(entry.modelId),
+        canonicalLabel: isOpaqueCustom
+          ? entry.displayName
+          : canonicalizeModelLabel(entry.displayName || entry.modelId),
       });
     }
   }
@@ -489,17 +660,21 @@ export function computeDuplicateCandidates(
     return false;
   };
 
-  // Tier 1: VERIFIED (matching cryptographic contentDigest OR exact HF repo + revision + bytes)
+  // Tier 1: VERIFIED (strictly valid SHA-256 contentDigest OR exact HF repo + revision + shardCount + bytes)
   // Never promote entries from truncated node scans into `verified` duplicates!
-  const verifiedByKey = new Map<string, { refs: CandidateCopyRef[]; evidence: string }>();
+  const verifiedByKey = new Map<
+    string,
+    { refs: CandidateCopyRef[]; evidence: string }
+  >();
   for (const ref of allRefs) {
     if (ref.nodeTruncated) continue;
-    const digest = ref.entry.contentDigest?.trim().toLowerCase() || null;
-    if (digest && digest.length >= 12) {
+    const digest = sanitizePublicDigest(ref.entry.contentDigest);
+    if (digest) {
       const key = `digest:${digest}`;
       let bucket = verifiedByKey.get(key);
       if (!bucket) {
-        const shortDigest = digest.length > 20 ? `${digest.slice(0, 19)}…` : digest;
+        const shortDigest =
+          digest.length > 20 ? `${digest.slice(0, 19)}…` : digest;
         bucket = {
           refs: [],
           evidence: `Matching content digest (${shortDigest}); logical bytes shown`,
@@ -514,14 +689,16 @@ export function computeDuplicateCandidates(
     if (
       ref.entry.rootKind === "hf-cache" &&
       rev &&
-      /^[0-9a-f]{7,64}$/.test(rev)
+      /^[0-9a-f]{7,64}$/.test(rev) &&
+      typeof ref.entry.shardCount === "number" &&
+      ref.entry.shardCount > 0
     ) {
-      const key = `hf-rev:${ref.entry.modelId.toLowerCase()}@${rev}:${ref.entry.logicalBytes}`;
+      const key = `hf-rev:${ref.entry.modelId.toLowerCase()}@${rev}:${ref.entry.format}:${ref.entry.shardCount}:${ref.entry.logicalBytes}`;
       let bucket = verifiedByKey.get(key);
       if (!bucket) {
         bucket = {
           refs: [],
-          evidence: `Matching HF repo & commit revision (${rev.slice(0, 8)}) with identical logical size`,
+          evidence: `Matching HF repo & commit revision (${rev.slice(0, 8)}) with identical format, shards, and logical size`,
         };
         verifiedByKey.set(key, bucket);
       }
@@ -529,35 +706,30 @@ export function computeDuplicateCandidates(
     }
   }
 
-  const verifiedUids = new Set<string>();
   for (const [key, bucket] of verifiedByKey.entries()) {
     if (bucket.refs.length < 2) continue;
     const first = bucket.refs[0]!;
-    const formats = new Set(bucket.refs.map((r) => r.entry.format));
     const quants = new Set(bucket.refs.map((r) => r.entry.quantization ?? ""));
-    const format: ModelArtifactFormat =
-      formats.size === 1 ? first.entry.format : first.entry.format;
     const quantization =
       quants.size === 1 ? (first.entry.quantization ?? null) : null;
     groups.push(
       buildDuplicateGroup(
         `verified:${key}`,
         first.entry.displayName || first.canonicalLabel,
-        format,
+        first.entry.format,
         quantization,
         "verified",
         bucket.evidence,
         bucket.refs,
       ),
     );
-    const uidSet = new Set(bucket.refs.map((r) => r.uid));
-    coveredSets.push(uidSet);
-    for (const u of uidSet) verifiedUids.add(u);
+    coveredSets.push(new Set(bucket.refs.map((r) => r.uid)));
   }
 
   // Tier 2: PROBABLE (same canonical model + format + quantization + logical size within ±2%)
   const probableBuckets = new Map<string, CandidateCopyRef[]>();
   for (const ref of allRefs) {
+    if (!ref.canonicalFamily) continue;
     const quantKey = (ref.entry.quantization ?? "").toLowerCase();
     const key = `${ref.canonicalFamily}\0${ref.entry.format}\0${quantKey}`;
     let arr = probableBuckets.get(key);
@@ -570,7 +742,6 @@ export function computeDuplicateCandidates(
 
   for (const [key, refs] of probableBuckets.entries()) {
     if (refs.length < 2) continue;
-    // Cluster by logicalBytes within ±2% (sorted ascending)
     const sorted = refs
       .slice()
       .sort((a, b) => a.entry.logicalBytes - b.entry.logicalBytes);
@@ -682,10 +853,7 @@ export interface BuildModelInventoryOverviewOptions {
   nodeConfigs?: readonly NodeConfig[];
 }
 
-function isHttpOnlyNode(
-  node: NodeSnapshot,
-  cfg?: NodeConfig,
-): boolean {
+function isHttpOnlyNode(node: NodeSnapshot, cfg?: NodeConfig): boolean {
   if (cfg?.connection === "http") return true;
   if (
     node.collectorSource === "lucebox-http" ||
@@ -794,7 +962,6 @@ export function buildModelInventoryOverview(
       continue;
     }
 
-    // Enrich cached entries with live engine states (4 independent flags)
     const enrichedModels = Array.isArray(raw.models)
       ? raw.models.map((entry) => {
           const match = matchLiveEngineStates(entry, node, freshOnline);
@@ -802,12 +969,13 @@ export function buildModelInventoryOverview(
             ...entry,
             modelId: sanitizeModelDisplayName(entry.modelId),
             displayName: sanitizeModelDisplayName(entry.displayName),
+            quantization: sanitizeAllowedQuantization(entry.quantization),
+            contentDigest: sanitizePublicDigest(entry.contentDigest),
             states: match.states,
           };
         })
       : null;
 
-    // Enforce invariant: orphanBlobCandidateBytes is strictly null on truncated/partial/error scans
     const safeOrphanBytes =
       raw.status === "ok" && !raw.truncated
         ? raw.orphanBlobCandidateBytes
@@ -823,10 +991,16 @@ export function buildModelInventoryOverview(
     if (inv.scannedAt !== null) {
       scannedNodes += 1;
     }
-    if (inv.totalLogicalBytes !== null && Number.isFinite(inv.totalLogicalBytes)) {
+    if (
+      inv.totalLogicalBytes !== null &&
+      Number.isFinite(inv.totalLogicalBytes)
+    ) {
       totalLogicalBytes += inv.totalLogicalBytes;
     }
-    if (inv.totalAllocatedBytes !== null && Number.isFinite(inv.totalAllocatedBytes)) {
+    if (
+      inv.totalAllocatedBytes !== null &&
+      Number.isFinite(inv.totalAllocatedBytes)
+    ) {
       totalAllocatedSum += inv.totalAllocatedBytes;
       hasAnyAllocated = true;
     } else if (enrichedModels && enrichedModels.length > 0) {
@@ -888,7 +1062,12 @@ function inferFormatFromEngine(
   modelName: string,
 ): ModelArtifactFormat {
   const lower = modelName.toLowerCase();
-  if (lower.endsWith(".gguf") || backend === "llama.cpp" || backend === "kaillm" || backend === "tundra") {
+  if (
+    lower.endsWith(".gguf") ||
+    backend === "llama.cpp" ||
+    backend === "kaillm" ||
+    backend === "tundra"
+  ) {
     return "gguf";
   }
   if (backend === "ollama") return "ollama";
@@ -902,17 +1081,28 @@ function inferFormatFromEngine(
   ) {
     return "mlx";
   }
-  if (backend === "vllm" || backend === "sglang" || backend === "ds41-fast" || backend === "hyperflare" || backend === "nemochonk") {
+  if (
+    backend === "vllm" ||
+    backend === "sglang" ||
+    backend === "ds41-fast" ||
+    backend === "hyperflare" ||
+    backend === "nemochonk"
+  ) {
     return "safetensors";
   }
   return "unknown";
+}
+
+function statePriority(s: ModelEntryStates): number {
+  return (s.active ? 8 : 0) + (s.loaded ? 4 : 0) + (s.catalog ? 2 : 0) + (s.cached ? 1 : 0);
 }
 
 /**
  * Build unified read-only `GET /api/agent/models` response combining:
  * - On-disk cached models ONLY from nodes opted in via `scanModelCaches: true`
  * - Live-served engine models (`catalog` / `loaded` / `active`) across fresh online nodes
- *   (merged with matching cached entries when both exist on the same node).
+ *   (only suppressing a served entry on exact normalized match to a cached entry, never
+ *   on loose fuzzy matching, and preserving active state across multiple endpoints!).
  */
 export function buildAgentModelsResponse(
   snapshot: ClusterSnapshot,
@@ -946,13 +1136,15 @@ export function buildAgentModelsResponse(
       freshOnline &&
       raw &&
       raw.scannedAt !== null &&
-      (raw.status === "ok" || raw.status === "partial" || raw.status === "truncated")
+      (raw.status === "ok" ||
+        raw.status === "partial" ||
+        raw.status === "truncated")
     ) {
       scannedNodes += 1;
     }
 
     const nodeCachedEntries: AgentModelEntry[] = [];
-    const matchedEngineModels = new Set<string>();
+    const exactMatchedEngineModels = new Set<string>();
 
     // 1. On-disk cached models (STRICTLY opt-in nodes only!)
     if (
@@ -960,30 +1152,38 @@ export function buildAgentModelsResponse(
       freshOnline &&
       raw &&
       Array.isArray(raw.models) &&
-      (raw.status === "ok" || raw.status === "partial" || raw.status === "truncated")
+      (raw.status === "ok" ||
+        raw.status === "partial" ||
+        raw.status === "truncated")
     ) {
       for (const entry of raw.models) {
         const match = matchLiveEngineStates(entry, node, freshOnline);
-        if (match.states.catalog || match.states.loaded || match.states.active) {
+        if (
+          match.states.catalog ||
+          match.states.loaded ||
+          match.states.active
+        ) {
           for (const eng of node.engines) {
-            if (eng.status === "offline") continue;
+            if (eng.status === "offline" || eng.role === "sidecar") continue;
             const sets = collectEngineModelSets(eng);
             for (const m of [...sets.catalog, ...sets.loaded, ...sets.active]) {
-              if (doesModelMatchEngineModelId(entry, m)) {
-                matchedEngineModels.add(`${eng.id}\0${m.toLowerCase()}`);
+              // Suppress live engine row ONLY on exact normalized match (never loose fuzzy match!)
+              if (isExactModelMatchForEngineModelId(entry, m)) {
+                exactMatchedEngineModels.add(`${eng.id}\0${m.toLowerCase()}`);
               }
             }
           }
         }
+        const safeServed = sanitizePublicServedModel(match.servedModel);
         nodeCachedEntries.push({
           nodeId: node.id,
           nodeName: node.name,
           platform: node.platform,
           modelId: sanitizeModelDisplayName(entry.modelId),
           displayName: sanitizeModelDisplayName(entry.displayName),
-          ...(match.servedModel ? { servedModel: match.servedModel } : {}),
+          ...(safeServed ? { servedModel: safeServed } : {}),
           format: entry.format,
-          quantization: entry.quantization,
+          quantization: sanitizeAllowedQuantization(entry.quantization),
           rootKind: entry.rootKind,
           rootLabel: entry.rootLabel,
           logicalBytes: entry.logicalBytes,
@@ -998,10 +1198,10 @@ export function buildAgentModelsResponse(
       }
     }
 
-    // 2. Live-served engine models not already represented by a cached entry on this node
-    const nodeServedEntries: AgentModelEntry[] = [];
+    // 2. Live-served engine models not exact-matched to a cached entry on this node.
+    // Key by (engineId/endpoint, model) so active state on endpoint #2 is NEVER lost to idle endpoint #1!
+    const servedByKey = new Map<string, AgentModelEntry>();
     if (freshOnline && Array.isArray(node.engines)) {
-      const seenServedKey = new Set<string>();
       for (const eng of node.engines) {
         if (eng.status === "offline" || eng.role === "sidecar") continue;
         const sets = collectEngineModelSets(eng);
@@ -1017,21 +1217,20 @@ export function buildAgentModelsResponse(
         ).filter((m) => typeof m === "string" && m.trim().length > 0);
 
         for (const m of primaryModels) {
-          if (matchedEngineModels.has(`${eng.id}\0${m.toLowerCase()}`)) {
+          if (exactMatchedEngineModels.has(`${eng.id}\0${m.toLowerCase()}`)) {
             continue;
           }
-          const dedupKey = `${eng.backend}\0${m.toLowerCase()}`;
-          if (seenServedKey.has(dedupKey)) continue;
-          seenServedKey.add(dedupKey);
-
           const safeName = sanitizeModelDisplayName(m);
           const inCatalog = sets.catalog.includes(m);
           const inLoaded = sets.loaded.includes(m);
           const inActive = sets.active.includes(m);
           const servedForEntry =
-            sets.servedModel && eng.model === m ? sets.servedModel : null;
+            sets.servedModel && eng.model === m
+              ? sanitizePublicServedModel(sets.servedModel)
+              : null;
 
-          nodeServedEntries.push({
+          const dedupKey = `${eng.id || eng.endpoint || eng.backend}\0${safeName.toLowerCase()}`;
+          const candidate: AgentModelEntry = {
             nodeId: node.id,
             nodeName: node.name,
             platform: node.platform,
@@ -1039,7 +1238,9 @@ export function buildAgentModelsResponse(
             displayName: safeName,
             ...(servedForEntry ? { servedModel: servedForEntry } : {}),
             format: inferFormatFromEngine(eng.backend, safeName),
-            quantization: extractGgufQuantization(safeName),
+            quantization: sanitizeAllowedQuantization(
+              extractGgufQuantization(safeName),
+            ),
             rootKind: null,
             rootLabel: null,
             logicalBytes: null,
@@ -1055,12 +1256,30 @@ export function buildAgentModelsResponse(
               loaded: inLoaded,
               active: inActive,
             },
-          });
+          };
+
+          const prev = servedByKey.get(dedupKey);
+          if (!prev) {
+            servedByKey.set(dedupKey, candidate);
+          } else {
+            const mergedStates: ModelEntryStates = {
+              cached: prev.states.cached || candidate.states.cached,
+              catalog: prev.states.catalog || candidate.states.catalog,
+              loaded: prev.states.loaded || candidate.states.loaded,
+              active: prev.states.active || candidate.states.active,
+            };
+            const preferCandidate =
+              statePriority(candidate.states) > statePriority(prev.states);
+            servedByKey.set(dedupKey, {
+              ...(preferCandidate ? candidate : prev),
+              states: mergedStates,
+            });
+          }
         }
       }
     }
 
-    const combinedForNode = [...nodeCachedEntries, ...nodeServedEntries];
+    const combinedForNode = [...nodeCachedEntries, ...servedByKey.values()];
     for (const item of combinedForNode) {
       if (filters?.node && !matchesNodeFilter(node, cfg, filters.node)) {
         continue;
@@ -1087,9 +1306,7 @@ export function buildAgentModelsResponse(
   }
 
   allEntries.sort((a, b) => {
-    const score = (s: ModelEntryStates) =>
-      (s.active ? 8 : 0) + (s.loaded ? 4 : 0) + (s.catalog ? 2 : 0) + (s.cached ? 1 : 0);
-    const diff = score(b.states) - score(a.states);
+    const diff = statePriority(b.states) - statePriority(a.states);
     if (diff !== 0) return diff;
     return (
       a.nodeId.localeCompare(b.nodeId) ||

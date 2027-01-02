@@ -459,9 +459,13 @@ function validateOptionalModelDirs(val: unknown): string[] | undefined {
       );
     }
     const segments = trimmed.split("/");
-    if (trimmed.includes("..") || segments.includes("..")) {
+    if (
+      trimmed.includes("..") ||
+      segments.includes("..") ||
+      segments.includes(".")
+    ) {
       throw new ConfigValidationError(
-        "Invalid modelDirs entry: path traversal ('..') is forbidden",
+        "Invalid modelDirs entry: dot segments ('.' or '..') are forbidden",
       );
     }
     const normalized =

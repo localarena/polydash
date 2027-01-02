@@ -1433,13 +1433,16 @@ export class ClusterManager {
 
   private getFreshOnlineNodeIds(nowMs = Date.now()): Set<string> {
     const out = new Set<string>();
-    const snap = this.lastSnapshot;
-    if (!snap) return out;
+    const pollIntervalMs = this.configStore.getPollIntervalMs() || 2500;
     const staleMs = Math.max(
       NODE_STALE_MS,
-      getNodeStaleThresholdMs(snap.pollIntervalMs || 2500),
+      getNodeStaleThresholdMs(pollIntervalMs),
     );
-    for (const node of snap.nodes) {
+    // Read live collector snapshots directly so a freshly swapped/recreated
+    // collector (initializing: true, observedAt: null) is NEVER treated as
+    // online using a stale pre-swap ClusterSnapshot.
+    for (const [nodeId, entry] of this.schedulers.entries()) {
+      const node = entry.collector.getLastSnapshot();
       const obs = node.observedAt ?? node.lastSeenTs;
       if (
         node.status === "online" &&
@@ -1448,7 +1451,7 @@ export class ClusterManager {
         typeof obs === "number" &&
         nowMs - obs <= staleMs
       ) {
-        out.add(node.id);
+        out.add(nodeId);
       }
     }
     return out;

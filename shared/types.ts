@@ -2283,6 +2283,8 @@ export interface ModelInventoryEntry {
   contentDigest: string | null;
   revision: string | null;
   shardCount: number | null;
+  /** Optional opaque backing-object identity (hashed sorted `dev:ino` set) distinguishing shared-blob/hardlink aliases from independent physical copies. */
+  backingKey?: string | null;
   states: ModelEntryStates;
 }
 
@@ -2320,6 +2322,8 @@ export interface DuplicateCandidateCopy {
   rootLabel: string;
   logicalBytes: number;
   allocatedBytes: number | null;
+  /** True when this copy shares physical backing storage with another copy on the same node (e.g. Ollama tag alias or hardlink). */
+  sharedBacking?: boolean;
   states: ModelEntryStates;
 }
 
@@ -2332,6 +2336,8 @@ export interface DuplicateCandidateGroup {
   evidence: string;
   copies: DuplicateCandidateCopy[];
   copyCount: number;
+  /** Distinct independently backed physical copies across nodes (same-node shared-backing aliases count once). */
+  distinctPhysicalCopies?: number;
   totalLogicalBytes: number;
   excessLogicalBytes: number;
 }

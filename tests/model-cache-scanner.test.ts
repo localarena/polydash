@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net, { type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import type { Socket } from "node:net";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import type {
   ClusterSnapshot,
@@ -19,6 +21,8 @@ import {
   buildAgentModelsResponse,
   buildModelInventoryOverview,
   computeDuplicateCandidates,
+  sanitizeAllowedQuantization,
+  sanitizePublicServedModel,
 } from "../shared/modelInventory.ts";
 import {
   buildModelScanScript,
@@ -26,6 +30,7 @@ import {
   ModelCacheScanner,
   parseModelScanIntervalMs,
   parseModelScanOutput,
+  wrapPosixShCommand,
   type ModelScanExecFn,
 } from "../server/collectors/modelCacheScanner.ts";
 import { localExec } from "../server/collectors/ssh.ts";
@@ -365,10 +370,10 @@ test("ModelCacheScanner enforces whole-node output budget (<4 MiB), global concu
 
   // 2a. Script-reported truncation forces truncated=true & orphanBlobCandidateBytes=null
   const truncOut = [
-    "ROOT_SCANNED\tollama\tollama",
-    `OLLAMA_BLOB\tollama\tsha256-${validShaA}\t1:10\t1000\t1024`,
-    `OLLAMA_BLOB\tollama\tsha256-${validShaB}\t1:11\t5000\t5120`,
-    `OLLAMA_MANIFEST\tollama\tregistry.ollama.ai/library/qwen3/8b\t${manifestJson}`,
+    "ROOT_SCANNED\tr1\tollama\tollama",
+    `OLLAMA_BLOB\tr1\tollama\tsha256-${validShaA}\t1:10\t1000\t1024`,
+    `OLLAMA_BLOB\tr1\tollama\tsha256-${validShaB}\t1:11\t5000\t5120`,
+    `OLLAMA_MANIFEST\tr1\tollama\tregistry.ollama.ai/library/qwen3/8b\t${manifestJson}`,
     "BUDGET_TRUNCATED\tentries",
   ].join("\n");
 
@@ -391,7 +396,7 @@ test("ModelCacheScanner enforces whole-node output budget (<4 MiB), global concu
   // 2b. Output exceeding MODEL_SCAN_MAX_OUTPUT_BYTES (< 4 MiB) is truncated in scanner
   assert.ok(MODEL_SCAN_MAX_OUTPUT_BYTES < 4 * 1024 * 1024);
   const oversized =
-    okOut + "\n" + "DIR_FILE\tcustom\tcustom-1\tpad.gguf\t1:99\t10\t512\n".repeat(40_000);
+    okOut + "\n" + "DIR_FILE\tr2\tcustom\tcustom-1\tpad.gguf\t1:99\t10\t512\n".repeat(40_000);
   assert.ok(Buffer.byteLength(oversized, "utf8") > MODEL_SCAN_MAX_OUTPUT_BYTES);
 
   let inFlight = 0;
@@ -637,6 +642,8 @@ test("ConfigStore validates modelDirs/scanModelCaches, persists 0600, and preser
       { label: "non-boolean scanModelCaches", patch: { scanModelCaches: "yes" } },
       { label: "relative path", patch: { modelDirs: ["models/gguf"] } },
       { label: "traversal ..", patch: { modelDirs: ["/mnt/models/../etc"] } },
+      { label: "dot segment /./", patch: { modelDirs: ["/mnt/./models"] } },
+      { label: "trailing dot /.", patch: { modelDirs: ["/mnt/models/."] } },
       { label: "shell backtick", patch: { modelDirs: ["/mnt/`id`"] } },
       { label: "shell dollar", patch: { modelDirs: ["/mnt/$HOME"] } },
       { label: "shell semicolon", patch: { modelDirs: ["/mnt/a;rm -rf /"] } },
@@ -692,37 +699,37 @@ test("parseModelScanOutput handles HF symlink dedup + escape rejection + .incomp
       {
         mediaType: "application/vnd.ollama.image.model",
         digest: `sha256:${olShaModel}`,
-        size: 18_000_000_000,
+        size: 18_000,
       },
     ],
   });
 
   const stdout = [
     // Network root skipped safely
-    "ROOT_SKIP_UNSAFE\tcustom\tcustom-1\tnetwork-fs",
+    "ROOT_SKIP_UNSAFE\tcustom\tcustom-1\tnon-local-fs",
     // HF cache with symlink dedup, escaping symlink rejected, .incomplete tracked separately, MLX config.json
-    "ROOT_SCANNED\thf-cache\thf-cache",
-    `HF_BLOB\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${blobSha1}\t10:1\t10000\t12288\t0`,
-    `HF_BLOB\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${blobSha2}\t10:2\t8000\t8192\t0`,
-    `HF_BLOB\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${blobSha3}.incomplete\t10:3\t2500\t4096\t1`,
-    `HF_REF\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}`,
+    "ROOT_SCANNED\tr1\thf-cache\thf-cache",
+    `HF_BLOB\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${blobSha1}\t10:1\t10000\t12288\t0`,
+    `HF_BLOB\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${blobSha2}\t10:2\t8000\t8192\t0`,
+    `HF_BLOB\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${blobSha3}.incomplete\t10:3\t2500\t4096\t1`,
+    `HF_REF\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}`,
     // Two snapshot symlinks pointing to same blob + malicious escaping symlink
-    `HF_SNAP_FILE\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}\tmodel-00001-of-00002.safetensors\tlink\t../../blobs/${blobSha1}\t0:0\t0\t-1`,
-    `HF_SNAP_FILE\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}\tmodel-00002-of-00002.safetensors\tlink\t../../blobs/${blobSha2}\t0:0\t0\t-1`,
-    `HF_SNAP_FILE\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}\talias.safetensors\tlink\t../../blobs/${blobSha1}\t0:0\t0\t-1`,
-    `HF_SNAP_FILE\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}\tevil.gguf\tlink\t../../../../etc/passwd\t0:0\t0\t-1`,
-    `HF_CONFIG\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t{"model_type":"qwen3","quantization":{"group_size":64,"bits":4}}`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}\tmodel-00001-of-00002.safetensors\tlink\t../../blobs/${blobSha1}\t0:0\t0\t-1`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}\tmodel-00002-of-00002.safetensors\tlink\t../../blobs/${blobSha2}\t0:0\t0\t-1`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}\talias.safetensors\tlink\t../../blobs/${blobSha1}\t0:0\t0\t-1`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t${revHex}\tevil.gguf\tlink\t../../../../etc/passwd\t0:0\t0\t-1`,
+    `HF_CONFIG\tr1\thf-cache\tmodels--mlx-community--Qwen3-32B-4bit\t{"model_type":"qwen3","quantization":{"group_size":64,"bits":4}}`,
     // Ollama system root (/usr/share/ollama/.ollama/models)
-    "ROOT_SCANNED\tollama\tollama-system",
-    `OLLAMA_BLOB\tollama-system\tsha256-${olShaCfg}\t10:20\t512\t4096`,
-    `OLLAMA_BLOB\tollama-system\tsha256-${olShaModel}\t10:21\t18000\t20480`,
-    `OLLAMA_BLOB\tollama-system\tsha256-${olShaOrphan}\t10:22\t7777\t8192`,
-    `OLLAMA_MANIFEST\tollama-system\tregistry.ollama.ai/library/llama3.3/70b\t${olManifest}`,
-    // Custom directory: arbitrary *.safetensors WITHOUT MLX evidence MUST stay "safetensors" (NOT "mlx"!)
-    "ROOT_SCANNED\tcustom\tcustom-2",
-    "DIR_FILE\tcustom\tcustom-2\tplain-hf-weights/model-00001-of-00002.safetensors\t10:30\t5000\t8192",
-    "DIR_FILE\tcustom\tcustom-2\tplain-hf-weights/model-00002-of-00002.safetensors\t10:31\t5000\t8192",
-    `DIR_CONFIG\tcustom\tcustom-2\tplain-hf-weights\t{"model_type":"llama","architectures":["LlamaForCausalLM"]}`,
+    "ROOT_SCANNED\tr2\tollama\tollama-system",
+    `OLLAMA_BLOB\tr2\tollama-system\tsha256-${olShaCfg}\t10:20\t512\t4096`,
+    `OLLAMA_BLOB\tr2\tollama-system\tsha256-${olShaModel}\t10:21\t18000\t20480`,
+    `OLLAMA_BLOB\tr2\tollama-system\tsha256-${olShaOrphan}\t10:22\t7777\t8192`,
+    `OLLAMA_MANIFEST\tr2\tollama-system\tregistry.ollama.ai/library/llama3.3/70b\t${olManifest}`,
+    // Custom directory: arbitrary *.safetensors WITHOUT MLX evidence MUST stay "safetensors" AND emit opaque custom-model ID!
+    "ROOT_SCANNED\tr3\tcustom\tcustom-2",
+    "DIR_FILE\tr3\tcustom\tcustom-2\tplain-hf-weights/model-00001-of-00002.safetensors\t10:30\t5000\t8192",
+    "DIR_FILE\tr3\tcustom\tcustom-2\tplain-hf-weights/model-00002-of-00002.safetensors\t10:31\t5000\t8192",
+    `DIR_CONFIG\tr3\tcustom\tcustom-2\tplain-hf-weights\t{"model_type":"llama","architectures":["LlamaForCausalLM"]}`,
   ].join("\n");
 
   const inv = parseModelScanOutput(stdout, makeNodeConfig({ id: "spark-1" }), {
@@ -756,11 +763,13 @@ test("parseModelScanOutput handles HF symlink dedup + escape rejection + .incomp
   assert.equal(olEntry.contentDigest, `sha256:${olShaModel}`);
   assert.equal(olEntry.complete, true);
 
-  const plainSf = inv.models.find((m) => m.modelId === "plain-hf-weights");
+  const plainSf = inv.models.find((m) => m.rootLabel === "custom-2");
   assert.ok(plainSf);
   assert.equal(plainSf.format, "safetensors"); // NOT assumed MLX!
   assert.equal(plainSf.shardCount, 2);
   assert.equal(plainSf.logicalBytes, 10_000);
+  assert.match(plainSf.modelId, /^custom-model:[0-9a-f]{12}$/); // P0 #3 opaque custom ID!
+  assert.equal(plainSf.displayName.includes("plain-hf-weights"), false);
 });
 
 test("Generated POSIX sh script runs cleanly under /bin/sh on a local fixture without Python/jq/GNU assumptions or raw home path leaks", async () => {
@@ -841,16 +850,22 @@ test("Generated POSIX sh script runs cleanly under /bin/sh on a local fixture wi
     assert.equal(hf.quantization, "4bit");
     assert.equal(hf.incompleteBytes, 512);
 
-    const gguf = inv.models.find((m) => m.displayName === "Qwen3-8B-Q4_K_M");
+    // Custom dir GGUFs emit opaque IDs (`custom-gguf:<hash>`) while preserving shardCount, quant, aux, bytes
+    const gguf = inv.models.find(
+      (m) => m.rootLabel === "custom-1" && m.format === "gguf" && !m.auxiliary,
+    );
     assert.ok(gguf);
-    assert.equal(gguf.format, "gguf");
+    assert.match(gguf.modelId, /^custom-gguf:[0-9a-f]{12}$/);
+    assert.equal(gguf.quantization, "Q4_K_M");
     assert.equal(gguf.shardCount, 2);
     assert.equal(gguf.complete, true);
     assert.equal(gguf.logicalBytes, 3072);
-    assert.equal(gguf.rootLabel, "custom-1");
 
-    const aux = inv.models.find((m) => m.displayName === "mmproj-Qwen3-VL-F16");
+    const aux = inv.models.find(
+      (m) => m.rootLabel === "custom-1" && m.auxiliary === true,
+    );
     assert.ok(aux);
+    assert.match(aux.modelId, /^custom-gguf:[0-9a-f]{12}$/);
     assert.equal(aux.auxiliary, true);
 
     // 3. Verify symlink-to-NAS root rejection in real POSIX sh script via shadowed df
@@ -911,8 +926,8 @@ test("ClusterManager wires ModelCacheScanner cleanly and invalidates on opt-out 
     const cm = new ClusterManager(configStore, {
       modelScanExecFn: async () => ({
         stdout: [
-          "ROOT_SCANNED\tcustom\tcustom-1",
-          "DIR_FILE\tcustom\tcustom-1\tQwen3-14B-Q4_K_M.gguf\t1:77\t8000000000\t8000000000",
+          "ROOT_SCANNED\tr1\tlmstudio\tlmstudio",
+          "DIR_FILE\tr1\tlmstudio\tlmstudio\tQwen3-14B-Q4_K_M.gguf\t1:77\t8000000000\t8000000000",
         ].join("\n"),
         stderr: "",
         durationMs: 5,
@@ -1045,10 +1060,14 @@ test("P0-2..P0-5 & P1-6..P1-8: verifier regressions (glob-safe filenames, fail-c
     assert.equal(inv.orphanBlobCandidateBytes, null); // Strictly null on partial Ollama scan!
     assert.ok(inv.models);
 
-    // Glob-bracket filename parsed intact & deep path capped to <= 2 segments
-    const bracketModel = inv.models.find((m) => m.displayName === "Model-[Q4_K_M]");
+    // Glob-bracket filename parsed intact without glob crash, emitting opaque custom-gguf ID
+    const bracketModel = inv.models.find(
+      (m) => m.rootLabel === "custom-1" && m.format === "gguf",
+    );
     assert.ok(bracketModel, "Expected Model-[Q4_K_M].gguf parsed without glob expansion");
-    assert.ok(bracketModel.modelId.split("/").length <= 2);
+    assert.match(bracketModel.modelId, /^custom-gguf:[0-9a-f]{12}$/);
+    assert.equal(bracketModel.shardCount, 1);
+    assert.equal(bracketModel.logicalBytes, 2048);
 
     // Unrelated .bin/.pt ignored
     assert.equal(
@@ -1081,10 +1100,10 @@ test("P0-2..P0-5 & P1-6..P1-8: verifier regressions (glob-safe filenames, fail-c
   const blobUnused = "2".repeat(64);
   const rev = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
   const hfGgufOut = [
-    "ROOT_SCANNED\thf-cache\thf-cache",
-    `HF_BLOB\thf-cache\tmodels--org--GgufRepo\t${blobUsed}\t2:1\t5000\t8192\t0`,
-    `HF_BLOB\thf-cache\tmodels--org--GgufRepo\t${blobUnused}\t2:2\t99000\t102400\t0`,
-    `HF_SNAP_FILE\thf-cache\tmodels--org--GgufRepo\t${rev}\tModel-Q4_K_M.gguf\tlink\t../../blobs/${blobUsed}\t0:0\t0\t-1`,
+    "ROOT_SCANNED\tr1\thf-cache\thf-cache",
+    `HF_BLOB\tr1\thf-cache\tmodels--org--GgufRepo\t${blobUsed}\t2:1\t5000\t8192\t0`,
+    `HF_BLOB\tr1\thf-cache\tmodels--org--GgufRepo\t${blobUnused}\t2:2\t99000\t102400\t0`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--org--GgufRepo\t${rev}\tModel-Q4_K_M.gguf\tlink\t../../blobs/${blobUsed}\t0:0\t0\t-1`,
   ].join("\n");
   const hfGgufInv = parseModelScanOutput(hfGgufOut, makeNodeConfig());
   assert.equal(hfGgufInv.totalAllocatedBytes, 8192);
@@ -1583,8 +1602,8 @@ test("GET /api/storage and GET /api/agent/models never expose raw /Users/<name>,
     }
     return {
       stdout: [
-        "ROOT_SCANNED\tcustom\tcustom-1",
-        "DIR_FILE\tcustom\tcustom-1\tQwen3-8B-Q4_K_M.gguf\t1:100\t5000000000\t5000000000",
+        "ROOT_SCANNED\tr1\tcustom\tcustom-1",
+        "DIR_FILE\tr1\tcustom\tcustom-1\tPrivateProject/SecretInvoice-Q4_K_M.gguf\t1:100\t5000000000\t5000000000",
       ].join("\n"),
       stderr: secretStderr,
       durationMs: 10,
@@ -1656,6 +1675,8 @@ test("GET /api/storage and GET /api/agent/models never expose raw /Users/<name>,
     assert.equal(payload.includes(secretUserDir), false);
     assert.equal(payload.includes(secretLinuxDir), false);
     assert.equal(payload.includes("secret-key.pem"), false);
+    assert.equal(payload.includes("PrivateProject"), false);
+    assert.equal(payload.includes("SecretInvoice"), false);
   }
 
   const storageBody = storageRes.json() as StorageOverviewResponse;
@@ -1717,7 +1738,7 @@ test("Demo mode performs zero FS scans, surfaces Verified/Probable/Possible dupl
     // Mount full Agent API + Discovery + Refresh handler
     let clockMs = 1_750_000_000_000;
     const scanner = new ModelCacheScanner({
-      execFn: async () => ({ stdout: "ROOT_SCANNED\tcustom\tcustom-1\n", stderr: "", durationMs: 5 }),
+      execFn: async () => ({ stdout: "ROOT_SCANNED\tr1\tcustom\tcustom-1\n", stderr: "", durationMs: 5 }),
       refreshCooldownMs: 10_000,
       nowMs: () => clockMs,
     });
@@ -1811,5 +1832,850 @@ test("Demo mode performs zero FS scans, surfaces Verified/Probable/Possible dupl
     scanner.dispose();
   } finally {
     await clusterManager.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. t56 PR #21 Adversarial Review Regression Suite (P0 #1-#3, P1 #4-#9/#11, P2 #12-#14)
+// ---------------------------------------------------------------------------
+
+const __dirnameModelTests = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT_MODEL_TESTS = path.resolve(__dirnameModelTests, "..");
+
+async function canLoopbackConnect(): Promise<boolean> {
+  return await new Promise<boolean>((resolve) => {
+    const srv = net.createServer();
+    srv.once("error", () => resolve(false));
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => resolve(false));
+        return;
+      }
+      const sock = net.createConnection({ host: "127.0.0.1", port: addr.port });
+      sock.once("connect", () => {
+        sock.destroy();
+        srv.close(() => resolve(true));
+      });
+      sock.once("error", () => {
+        sock.destroy();
+        srv.close(() => resolve(false));
+      });
+    });
+  });
+}
+
+async function getFreePort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => reject(new Error("Could not allocate port")));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForHealth(child: ChildProcess, port: number): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  let stderrBuf = "";
+  child.stderr?.on("data", (d) => {
+    stderrBuf += d.toString();
+  });
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`Server exited early (${child.exitCode}): ${stderrBuf}`);
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      if (res.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Server did not become healthy in time: ${stderrBuf}`);
+}
+
+test("t56 P0 #1 & P1 #4: wrapPosixShCommand runs cleanly under /bin/zsh with empty subdirs, and HF missing-ref & stale-ref fallback scan regular snapshot files", async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "polydash-zsh-"));
+  const lmDir = path.join(tmpHome, ".lmstudio", "models");
+  try {
+    // Empty subdirs that would trigger zsh NOMATCH if not wrapped in POSIX sh -c '...'
+    fs.mkdirSync(path.join(lmDir, "empty-subdir"), { recursive: true });
+    fs.mkdirSync(path.join(tmpHome, ".cache", "mlx"), { recursive: true });
+    fs.writeFileSync(
+      path.join(lmDir, "Qwen3-14B-Q4_K_M.gguf"),
+      Buffer.alloc(2048, 1),
+    );
+
+    // P1 #4a: HF repo with MISSING refs/main and regular snapshot file
+    const hfMissingRef = path.join(
+      tmpHome,
+      ".cache",
+      "huggingface",
+      "hub",
+      "models--org--MissingRefModel",
+    );
+    const revA = "1111111111111111111111111111111111111111";
+    fs.mkdirSync(path.join(hfMissingRef, "blobs"), { recursive: true });
+    fs.mkdirSync(path.join(hfMissingRef, "snapshots", revA), { recursive: true });
+    fs.writeFileSync(
+      path.join(hfMissingRef, "snapshots", revA, "model.safetensors"),
+      Buffer.alloc(4096, 2),
+    );
+
+    // P1 #4b: HF repo with STALE refs/main pointing to nonexistent rev, falling back to real snapshot
+    const hfStaleRef = path.join(
+      tmpHome,
+      ".cache",
+      "huggingface",
+      "hub",
+      "models--org--StaleRefModel",
+    );
+    const revB = "2222222222222222222222222222222222222222";
+    fs.mkdirSync(path.join(hfStaleRef, "refs"), { recursive: true });
+    fs.mkdirSync(path.join(hfStaleRef, "snapshots", revB), { recursive: true });
+    fs.writeFileSync(
+      path.join(hfStaleRef, "refs", "main"),
+      "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
+    );
+    fs.writeFileSync(
+      path.join(hfStaleRef, "snapshots", revB, "model.safetensors"),
+      Buffer.alloc(8192, 3),
+    );
+
+    const script = buildModelScanScript({ platform: "apple-silicon" });
+    const wrappedRemoteCmd = wrapPosixShCommand(script);
+    assert.ok(wrappedRemoteCmd.startsWith("sh -c '"));
+
+    // Execute via /bin/zsh when available (macOS default login shell), otherwise /bin/sh
+    const shellBin = fs.existsSync("/bin/zsh") ? "/bin/zsh" : "/bin/sh";
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = spawn(shellBin, ["-c", wrappedRemoteCmd], {
+        env: {
+          ...process.env,
+          HOME: tmpHome,
+          HF_HOME: "",
+          HF_HUB_CACHE: "",
+          OLLAMA_MODELS: "",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const out: Buffer[] = [];
+      const err: Buffer[] = [];
+      child.stdout.on("data", (d: Buffer) => out.push(d));
+      child.stderr.on("data", (d: Buffer) => err.push(d));
+      child.on("close", (code) => {
+        if (code !== 0) {
+          reject(
+            new Error(
+              `${shellBin} exited ${code}: ${Buffer.concat(err).toString("utf8")}`,
+            ),
+          );
+        } else {
+          resolve(Buffer.concat(out).toString("utf8"));
+        }
+      });
+    });
+
+    const inv = parseModelScanOutput(
+      stdout,
+      makeNodeConfig({ id: "mac-zsh", platform: "apple-silicon" }),
+    );
+    assert.equal(inv.status, "ok");
+    assert.ok(inv.models);
+    const missingRefEntry = inv.models.find(
+      (m) => m.modelId === "org/MissingRefModel",
+    );
+    assert.ok(missingRefEntry, "Expected HF missing-ref fallback model");
+    assert.equal(missingRefEntry.logicalBytes, 4096);
+    assert.equal(missingRefEntry.revision, revA);
+
+    const staleRefEntry = inv.models.find(
+      (m) => m.modelId === "org/StaleRefModel",
+    );
+    assert.ok(staleRefEntry, "Expected HF stale-ref fallback model");
+    assert.equal(staleRefEntry.logicalBytes, 8192);
+
+    const lmEntry = inv.models.find((m) => m.displayName === "Qwen3-14B-Q4_K_M");
+    assert.ok(lmEntry);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("t56 P0 #2 & P1 #5: positive local FS allowlist rejects fuse.s3fs, bad HF ref/symlink depth rejected, and VISITED_ENTRIES truncates >2500 unrelated files", async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "polydash-p02-"));
+  const s3Dir = path.join(tmpHome, "s3-mount");
+  const fakeBinDir = path.join(tmpHome, "fakebin");
+  const noisyDir = path.join(tmpHome, "noisy-dir");
+  try {
+    // 1. Positive local FS allowlist rejects fuse.s3fs
+    fs.mkdirSync(s3Dir, { recursive: true });
+    fs.writeFileSync(path.join(s3Dir, "secret.gguf"), Buffer.alloc(1024, 1));
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeBinDir, "df"),
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        `  *"${s3Dir}"*)`,
+        '    printf "Filesystem Type 1024-blocks Used Available Capacity Mounted on\\n"',
+        '    printf "s3fs fuse.s3fs 1000000 100000 900000 10%% /mnt/s3\\n"',
+        "    exit 0 ;;",
+        "esac",
+        'exec /bin/df "$@"',
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const s3Script = buildModelScanScript({
+      platform: "dgx-spark",
+      modelDirs: [s3Dir],
+    });
+    const s3Wrapped = `export PATH='${fakeBinDir.replace(/'/g, `'\\''`)}':"$PATH"\nexport HOME='${tmpHome.replace(/'/g, `'\\''`)}'\nunset HF_HOME HF_HUB_CACHE OLLAMA_MODELS\n${s3Script}`;
+    const s3Res = await localExec(s3Wrapped, 10_000, "Allowlist fuse.s3fs check");
+    const s3Inv = parseModelScanOutput(s3Res.stdout, makeNodeConfig({ id: "s3" }));
+    assert.equal(s3Inv.rootsScanned, 0);
+    assert.equal(s3Inv.rootsSkippedUnsafe, 1);
+    assert.deepEqual(s3Inv.models, []);
+
+    // 2. HF bad symlink relative depth (`../../../../blobs/<sha>`) rejected in parser
+    const sha = "a".repeat(64);
+    const badDepthOut = [
+      "ROOT_SCANNED\tr1\thf-cache\thf-cache",
+      `HF_BLOB\tr1\thf-cache\tmodels--org--BadLink\t${sha}\t1:1\t5000\t8192\t0`,
+      `HF_SNAP_FILE\tr1\thf-cache\tmodels--org--BadLink\t12345678\tmodel.safetensors\tlink\t../../../../blobs/${sha}\t0:0\t0\t-1`,
+    ].join("\n");
+    const badDepthInv = parseModelScanOutput(badDepthOut, makeNodeConfig());
+    assert.equal(badDepthInv.models?.length, 0);
+
+    // 3. P1 #5: >2500 unrelated files trigger VISITED_ENTRIES truncation cleanly
+    fs.mkdirSync(noisyDir, { recursive: true });
+    for (let i = 0; i < 2_600; i += 1) {
+      fs.writeFileSync(path.join(noisyDir, `unrelated-${i}.txt`), "");
+    }
+    const noisyScript = buildModelScanScript({
+      platform: process.platform === "darwin" ? "apple-silicon" : "dgx-spark",
+      modelDirs: [noisyDir],
+    });
+    const noisyWrapped = `export HOME='${tmpHome.replace(/'/g, `'\\''`)}'\nunset HF_HOME HF_HUB_CACHE OLLAMA_MODELS\n${noisyScript}`;
+    const noisyRes = await localExec(noisyWrapped, 10_000, "VISITED_ENTRIES budget check");
+    const noisyInv = parseModelScanOutput(
+      noisyRes.stdout,
+      makeNodeConfig({ id: "noisy" }),
+    );
+    assert.equal(noisyInv.truncated, true);
+    assert.equal(noisyInv.status, "truncated");
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("t56 P0 #3, P1 #6, P1 #7, P1 #8: public boundary allowlists, rootKey isolation, Ollama size/partial/orphan rules, and HF mixed-format repos", () => {
+  // P0 #3: quantization allowlist & servedModel path filter
+  assert.equal(sanitizeAllowedQuantization("Q4_K_M"), "Q4_K_M");
+  assert.equal(sanitizeAllowedQuantization("4bit"), "4bit");
+  assert.equal(sanitizeAllowedQuantization("/secret/private/quant"), null);
+  assert.equal(sanitizeAllowedQuantization("arbitrary-string"), null);
+  assert.equal(sanitizePublicServedModel("kaillm"), "kaillm");
+  assert.equal(sanitizePublicServedModel("org/Qwen3-32B"), "org/Qwen3-32B");
+  assert.equal(sanitizePublicServedModel("/mnt/private/secret.gguf"), null);
+  assert.equal(sanitizePublicServedModel("a/b/c/model"), null);
+
+  // P0 #3 + P1 #6 + P1 #7:
+  // - Poisoned quant_method in HF config discarded to null
+  // - Two distinct physical Ollama roots sharing label "ollama" (`r1` vs `r2`) stay isolated
+  // - Ollama size mismatch (declared 1000 vs actual 500) -> complete: false
+  // - Ollama `sha256-*-partial` -> incompleteBytes, NEVER orphan!
+  // - Malformed Ollama digest (`sha256:../etc/passwd`) -> rejected & forces orphanBlobCandidateBytes: null
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+  const shaC = "c".repeat(64);
+  const shaD = "d".repeat(64);
+
+  const mfSizeMismatch = JSON.stringify({
+    config: { digest: `sha256:${shaA}`, size: 100 },
+    layers: [
+      {
+        mediaType: "application/vnd.ollama.image.model",
+        digest: `sha256:${shaB}`,
+        size: 1000, // actual blob is 500 -> mismatch!
+      },
+    ],
+  });
+  const mfOkR2 = JSON.stringify({
+    config: { digest: `sha256:${shaC}`, size: 100 },
+    layers: [
+      {
+        mediaType: "application/vnd.ollama.image.model",
+        digest: `sha256:${shaD}`,
+        size: 4000,
+      },
+    ],
+  });
+
+  const out1 = [
+    "ROOT_SCANNED\tr1\tollama\tollama",
+    `OLLAMA_BLOB\tr1\tollama\tsha256-${shaA}\t1:1\t100\t4096`,
+    `OLLAMA_BLOB\tr1\tollama\tsha256-${shaB}\t1:2\t500\t4096`,
+    "OLLAMA_INCOMPLETE\tr1\tollama\t1:3\t9999\t12288",
+    `OLLAMA_MANIFEST\tr1\tollama\tregistry.ollama.ai/library/mismatch/7b\t${mfSizeMismatch}`,
+    "ROOT_SCANNED\tr2\tollama\tollama",
+    `OLLAMA_BLOB\tr2\tollama\tsha256-${shaC}\t2:1\t100\t4096`,
+    `OLLAMA_BLOB\tr2\tollama\tsha256-${shaD}\t2:2\t4000\t4096`,
+    `OLLAMA_MANIFEST\tr2\tollama\tregistry.ollama.ai/library/clean/7b\t${mfOkR2}`,
+  ].join("\n");
+
+  const inv1 = parseModelScanOutput(out1, makeNodeConfig());
+  assert.equal(inv1.status, "ok");
+  assert.equal(inv1.incompleteBytes, 9999);
+  assert.equal(inv1.orphanBlobCandidateBytes, 0); // partial download was NOT counted as orphan!
+  const mmEntry = inv1.models?.find((m) => m.modelId === "mismatch:7b");
+  assert.ok(mmEntry);
+  assert.equal(mmEntry.complete, false); // declared 1000 vs actual 500!
+  assert.equal(mmEntry.contentDigest, null);
+  const cleanEntry = inv1.models?.find((m) => m.modelId === "clean:7b");
+  assert.ok(cleanEntry);
+  assert.equal(cleanEntry.complete, true);
+
+  // If ANY Ollama root is skipped unsafe -> orphanBlobCandidateBytes MUST be null!
+  const outSkippedOl = `${out1}\nROOT_SKIP_UNSAFE\tollama\tollama-system\tnon-local-fs`;
+  const invSkippedOl = parseModelScanOutput(outSkippedOl, makeNodeConfig());
+  assert.equal(invSkippedOl.orphanBlobCandidateBytes, null);
+
+  // Malformed Ollama digest rejected cleanly
+  const badDigestMf = JSON.stringify({
+    config: { digest: "sha256:../../etc/passwd", size: 10 },
+    layers: [{ digest: `sha256:${shaA}`, size: 100 }],
+  });
+  const badDigestInv = parseModelScanOutput(
+    [
+      "ROOT_SCANNED\tr1\tollama\tollama",
+      `OLLAMA_BLOB\tr1\tollama\tsha256-${shaA}\t1:1\t100\t4096`,
+      `OLLAMA_MANIFEST\tr1\tollama\tregistry.ollama.ai/library/evil/1b\t${badDigestMf}`,
+    ].join("\n"),
+    makeNodeConfig(),
+  );
+  assert.equal(badDigestInv.status, "partial");
+  assert.equal(badDigestInv.orphanBlobCandidateBytes, null);
+  assert.equal(badDigestInv.models?.length, 0);
+
+  // P1 #8: HF mixed-format repo (mmproj.gguf + 2 safetensors), config-only repo omitted,
+  // missing safetensors shard -> complete: false, partial digest coverage -> contentDigest: null,
+  // poisoned quant_method -> null
+  const rev = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+  const mixedOut = [
+    "ROOT_SCANNED\tr1\thf-cache\thf-cache",
+    // Mixed repo: mmproj.gguf + sharded safetensors (complete 2/2) + poisoned quant_method
+    `HF_BLOB\tr1\thf-cache\tmodels--org--MixedVL\t${shaA}\t3:1\t1000\t4096\t0`,
+    `HF_BLOB\tr1\thf-cache\tmodels--org--MixedVL\t${shaB}\t3:2\t5000\t8192\t0`,
+    `HF_BLOB\tr1\thf-cache\tmodels--org--MixedVL\t${shaC}\t3:3\t5000\t8192\t0`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--org--MixedVL\t${rev}\tmmproj-MixedVL-F16.gguf\tlink\t../../blobs/${shaA}\t0:0\t0\t-1`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--org--MixedVL\t${rev}\tmodel-00001-of-00002.safetensors\tlink\t../../blobs/${shaB}\t0:0\t0\t-1`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--org--MixedVL\t${rev}\tmodel-00002-of-00002.safetensors\tlink\t../../blobs/${shaC}\t0:0\t0\t-1`,
+    `HF_CONFIG\tr1\thf-cache\tmodels--org--MixedVL\t{"model_type":"qwen3","quantization_config":{"quant_method":"/private/secret"}}`,
+    // Config-only repo (0 weights) -> MUST NOT be emitted as a complete cached model!
+    `HF_BLOB\tr1\thf-cache\tmodels--org--ConfigOnly\t${shaD}\t3:4\t200\t4096\t0`,
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--org--ConfigOnly\t${rev}\tconfig.json\tlink\t../../blobs/${shaD}\t0:0\t0\t-1`,
+    // Incomplete safetensors shards (1 of 2) + regular file without sha256 -> complete: false, contentDigest: null
+    `HF_SNAP_FILE\tr1\thf-cache\tmodels--org--PartialSf\t${rev}\tmodel-00001-of-00002.safetensors\tfile\t\t3:5\t5000\t8192`,
+  ].join("\n");
+
+  const mixedInv = parseModelScanOutput(mixedOut, makeNodeConfig());
+  assert.ok(mixedInv.models);
+  assert.equal(
+    mixedInv.models.some((m) => m.modelId === "org/ConfigOnly"),
+    false,
+    "Config-only repo must not be emitted as a cached model",
+  );
+  const mmprojEntry = mixedInv.models.find((m) => m.auxiliary === true);
+  assert.ok(mmprojEntry, "Mixed repo must emit mmproj.gguf");
+  const sfEntry = mixedInv.models.find(
+    (m) => m.modelId === "org/MixedVL" && m.format === "safetensors",
+  );
+  assert.ok(sfEntry, "Mixed repo must ALSO emit safetensors weights");
+  assert.equal(sfEntry.logicalBytes, 10_000);
+  assert.equal(sfEntry.quantization, null); // Poisoned quant_method discarded!
+  assert.equal(sfEntry.complete, true);
+  assert.ok(sfEntry.contentDigest?.startsWith("sha256-set:"));
+
+  const partialSf = mixedInv.models.find((m) => m.modelId === "org/PartialSf");
+  assert.ok(partialSf);
+  assert.equal(partialSf.complete, false);
+  assert.equal(partialSf.contentDigest, null);
+});
+
+test("t56 P1 #9, P1 #11, P2 #12, P2 #13: explicit residency, org namespace isolation, multi-endpoint active preservation, drainQueue online revalidation, shared backingKey aliases, and enqueue outcome", async () => {
+  const now = 1_750_000_000_000;
+
+  // P1 #9:
+  // - Catalog-only engine (`model: null, models: ["cat1", "cat2"], residentModels: undefined`) -> catalog=true, loaded=false!
+  // - Conflicting org namespace (`other-org/Qwen3-32B` on engine vs `org/Qwen3-32B` on disk) -> NEVER merge!
+  // - Endpoint #1 idle + Endpoint #2 active for same model -> active state preserved!
+  const node = makeNodeSnapshot({
+    id: "spark-1",
+    observedAt: now,
+    engines: [
+      {
+        id: "spark-1:11434:ollama",
+        nodeId: "spark-1",
+        port: 11434,
+        endpoint: "http://192.0.2.11:11434",
+        bindAddress: "0.0.0.0",
+        via: "direct",
+        backend: "ollama",
+        version: "0.5.0",
+        role: "standalone",
+        peerNodeId: null,
+        clusterGroup: null,
+        tpSize: 1,
+        status: "online",
+        model: null,
+        models: ["cat1", "cat2"],
+        contextLength: 8192,
+        modalities: ["text"],
+        vision: false,
+        drafter: false,
+        parallelSlots: 1,
+        slots: { total: 1, running: 0, waiting: 0, prefilling: 0, decoding: 0, idle: 1 },
+        decodeTps: null,
+        prefillTps: null,
+        cachedPrefillTps: null,
+        kvCachePct: null,
+        kvCacheUsedBytes: null,
+        kvCacheTotalBytes: null,
+        kvPagesTotal: null,
+        kvPagesFree: null,
+        kvPagesCached: null,
+        prefixCacheHitPct: null,
+        mtpDraftedTotal: null,
+        mtpAcceptedTotal: null,
+        mtpAcceptPct: null,
+        ttftMedianSec: null,
+        ttftP95Sec: null,
+        tpotMedianSec: null,
+        promptTokensTotal: null,
+        cachedTokensTotal: null,
+        outputTokensTotal: null,
+        activeRequests: 0,
+        deviceMemBytes: null,
+        deviceMemPeakBytes: null,
+        uptimeSec: 10,
+      },
+      {
+        id: "spark-1:8000:vllm",
+        nodeId: "spark-1",
+        port: 8000,
+        endpoint: "http://192.0.2.11:8000",
+        bindAddress: "0.0.0.0",
+        via: "direct",
+        backend: "vllm",
+        version: "0.8.0",
+        role: "standalone",
+        peerNodeId: null,
+        clusterGroup: null,
+        tpSize: 1,
+        status: "online",
+        model: "other-org/Qwen3-32B",
+        models: ["other-org/Qwen3-32B"],
+        servedModel: "/unsafe/path/to/model",
+        residentModels: ["other-org/Qwen3-32B"],
+        currentlyActiveModels: [],
+        contextLength: 32768,
+        modalities: ["text"],
+        vision: false,
+        drafter: false,
+        parallelSlots: 4,
+        slots: { total: 4, running: 0, waiting: 0, prefilling: 0, decoding: 0, idle: 4 },
+        decodeTps: 0,
+        prefillTps: 0,
+        cachedPrefillTps: null,
+        kvCachePct: null,
+        kvCacheUsedBytes: null,
+        kvCacheTotalBytes: null,
+        kvPagesTotal: null,
+        kvPagesFree: null,
+        kvPagesCached: null,
+        prefixCacheHitPct: null,
+        mtpDraftedTotal: null,
+        mtpAcceptedTotal: null,
+        mtpAcceptPct: null,
+        ttftMedianSec: null,
+        ttftP95Sec: null,
+        tpotMedianSec: null,
+        promptTokensTotal: null,
+        cachedTokensTotal: null,
+        outputTokensTotal: null,
+        activeRequests: 0,
+        deviceMemBytes: null,
+        deviceMemPeakBytes: null,
+        uptimeSec: 10,
+      },
+      {
+        id: "spark-1:8001:vllm",
+        nodeId: "spark-1",
+        port: 8001,
+        endpoint: "http://192.0.2.11:8001",
+        bindAddress: "0.0.0.0",
+        via: "direct",
+        backend: "vllm",
+        version: "0.8.0",
+        role: "standalone",
+        peerNodeId: null,
+        clusterGroup: null,
+        tpSize: 1,
+        status: "online",
+        model: "other-org/Qwen3-32B",
+        models: ["other-org/Qwen3-32B"],
+        residentModels: ["other-org/Qwen3-32B"],
+        currentlyActiveModels: ["other-org/Qwen3-32B"],
+        contextLength: 32768,
+        modalities: ["text"],
+        vision: false,
+        drafter: false,
+        parallelSlots: 4,
+        slots: { total: 4, running: 2, waiting: 0, prefilling: 0, decoding: 2, idle: 2 },
+        decodeTps: 90,
+        prefillTps: 1500,
+        cachedPrefillTps: null,
+        kvCachePct: null,
+        kvCacheUsedBytes: null,
+        kvCacheTotalBytes: null,
+        kvPagesTotal: null,
+        kvPagesFree: null,
+        kvPagesCached: null,
+        prefixCacheHitPct: null,
+        mtpDraftedTotal: null,
+        mtpAcceptedTotal: null,
+        mtpAcceptPct: null,
+        ttftMedianSec: null,
+        ttftP95Sec: null,
+        tpotMedianSec: null,
+        promptTokensTotal: null,
+        cachedTokensTotal: null,
+        outputTokensTotal: null,
+        activeRequests: 2,
+        deviceMemBytes: null,
+        deviceMemPeakBytes: null,
+        uptimeSec: 10,
+      },
+    ],
+  });
+
+  const cachedInv: NodeModelInventory = {
+    nodeId: "spark-1",
+    nodeName: "Spark 1",
+    platform: "dgx-spark",
+    status: "ok",
+    scannedAt: now,
+    truncated: false,
+    rootsScanned: 1,
+    rootsSkippedUnsafe: 0,
+    totalLogicalBytes: 20 * GiB,
+    totalAllocatedBytes: 20 * GiB,
+    incompleteBytes: 0,
+    orphanBlobCandidateBytes: null,
+    models: [
+      {
+        id: "mdl-org-qwen",
+        modelId: "org/Qwen3-32B",
+        displayName: "org/Qwen3-32B",
+        format: "safetensors",
+        quantization: null,
+        rootKind: "hf-cache",
+        rootLabel: "hf-cache",
+        logicalBytes: 20 * GiB,
+        allocatedBytes: 20 * GiB,
+        incompleteBytes: 0,
+        complete: true,
+        auxiliary: false,
+        contentDigest: null,
+        revision: null,
+        shardCount: 4,
+        states: { cached: true, catalog: false, loaded: false, active: false },
+      },
+    ],
+  };
+
+  const agentResp = buildAgentModelsResponse(
+    makeClusterSnapshot([node], now),
+    new Map([["spark-1", cachedInv]]),
+    [makeNodeConfig({ id: "spark-1", scanModelCaches: true })],
+    { nowMs: now },
+  );
+
+  // Catalog-only models must NOT be marked loaded
+  const cat1 = agentResp.models.find((m) => m.modelId === "cat1");
+  assert.ok(cat1);
+  assert.deepEqual(cat1.states, {
+    cached: false,
+    catalog: true,
+    loaded: false,
+    active: false,
+  });
+
+  // Conflicting org namespace (`org/Qwen3-32B` vs `other-org/Qwen3-32B`) did NOT merge
+  const cachedOrg = agentResp.models.find((m) => m.modelId === "org/Qwen3-32B");
+  assert.ok(cachedOrg);
+  assert.deepEqual(cachedOrg.states, {
+    cached: true,
+    catalog: false,
+    loaded: false,
+    active: false,
+  });
+
+  // Active state on endpoint #2 (:8001) preserved and unsafe servedModel omitted!
+  const activeServed = agentResp.models.find(
+    (m) => m.modelId === "other-org/Qwen3-32B" && m.states.active,
+  );
+  assert.ok(activeServed);
+  assert.equal(activeServed.endpoint, "http://192.0.2.11:8001");
+  assert.equal(
+    agentResp.models.some((m) => m.servedModel?.includes("/unsafe/path")),
+    false,
+  );
+
+  // P2 #12: Two Ollama tags sharing exact same `backingKey` on one node report distinctPhysicalCopies=1, excessLogicalBytes=0, sharedBacking=true
+  const sharedSha = "sha256:" + "f".repeat(64);
+  const sharedBackingInv: NodeModelInventory = {
+    nodeId: "spark-1",
+    nodeName: "Spark 1",
+    platform: "dgx-spark",
+    status: "ok",
+    scannedAt: now,
+    truncated: false,
+    rootsScanned: 1,
+    rootsSkippedUnsafe: 0,
+    totalLogicalBytes: 10 * GiB,
+    totalAllocatedBytes: 5 * GiB,
+    incompleteBytes: 0,
+    orphanBlobCandidateBytes: 0,
+    models: [
+      {
+        id: "mdl-ol-latest",
+        modelId: "llama3:latest",
+        displayName: "llama3:latest",
+        format: "ollama",
+        quantization: null,
+        rootKind: "ollama",
+        rootLabel: "ollama",
+        logicalBytes: 5 * GiB,
+        allocatedBytes: 5 * GiB,
+        incompleteBytes: 0,
+        complete: true,
+        auxiliary: false,
+        contentDigest: sharedSha,
+        revision: null,
+        shardCount: null,
+        backingKey: "bk-112233445566",
+        states: { cached: true, catalog: false, loaded: false, active: false },
+      },
+      {
+        id: "mdl-ol-8b",
+        modelId: "llama3:8b",
+        displayName: "llama3:8b",
+        format: "ollama",
+        quantization: null,
+        rootKind: "ollama",
+        rootLabel: "ollama",
+        logicalBytes: 5 * GiB,
+        allocatedBytes: 5 * GiB,
+        incompleteBytes: 0,
+        complete: true,
+        auxiliary: false,
+        contentDigest: sharedSha,
+        revision: null,
+        shardCount: null,
+        backingKey: "bk-112233445566",
+        states: { cached: true, catalog: false, loaded: false, active: false },
+      },
+    ],
+  };
+  const sharedDups = computeDuplicateCandidates([sharedBackingInv]);
+  assert.equal(sharedDups.length, 1);
+  assert.equal(sharedDups[0].distinctPhysicalCopies, 1);
+  assert.equal(sharedDups[0].excessLogicalBytes, 0);
+  assert.equal(sharedDups[0].copies.every((c) => c.sharedBacking === true), true);
+
+  // P1 #11 + P2 #13: drainQueue revalidates online before launching AND already-in-flight node lands in skippedNodes
+  const pendingResolvers: Array<() => void> = [];
+  const launchedIds: string[] = [];
+  const onlineSet = new Set(["spark-1", "spark-2", "spark-3"]);
+  let clock = 1_750_000_000_000;
+  const scanner = new ModelCacheScanner({
+    maxConcurrent: 1,
+    refreshCooldownMs: 1_000,
+    nowMs: () => clock,
+    execFn: (n) =>
+      new Promise((resolve) => {
+        launchedIds.push(n.id);
+        pendingResolvers.push(() =>
+          resolve({ stdout: "", stderr: "", durationMs: 5 }),
+        );
+      }),
+  });
+  scanner.syncNodes([
+    makeNodeConfig({ id: "spark-1", scanModelCaches: true }),
+    makeNodeConfig({ id: "spark-2", scanModelCaches: true }),
+    makeNodeConfig({ id: "spark-3", scanModelCaches: true }),
+  ]);
+  scanner.start(() => onlineSet);
+
+  const firstRefresh = scanner.triggerManualRefresh({
+    onlineNodeIds: onlineSet,
+    nowMs: clock,
+  });
+  assert.deepEqual(firstRefresh.triggeredNodes, ["spark-1", "spark-2", "spark-3"]);
+  assert.deepEqual(firstRefresh.skippedNodes, []);
+  assert.deepEqual(launchedIds, ["spark-1"]);
+
+  // Second refresh after cooldown while spark-1 is in-flight & spark-2/3 are queued -> ALL skipped!
+  clock += 2_000;
+  const secondRefresh = scanner.triggerManualRefresh({
+    onlineNodeIds: onlineSet,
+    nowMs: clock,
+  });
+  assert.deepEqual(secondRefresh.triggeredNodes, []);
+  assert.deepEqual(secondRefresh.skippedNodes, ["spark-1", "spark-2", "spark-3"]);
+
+  // Node spark-2 goes offline BEFORE drainQueue gets to it -> must NOT launch!
+  onlineSet.delete("spark-2");
+  pendingResolvers.shift()!(); // Finish spark-1 -> drainQueue should skip spark-2 and launch spark-3!
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(launchedIds, ["spark-1", "spark-3"]);
+
+  for (const r of pendingResolvers) r();
+  scanner.dispose();
+});
+
+test("t56 P2 #14: Live POST /api/storage/refresh enforces production verifyMutationAuth (401/403/Origin/demo/202/429 cooldown)", async (t) => {
+  if (!(await canLoopbackConnect())) {
+    t.skip(
+      "Loopback TCP connect blocked by sandbox; re-run outside sandbox to execute live POST /api/storage/refresh auth test",
+    );
+    return;
+  }
+
+  const adminToken = "storage-refresh-admin-123";
+  const readToken = "storage-refresh-read-456";
+
+  // 1. Non-demo production server (empty temp config dir)
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), "polydash-refresh-live-"));
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(
+    process.execPath,
+    [path.join(REPO_ROOT_MODEL_TESTS, "server/index.ts")],
+    {
+      cwd: tmpCwd,
+      env: {
+        ...process.env,
+        PORT: String(port),
+        BIND_HOST: "127.0.0.1",
+        POLYDASH_DEMO: "0",
+        POLYDASH_OPENROUTER_PRICING: "0",
+        POLYDASH_TOKEN: adminToken,
+        POLYDASH_READ_TOKEN: readToken,
+        POLYDASH_AUTH_READ: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  try {
+    await waitForHealth(child, port);
+
+    // Unauthenticated -> 401
+    const unauth = await fetch(`${baseUrl}/api/storage/refresh`, {
+      method: "POST",
+    });
+    assert.equal(unauth.status, 401);
+
+    // Read-only token -> 403
+    const readRes = await fetch(`${baseUrl}/api/storage/refresh`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${readToken}` },
+    });
+    assert.equal(readRes.status, 403);
+
+    // Admin token with cross-site Origin -> 403
+    const badOrigin = await fetch(`${baseUrl}/api/storage/refresh`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        Origin: "https://evil.example",
+      },
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // Valid admin -> 202 + Cache-Control: no-store
+    const okRes = await fetch(`${baseUrl}/api/storage/refresh`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(okRes.status, 202);
+    assert.match(okRes.headers.get("cache-control") ?? "", /no-store/i);
+    const okBody = (await okRes.json()) as {
+      ok: boolean;
+      triggeredNodes: string[];
+      skippedNodes: string[];
+    };
+    assert.equal(okBody.ok, true);
+    assert.ok(Array.isArray(okBody.triggeredNodes));
+    assert.ok(Array.isArray(okBody.skippedNodes));
+
+    // Immediate second admin call -> 429 cooldown with Retry-After
+    const cooldownRes = await fetch(`${baseUrl}/api/storage/refresh`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(cooldownRes.status, 429);
+    assert.ok(Number(cooldownRes.headers.get("retry-after")) >= 1);
+  } finally {
+    child.kill("SIGTERM");
+    await new Promise<void>((resolve) => {
+      if (child.exitCode !== null) resolve();
+      else child.once("exit", () => resolve());
+    });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+
+  // 2. Demo mode server rejects POST /api/storage/refresh with 403
+  const demoPort = await getFreePort();
+  const demoChild = spawn(process.execPath, ["server/index.ts"], {
+    cwd: REPO_ROOT_MODEL_TESTS,
+    env: {
+      ...process.env,
+      PORT: String(demoPort),
+      BIND_HOST: "127.0.0.1",
+      POLYDASH_DEMO: "1",
+      POLYDASH_OPENROUTER_PRICING: "0",
+      POLYDASH_TOKEN: adminToken,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    await waitForHealth(demoChild, demoPort);
+    const demoRes = await fetch(
+      `http://127.0.0.1:${demoPort}/api/storage/refresh`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      },
+    );
+    assert.equal(demoRes.status, 403);
+  } finally {
+    demoChild.kill("SIGTERM");
+    await new Promise<void>((resolve) => {
+      if (demoChild.exitCode !== null) resolve();
+      else demoChild.once("exit", () => resolve());
+    });
   }
 });

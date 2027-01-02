@@ -4,6 +4,8 @@ import {
   type ClusterSnapshot,
   type DetectedNetworkShareNodeMount,
   type DetectedNetworkShareSummary,
+  type NodeConfig,
+  type NodeModelInventory,
   type NodeSnapshot,
   type NodeStorageHealthState,
   type NodeStorageOverview,
@@ -19,6 +21,7 @@ import {
   type StorageVolumeScope,
 } from "./types.ts";
 import { detectNodeEnergyVendor } from "./energyAccounting.ts";
+import { buildModelInventoryOverview } from "./modelInventory.ts";
 
 /** Canonical freshness windows shared across collectors, placement, and /api/storage. */
 export const STORAGE_LOCAL_MAX_AGE_MS = 60_000;
@@ -817,6 +820,8 @@ function sumOptionalDiskIo(node: NodeSnapshot): {
 export interface BuildStorageOverviewOptions {
   vendor?: StorageVendorFilter;
   nowMs?: number;
+  modelInventories?: ReadonlyMap<string, NodeModelInventory>;
+  nodeConfigs?: readonly NodeConfig[];
 }
 
 /**
@@ -1173,6 +1178,19 @@ export function buildStorageOverview(
     detectedNetworkShareCount: networkShares.length,
   };
 
+  const modelInventory =
+    options?.modelInventories !== undefined || options?.nodeConfigs !== undefined
+      ? buildModelInventoryOverview(
+          snapshot,
+          options?.modelInventories ?? new Map(),
+          {
+            vendor,
+            nowMs,
+            nodeConfigs: options?.nodeConfigs,
+          },
+        )
+      : undefined;
+
   return {
     generatedAt: snapshot.generatedAt ?? nowMs,
     vendor,
@@ -1180,5 +1198,6 @@ export function buildStorageOverview(
     nodes: nodeRows,
     networkShares,
     networkAggregateBytes,
+    ...(modelInventory !== undefined ? { modelInventory } : {}),
   };
 }

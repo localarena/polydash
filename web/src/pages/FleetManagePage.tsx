@@ -1073,6 +1073,9 @@ export function FleetManagePage() {
                                 {node.sleepTolerant && (
                                   <Pill tone="info">Sleep-tolerant</Pill>
                                 )}
+                                {node.scanModelCaches && (
+                                  <Pill tone="cyan">Model scan</Pill>
+                                )}
                                 {node.tags && node.tags.length > 0 && (
                                   <span
                                     className="mono-num text-[9.5px]"

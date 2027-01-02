@@ -1,19 +1,28 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  Copy,
+  Database,
   Gauge,
   HardDrive,
   Info,
+  Layers,
   Network,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Thermometer,
   X,
 } from 'lucide-react';
 import type {
   DetectedNetworkShareSummary,
+  DuplicateCandidateGroup,
+  DuplicateConfidence,
+  ModelEntryStates,
+  ModelInventoryOverview,
+  NodeSnapshot,
   NodeStorageHealthState,
   NodeStorageOverview,
   StorageOverviewResponse,
@@ -29,17 +38,35 @@ import {
 } from '@/components/ui/Badges';
 import {
   DASH,
+  fmtGiB,
   fmtRateBytes,
   fmtRelativeTime,
   fmtStorage,
   fmtTemp,
   isNum,
 } from '@/lib/format';
+import {
+  computeTotalOrphanBlobCandidateBytes,
+  evaluateModelFitPerNode,
+  filterModelInventoryRows,
+  flattenModelInventoryRows,
+  formatModelArtifactFormat,
+  getTruncatedInventoryNodes,
+  type FitFactorTone,
+  type FlattenedModelRow,
+  type ModelFormatFilter,
+  type ModelStateFilter,
+  type NodeFitEvaluation,
+} from '@/lib/modelLibraryView';
 import { Link } from '@/lib/router';
 import {
   buildStorageApiUrl,
+  createInitialModelCacheRefreshState,
   createInitialStorageFetchState,
+  createModelCacheRefreshController,
   startStoragePollingSession,
+  type ModelCacheRefreshController,
+  type ModelCacheRefreshState,
   type StorageFetchState,
 } from '@/lib/storageFetchController';
 import { useClusterData } from '@/lib/useClusterData';
@@ -226,15 +253,24 @@ function statusDotForNode(
 export interface StoragePageProps {
   /** Optional pre-populated overview for deterministic SSR/unit tests. */
   initialOverview?: StorageOverviewResponse | null;
+  /** Optional pre-populated target weight size (GiB) for SSR/unit tests of fit indicators. */
+  initialFitGiB?: number | null;
+  /** Optional pre-populated live node snapshots for SSR/unit tests of memory headroom. */
+  initialLiveNodes?: NodeSnapshot[] | null;
 }
 
-export function StoragePage({ initialOverview = null }: StoragePageProps) {
+export function StoragePage({
+  initialOverview = null,
+  initialFitGiB = null,
+  initialLiveNodes = null,
+}: StoragePageProps) {
   const {
     snapshot,
     vendorFilter,
     setVendorFilter,
     authRequired,
     authGeneration,
+    authStatus,
     handleUnauthorized,
   } = useClusterData();
 
@@ -256,6 +292,61 @@ export function StoragePage({ initialOverview = null }: StoragePageProps) {
   const [statusFilter, setStatusFilter] = useState<StorageStatusFilter>('all');
   const [sortBy, setSortBy] = useState<StorageSortKey>('usedPct');
   const [manualRefreshSeq, setManualRefreshSeq] = useState<number>(0);
+
+  // Model Library filters & Honest Multi-Factor Fit Checker state
+  const [modelSearch, setModelSearch] = useState<string>('');
+  const [modelFormatFilter, setModelFormatFilter] =
+    useState<ModelFormatFilter>('all');
+  const [modelStateFilter, setModelStateFilter] =
+    useState<ModelStateFilter>('all');
+  const [modelNodeFilter, setModelNodeFilter] = useState<string>('all');
+  const [fitInputGiB, setFitInputGiB] = useState<string>(() =>
+    isNum(initialFitGiB) && initialFitGiB > 0 ? String(initialFitGiB) : '',
+  );
+  const [fitSelectedModel, setFitSelectedModel] = useState<{
+    modelId: string;
+    displayName: string;
+    quantization: string | null;
+  } | null>(null);
+
+  const [modelRefreshState, setModelRefreshState] =
+    useState<ModelCacheRefreshState>(createInitialModelCacheRefreshState);
+  const modelRefreshCtrlRef = useRef<ModelCacheRefreshController | null>(null);
+
+  useEffect(() => {
+    const ctrl = createModelCacheRefreshController({
+      onStateChange: setModelRefreshState,
+      onTriggered: () => {
+        setManualRefreshSeq((s) => s + 1);
+      },
+    });
+    modelRefreshCtrlRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (modelRefreshCtrlRef.current === ctrl) {
+        modelRefreshCtrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleRescanModelCaches = useCallback(() => {
+    void modelRefreshCtrlRef.current?.trigger();
+  }, []);
+
+  const handleDismissRefreshNotice = useCallback(() => {
+    modelRefreshCtrlRef.current?.clearNotice();
+  }, []);
+
+  const handleCheckModelFit = useCallback((row: FlattenedModelRow) => {
+    if (!row.entry.complete || row.entry.logicalBytes <= 0) return;
+    const gib = Math.max(0.1, Math.round((row.entry.logicalBytes / 1024 ** 3) * 10) / 10);
+    setFitInputGiB(String(gib));
+    setFitSelectedModel({
+      modelId: row.entry.modelId,
+      displayName: row.entry.displayName,
+      quantization: row.entry.quantization,
+    });
+  }, []);
 
   // Track coarse fleet membership transitions (e.g. cold boot or node added/removed/online)
   // so `/storage` refreshes smoothly without firing on every 2.5s WebSocket tick.
@@ -348,6 +439,69 @@ export function StoragePage({ initialOverview = null }: StoragePageProps) {
   }, [activeData, searchQuery, statusFilter, sortBy]);
 
   const hasNetworkShares = (activeData?.networkShares.length ?? 0) > 0;
+  const liveNodesForFit = initialLiveNodes ?? snapshot?.nodes ?? undefined;
+  const isReadOnlySession =
+    authStatus?.authenticated === true && authStatus.role === 'read';
+
+  const modelInventory = activeData?.modelInventory;
+  const allModelRows = useMemo(
+    () => flattenModelInventoryRows(modelInventory),
+    [modelInventory],
+  );
+  const modelFilterNodes = useMemo(() => {
+    const nodes = modelInventory?.nodes ?? [];
+    return nodes.filter(
+      (n) =>
+        n.status !== 'disabled' &&
+        n.status !== 'unsupported' &&
+        ((Array.isArray(n.models) && n.models.length > 0) || n.scannedAt !== null),
+    );
+  }, [modelInventory]);
+  const effectiveModelNodeFilter =
+    modelNodeFilter === 'all' ||
+    modelFilterNodes.some((n) => n.nodeId === modelNodeFilter)
+      ? modelNodeFilter
+      : 'all';
+  const filteredModelRows = useMemo(
+    () =>
+      filterModelInventoryRows(allModelRows, {
+        search: modelSearch,
+        format: modelFormatFilter,
+        state: modelStateFilter,
+        nodeId: effectiveModelNodeFilter,
+      }),
+    [allModelRows, modelSearch, modelFormatFilter, modelStateFilter, effectiveModelNodeFilter],
+  );
+  const orphanBlobCandidateBytes = useMemo(
+    () => computeTotalOrphanBlobCandidateBytes(modelInventory),
+    [modelInventory],
+  );
+  const truncatedInventoryNodes = useMemo(
+    () => getTruncatedInventoryNodes(modelInventory),
+    [modelInventory],
+  );
+
+  const parsedFitGiB = useMemo(() => {
+    const raw = fitInputGiB.trim();
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [fitInputGiB]);
+
+  const fitEvaluations = useMemo(() => {
+    if (!activeData || parsedFitGiB === null) return [];
+    return evaluateModelFitPerNode(
+      {
+        weightGiB: parsedFitGiB,
+        modelId: fitSelectedModel?.modelId ?? null,
+        displayName: fitSelectedModel?.displayName ?? null,
+        quantization: fitSelectedModel?.quantization ?? null,
+      },
+      activeData.nodes,
+      modelInventory,
+      liveNodesForFit,
+    );
+  }, [activeData, parsedFitGiB, fitSelectedModel, modelInventory, liveNodesForFit]);
 
   const nodeStaticMetaById = useMemo(() => {
     const map = new Map<
@@ -970,6 +1124,41 @@ export function StoragePage({ initialOverview = null }: StoragePageProps) {
             )}
           </section>
 
+          {/* On-Disk Model Library, Duplicate Candidates & Honest Multi-Factor Fit Indicators */}
+          <ModelLibrarySection
+            modelInventory={modelInventory}
+            allRows={allModelRows}
+            filteredRows={filteredModelRows}
+            orphanBlobCandidateBytes={orphanBlobCandidateBytes}
+            truncatedNodes={truncatedInventoryNodes}
+            filterNodes={modelFilterNodes}
+            modelSearch={modelSearch}
+            onModelSearchChange={setModelSearch}
+            modelFormatFilter={modelFormatFilter}
+            onModelFormatFilterChange={setModelFormatFilter}
+            modelStateFilter={modelStateFilter}
+            onModelStateFilterChange={setModelStateFilter}
+            modelNodeFilter={effectiveModelNodeFilter}
+            onModelNodeFilterChange={setModelNodeFilter}
+            refreshState={modelRefreshState}
+            onRescan={handleRescanModelCaches}
+            onDismissNotice={handleDismissRefreshNotice}
+            isReadOnlySession={isReadOnlySession}
+            fitInputGiB={fitInputGiB}
+            onFitInputGiBChange={(val) => {
+              setFitInputGiB(val);
+              setFitSelectedModel(null);
+            }}
+            fitSelectedModel={fitSelectedModel}
+            onClearFitTarget={() => {
+              setFitInputGiB('');
+              setFitSelectedModel(null);
+            }}
+            onCheckModelFit={handleCheckModelFit}
+            fitEvaluations={fitEvaluations}
+            parsedFitGiB={parsedFitGiB}
+          />
+
           {/* Optional Detected Network / NAS Shares Section — HIDDEN COMPLETELY when networkShares.length === 0 */}
           {hasNetworkShares && (
             <section
@@ -1413,6 +1602,1175 @@ function NetworkShareCard({ share }: { share: DetectedNetworkShareSummary }) {
           ))}
         </div>
       </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+   MODEL LIBRARY, DUPLICATE CANDIDATES & HONEST MULTI-FACTOR FIT INDICATORS
+   ============================================================================ */
+
+const MODEL_FORMAT_OPTIONS: Array<{ key: ModelFormatFilter; label: string }> = [
+  { key: 'all', label: 'All' },
+  { key: 'gguf', label: 'GGUF' },
+  { key: 'mlx', label: 'MLX' },
+  { key: 'safetensors', label: 'Safetensors' },
+  { key: 'ollama', label: 'Ollama' },
+  { key: 'pytorch', label: 'PyTorch' },
+];
+
+const MODEL_STATE_OPTIONS: Array<{ key: ModelStateFilter; label: string }> = [
+  { key: 'all', label: 'All' },
+  { key: 'cached', label: 'Cached' },
+  { key: 'catalog', label: 'Catalog' },
+  { key: 'loaded', label: 'Loaded' },
+  { key: 'active', label: 'Active' },
+];
+
+function ModelStatePills({ states }: { states: ModelEntryStates }) {
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      {states.cached && <Pill tone="cyan">Cached</Pill>}
+      {states.catalog && <Pill tone="info">Catalog</Pill>}
+      {states.loaded && <Pill tone="violet">Loaded</Pill>}
+      {states.active && <Pill tone="success">Active</Pill>}
+    </span>
+  );
+}
+
+function confidenceBadgeProps(confidence: DuplicateConfidence): {
+  label: string;
+  tone: 'success' | 'warning' | 'info';
+} {
+  if (confidence === 'verified') {
+    return { label: 'Verified', tone: 'success' };
+  }
+  if (confidence === 'probable') {
+    return { label: 'Probable', tone: 'warning' };
+  }
+  return { label: 'Possible', tone: 'info' };
+}
+
+function fitToneToPillTone(
+  tone: FitFactorTone,
+): 'success' | 'warning' | 'danger' | 'neutral' {
+  switch (tone) {
+    case 'ok':
+      return 'success';
+    case 'tight':
+      return 'warning';
+    case 'insufficient':
+      return 'danger';
+    default:
+      return 'neutral';
+  }
+}
+
+function cachedStatusToPillTone(
+  status: NodeFitEvaluation['cached']['status'],
+): 'cyan' | 'neutral' | 'info' | 'warning' {
+  switch (status) {
+    case 'cached':
+      return 'cyan';
+    case 'scanned':
+      return 'info';
+    case 'not-cached':
+      return 'neutral';
+    case 'disabled':
+    case 'unsupported':
+    case 'unknown':
+    default:
+      return 'warning';
+  }
+}
+
+function ModelLibrarySection({
+  modelInventory,
+  allRows,
+  filteredRows,
+  orphanBlobCandidateBytes,
+  truncatedNodes,
+  filterNodes,
+  modelSearch,
+  onModelSearchChange,
+  modelFormatFilter,
+  onModelFormatFilterChange,
+  modelStateFilter,
+  onModelStateFilterChange,
+  modelNodeFilter,
+  onModelNodeFilterChange,
+  refreshState,
+  onRescan,
+  onDismissNotice,
+  isReadOnlySession,
+  fitInputGiB,
+  onFitInputGiBChange,
+  fitSelectedModel,
+  onClearFitTarget,
+  onCheckModelFit,
+  fitEvaluations,
+  parsedFitGiB,
+}: {
+  modelInventory: ModelInventoryOverview | undefined;
+  allRows: FlattenedModelRow[];
+  filteredRows: FlattenedModelRow[];
+  orphanBlobCandidateBytes: number | null;
+  truncatedNodes: Array<{
+    nodeId: string;
+    nodeName: string;
+    truncated: boolean;
+    status: string;
+  }>;
+  filterNodes: Array<{ nodeId: string; nodeName: string }>;
+  modelSearch: string;
+  onModelSearchChange: (val: string) => void;
+  modelFormatFilter: ModelFormatFilter;
+  onModelFormatFilterChange: (val: ModelFormatFilter) => void;
+  modelStateFilter: ModelStateFilter;
+  onModelStateFilterChange: (val: ModelStateFilter) => void;
+  modelNodeFilter: string;
+  onModelNodeFilterChange: (val: string) => void;
+  refreshState: ModelCacheRefreshState;
+  onRescan: () => void;
+  onDismissNotice: () => void;
+  isReadOnlySession: boolean;
+  fitInputGiB: string;
+  onFitInputGiBChange: (val: string) => void;
+  fitSelectedModel: {
+    modelId: string;
+    displayName: string;
+    quantization: string | null;
+  } | null;
+  onClearFitTarget: () => void;
+  onCheckModelFit: (row: FlattenedModelRow) => void;
+  fitEvaluations: NodeFitEvaluation[];
+  parsedFitGiB: number | null;
+}) {
+  const enabledNodes = modelInventory?.enabledNodes ?? 0;
+  const hasOptedInOrModels = enabledNodes > 0 || allRows.length > 0;
+
+  if (!hasOptedInOrModels) {
+    return (
+      <section
+        id="model-library"
+        className="panel rounded-xl px-3.5 py-3"
+        aria-label="Model Library"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <div
+              className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+              style={{
+                backgroundColor: 'var(--bg-inset)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <Database className="h-3.5 w-3.5" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h2
+                  className="text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Model Library
+                </h2>
+                <Pill tone="neutral">Opt-in</Pill>
+              </div>
+              <p
+                className="text-[11px] leading-relaxed"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                On-disk model cache scanning is opt-in per node. Enable{' '}
+                <strong style={{ color: 'var(--text-secondary)' }}>
+                  Scan local model caches
+                </strong>{' '}
+                in{' '}
+                <Link
+                  to="/fleet/manage"
+                  className="font-medium underline"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  Fleet Manage → Edit Node
+                </Link>{' '}
+                to inspect cached weights, duplicate candidates, and fit
+                headroom.
+              </p>
+            </div>
+          </div>
+          <Link
+            to="/fleet/manage"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+            style={{
+              backgroundColor: 'var(--bg-inset)',
+              border: '1px solid var(--border-subtle)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <span>Fleet Manage</span>
+            <ArrowUpRight className="h-3 w-3" />
+          </Link>
+        </div>
+      </section>
+    );
+  }
+
+  const inv = modelInventory;
+  const duplicateGroups = inv?.duplicateCandidates ?? [];
+  const totalLogicalBytes = inv?.totalLogicalBytes ?? 0;
+  const totalAllocatedBytes = inv?.totalAllocatedBytes ?? null;
+  const totalIncompleteBytes = inv?.totalIncompleteBytes ?? 0;
+  const scannedNodes = inv?.scannedNodes ?? 0;
+  const disabledNodes = inv?.disabledNodes ?? 0;
+  const unsupportedNodes = inv?.unsupportedNodes ?? 0;
+  const noticeToneStyle = (tone: 'success' | 'info' | 'warning' | 'danger') => {
+    const varName =
+      tone === 'success'
+        ? '--status-success'
+        : tone === 'warning'
+          ? '--status-warning'
+          : tone === 'danger'
+            ? '--status-danger'
+            : '--status-info';
+    return {
+      backgroundColor: `var(${varName}-soft)`,
+      border: `1px solid color-mix(in srgb, var(${varName}) 32%, transparent)`,
+      color: `var(${varName})`,
+    };
+  };
+
+  return (
+    <section
+      id="model-library"
+      className="panel space-y-3 rounded-xl p-3.5"
+      aria-label="Model Library"
+    >
+      <PanelHeader
+        title="Model Library"
+        subtitle="Opt-in on-disk model caches · sanitized IDs only"
+        icon={<Database className="h-3.5 w-3.5" />}
+        right={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Pill tone="accent">
+              {scannedNodes}/{enabledNodes} scanned
+            </Pill>
+            <button
+              type="button"
+              onClick={onRescan}
+              disabled={refreshState.refreshing || enabledNodes === 0}
+              title={
+                isReadOnlySession
+                  ? 'Requires admin permissions (read-only session)'
+                  : 'Trigger immediate rescan of opted-in online nodes (10s cooldown)'
+              }
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--bg-inset)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${refreshState.refreshing ? 'animate-spin' : ''}`}
+              />
+              <span>
+                {refreshState.refreshing ? 'Rescanning…' : 'Rescan Caches'}
+              </span>
+            </button>
+          </div>
+        }
+      />
+
+      {/* Non-blocking Rescan Caches status notice (200/202, 401/403, 429) */}
+      {refreshState.notice && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11px]"
+          style={noticeToneStyle(refreshState.notice.tone)}
+        >
+          <span>{refreshState.notice.message}</span>
+          <button
+            type="button"
+            onClick={onDismissNotice}
+            aria-label="Dismiss rescan notice"
+            className="cursor-pointer text-[10.5px] font-semibold underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Model Footprint Summary Stats */}
+      <div
+        className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5"
+        aria-label="Model Footprint Summary"
+      >
+        <div
+          className="rounded-lg px-2.5 py-2"
+          style={{
+            backgroundColor: 'var(--bg-inset)',
+            border: '1px solid var(--border-subtle)',
+          }}
+        >
+          <div
+            className="text-[9.5px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            Logical Footprint
+          </div>
+          <div
+            className="mono-num mt-1 text-sm font-bold"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {fmtGiB(totalLogicalBytes)}
+          </div>
+          <div
+            className="mono-num text-[10px]"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {allRows.length} cached {allRows.length === 1 ? 'entry' : 'entries'}
+          </div>
+        </div>
+
+        {totalAllocatedBytes !== null && (
+          <div
+            className="rounded-lg px-2.5 py-2"
+            style={{
+              backgroundColor: 'var(--bg-inset)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div
+              className="text-[9.5px] font-semibold uppercase tracking-wider"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Allocated on Disk
+            </div>
+            <div
+              className="mono-num mt-1 text-sm font-bold"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              {fmtGiB(totalAllocatedBytes)}
+            </div>
+            <div
+              className="mono-num text-[10px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              On-disk blocks reported
+            </div>
+          </div>
+        )}
+
+        <div
+          className="rounded-lg px-2.5 py-2"
+          style={{
+            backgroundColor: 'var(--bg-inset)',
+            border: '1px solid var(--border-subtle)',
+          }}
+        >
+          <div
+            className="text-[9.5px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            Scan Coverage
+          </div>
+          <div
+            className="mono-num mt-1 text-sm font-bold"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {scannedNodes}/{enabledNodes}{' '}
+            <span
+              className="text-[11px] font-medium"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              opted-in
+            </span>
+          </div>
+          <div
+            className="mono-num text-[10px]"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {[
+              disabledNodes > 0 ? `${disabledNodes} disabled` : null,
+              unsupportedNodes > 0 ? `${unsupportedNodes} HTTP-only` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ') || 'All opted-in nodes covered'}
+          </div>
+        </div>
+
+        {totalIncompleteBytes > 0 && (
+          <div
+            className="rounded-lg px-2.5 py-2"
+            style={{
+              backgroundColor: 'var(--status-warning-soft)',
+              border:
+                '1px solid color-mix(in srgb, var(--status-warning) 30%, transparent)',
+            }}
+          >
+            <div
+              className="text-[9.5px] font-semibold uppercase tracking-wider"
+              style={{ color: 'var(--status-warning)' }}
+            >
+              Incomplete Downloads
+            </div>
+            <div
+              className="mono-num mt-1 text-sm font-bold"
+              style={{ color: 'var(--status-warning)' }}
+            >
+              {fmtGiB(totalIncompleteBytes)}
+            </div>
+            <div
+              className="mono-num text-[10px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Partial / resumable files
+            </div>
+          </div>
+        )}
+
+        {orphanBlobCandidateBytes !== null && (
+          <div
+            className="rounded-lg px-2.5 py-2"
+            style={{
+              backgroundColor: 'var(--bg-inset)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div
+              className="text-[9.5px] font-semibold uppercase tracking-wider"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Orphan Blob Candidates
+            </div>
+            <div
+              className="mono-num mt-1 text-sm font-bold"
+              style={{ color: 'var(--status-warning)' }}
+            >
+              {fmtGiB(orphanBlobCandidateBytes)}
+            </div>
+            <div
+              className="mono-num text-[10px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Unreferenced Ollama blobs (complete scans)
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Explicit Truncated / Scan Warning Strip */}
+      {truncatedNodes.length > 0 && (
+        <div
+          className="flex flex-wrap items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px]"
+          style={{
+            backgroundColor: 'var(--status-warning-soft)',
+            border:
+              '1px solid color-mix(in srgb, var(--status-warning) 32%, transparent)',
+            color: 'var(--status-warning)',
+          }}
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span className="font-medium">Truncated cache scan:</span>
+          {truncatedNodes.map((n) => (
+            <span
+              key={n.nodeId}
+              className="inline-flex items-center gap-1"
+            >
+              <Link
+                to={`/node/${encodeURIComponent(n.nodeId)}`}
+                className="font-semibold underline"
+              >
+                {n.nodeName}
+              </Link>
+              <Pill tone="warning">Truncated</Pill>
+            </span>
+          ))}
+          <span style={{ color: 'var(--text-secondary)' }}>
+            — entry cap reached; orphan blob counts omitted for truncated nodes.
+          </span>
+        </div>
+      )}
+
+      {/* Search + Format + Independent State + Node Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <div
+            className="flex min-w-[180px] flex-1 items-center gap-1.5 rounded-lg px-2 py-1 sm:max-w-[260px]"
+            style={{
+              backgroundColor: 'var(--bg-inset)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <Search
+              className="h-3.5 w-3.5 shrink-0"
+              style={{ color: 'var(--text-muted)' }}
+            />
+            <input
+              type="text"
+              value={modelSearch}
+              onChange={(e) => onModelSearchChange(e.target.value)}
+              placeholder="Filter models, quant, root…"
+              aria-label="Filter cached models"
+              className="w-full bg-transparent text-[11.5px] outline-none placeholder:text-[var(--text-muted)]"
+              style={{ color: 'var(--text-primary)' }}
+            />
+            {modelSearch && (
+              <button
+                type="button"
+                onClick={() => onModelSearchChange('')}
+                aria-label="Clear model search"
+                className="cursor-pointer rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          {/* Format filter */}
+          <div
+            className="inline-flex flex-wrap items-center gap-0.5 rounded-lg p-0.5"
+            style={{
+              backgroundColor: 'var(--bg-inset)',
+              border: '1px solid var(--border-subtle)',
+            }}
+            role="group"
+            aria-label="Filter models by format"
+          >
+            {MODEL_FORMAT_OPTIONS.map((opt) => {
+              const active = modelFormatFilter === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => onModelFormatFilterChange(opt.key)}
+                  aria-pressed={active}
+                  className="cursor-pointer rounded-md px-2 py-0.5 text-[10.5px] font-medium transition-colors"
+                  style={
+                    active
+                      ? {
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                          boxShadow: 'inset 0 0 0 1px var(--accent-border)',
+                        }
+                      : { color: 'var(--text-secondary)' }
+                  }
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Independent State filter */}
+          <div
+            className="inline-flex flex-wrap items-center gap-0.5 rounded-lg p-0.5"
+            style={{
+              backgroundColor: 'var(--bg-inset)',
+              border: '1px solid var(--border-subtle)',
+            }}
+            role="group"
+            aria-label="Filter models by state"
+          >
+            {MODEL_STATE_OPTIONS.map((opt) => {
+              const active = modelStateFilter === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => onModelStateFilterChange(opt.key)}
+                  aria-pressed={active}
+                  className="cursor-pointer rounded-md px-2 py-0.5 text-[10.5px] font-medium transition-colors"
+                  style={
+                    active
+                      ? {
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                          boxShadow: 'inset 0 0 0 1px var(--accent-border)',
+                        }
+                      : { color: 'var(--text-secondary)' }
+                  }
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Node filter dropdown */}
+        {filterNodes.length > 0 && (
+          <label className="inline-flex shrink-0 items-center gap-1.5 text-[11px]">
+            <span style={{ color: 'var(--text-muted)' }}>Node:</span>
+            <select
+              value={modelNodeFilter}
+              onChange={(e) => onModelNodeFilterChange(e.target.value)}
+              aria-label="Filter models by node"
+              className="cursor-pointer rounded-lg px-2 py-1 text-[11px] font-medium outline-none"
+              style={{
+                backgroundColor: 'var(--bg-inset)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <option value="all">All nodes ({filterNodes.length})</option>
+              {filterNodes.map((n) => (
+                <option key={n.nodeId} value={n.nodeId}>
+                  {n.nodeName}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+
+      {/* Model Rows */}
+      {allRows.length === 0 ? (
+        <div
+          className="rounded-lg px-3 py-6 text-center text-[11.5px]"
+          style={{
+            backgroundColor: 'var(--bg-inset)',
+            border: '1px dashed var(--border-subtle)',
+            color: 'var(--text-muted)',
+          }}
+        >
+          No cached models discovered yet across opted-in nodes. Click{' '}
+          <strong style={{ color: 'var(--text-secondary)' }}>
+            Rescan Caches
+          </strong>{' '}
+          or wait for the next background scan.
+        </div>
+      ) : filteredRows.length === 0 ? (
+        <div
+          className="rounded-lg px-3 py-6 text-center text-[11.5px]"
+          style={{
+            backgroundColor: 'var(--bg-inset)',
+            border: '1px solid var(--border-subtle)',
+            color: 'var(--text-muted)',
+          }}
+        >
+          <div>No models match the active filters.</div>
+          <button
+            type="button"
+            onClick={() => {
+              onModelSearchChange('');
+              onModelFormatFilterChange('all');
+              onModelStateFilterChange('all');
+              onModelNodeFilterChange('all');
+            }}
+            className="mt-2 cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-medium"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              color: 'var(--text-primary)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            Reset model filters
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-1.5" aria-label="Cached Models List">
+          {filteredRows.map((row) => {
+            const { entry } = row;
+            const hasIncomplete = !entry.complete || entry.incompleteBytes > 0;
+            return (
+              <div
+                key={row.key}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-2"
+                style={{
+                  backgroundColor: 'var(--bg-inset)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className="mono-num truncate text-[12px] font-semibold"
+                      style={{ color: 'var(--text-primary)' }}
+                      title={entry.displayName}
+                    >
+                      {entry.displayName}
+                    </span>
+                    <Pill tone="neutral">
+                      {formatModelArtifactFormat(entry.format)}
+                    </Pill>
+                    {entry.quantization && (
+                      <Pill tone="accent">{entry.quantization}</Pill>
+                    )}
+                    {entry.auxiliary && <Pill tone="neutral">Auxiliary</Pill>}
+                    <ModelStatePills states={entry.states} />
+                    {hasIncomplete && (
+                      <Pill tone="warning">
+                        Incomplete
+                        {entry.incompleteBytes > 0
+                          ? ` (${fmtGiB(entry.incompleteBytes)})`
+                          : ''}
+                      </Pill>
+                    )}
+                    {entry.shardCount !== null && entry.shardCount > 1 && (
+                      <Pill tone={!entry.complete ? 'warning' : 'neutral'}>
+                        {entry.shardCount} shards
+                        {!entry.complete ? ' (partial)' : ''}
+                      </Pill>
+                    )}
+                    {row.nodeTruncated && <Pill tone="warning">Truncated</Pill>}
+                  </div>
+
+                  <div
+                    className="mono-num flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <Link
+                      to={`/node/${encodeURIComponent(row.nodeId)}`}
+                      className="font-medium hover:underline"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {row.nodeName}
+                    </Link>
+                    <span>root: {entry.rootLabel}</span>
+                    {entry.revision && (
+                      <span>rev {entry.revision.slice(0, 8)}</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <div className="mono-num text-right text-[11px]">
+                    <div
+                      className="font-semibold"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {fmtGiB(entry.logicalBytes)}{' '}
+                      <span
+                        className="text-[9.5px] font-normal"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        logical
+                      </span>
+                    </div>
+                    {entry.allocatedBytes !== null && (
+                      <div
+                        className="text-[10px]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        alloc {fmtGiB(entry.allocatedBytes)}
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onCheckModelFit(row)}
+                    disabled={!entry.complete || entry.logicalBytes <= 0}
+                    className="cursor-pointer rounded-md px-2 py-1 text-[10.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }}
+                    title={
+                      !entry.complete || entry.logicalBytes <= 0
+                        ? 'Unavailable for incomplete artifacts — partial byte size cannot estimate full weight size'
+                        : 'Check single-filesystem disk headroom, memory headroom, and cache status across nodes'
+                    }
+                  >
+                    Check fit
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Duplicate Candidates Panel — ONLY shown when duplicateCandidates.length > 0 */}
+      {duplicateGroups.length > 0 && (
+        <DuplicateCandidatesPanel groups={duplicateGroups} />
+      )}
+
+      {/* Honest Multi-Factor Fit Indicators */}
+      <HonestFitCheckerPanel
+        fitInputGiB={fitInputGiB}
+        onFitInputGiBChange={onFitInputGiBChange}
+        fitSelectedModel={fitSelectedModel}
+        onClearFitTarget={onClearFitTarget}
+        fitEvaluations={fitEvaluations}
+        parsedFitGiB={parsedFitGiB}
+      />
+    </section>
+  );
+}
+
+function DuplicateCandidatesPanel({
+  groups,
+}: {
+  groups: DuplicateCandidateGroup[];
+}) {
+  return (
+    <div
+      id="duplicate-candidates"
+      className="space-y-2.5 border-t pt-3"
+      style={{ borderColor: 'var(--border-subtle)' }}
+      aria-label="Duplicate Candidates"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Copy
+            className="h-3.5 w-3.5"
+            style={{ color: 'var(--text-muted)' }}
+          />
+          <h3
+            className="text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Duplicate Candidates
+          </h3>
+          <Pill tone="neutral">
+            {groups.length} {groups.length === 1 ? 'group' : 'groups'}
+          </Pill>
+        </div>
+        <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+          Logical vs. allocated bytes shown — verify before deleting
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+        {groups.map((group) => {
+          const conf = confidenceBadgeProps(group.confidence);
+          const hasDistinctCount =
+            typeof group.distinctPhysicalCopies === 'number' &&
+            Number.isFinite(group.distinctPhysicalCopies);
+          const isSharedBackingOnly =
+            hasDistinctCount &&
+            group.distinctPhysicalCopies! === 1 &&
+            group.copyCount > 1;
+          const hasMixedSharedAliases =
+            hasDistinctCount &&
+            group.distinctPhysicalCopies! < group.copyCount &&
+            group.distinctPhysicalCopies! > 1;
+          return (
+            <div
+              key={group.id}
+              className="space-y-2 rounded-lg p-2.5"
+              style={{
+                backgroundColor: 'var(--bg-inset)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <Pill tone={conf.tone}>{conf.label}</Pill>
+                  <span
+                    className="mono-num truncate text-[11.5px] font-semibold"
+                    style={{ color: 'var(--text-primary)' }}
+                    title={group.canonicalModel}
+                  >
+                    {group.canonicalModel}
+                  </span>
+                  <Pill tone="neutral">
+                    {formatModelArtifactFormat(group.format)}
+                  </Pill>
+                  {group.quantization && (
+                    <Pill tone="accent">{group.quantization}</Pill>
+                  )}
+                </div>
+                {isSharedBackingOnly ? (
+                  <Pill tone="info">
+                    {group.copyCount} shared-backing aliases (1 physical copy)
+                  </Pill>
+                ) : hasMixedSharedAliases ? (
+                  <Pill tone="neutral">
+                    {group.copyCount} entries · {group.distinctPhysicalCopies}{' '}
+                    physical
+                  </Pill>
+                ) : (
+                  <Pill tone="neutral">
+                    {group.copyCount}{' '}
+                    {hasDistinctCount ? 'physical copies' : 'copies'}
+                  </Pill>
+                )}
+              </div>
+
+              <div
+                className="text-[10.5px] leading-snug"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {group.evidence}
+              </div>
+
+              <div
+                className="mono-num flex flex-wrap items-center justify-between gap-1.5 rounded-md px-2 py-1 text-[10.5px]"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  border: '1px solid var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span>
+                  Total logical:{' '}
+                  <strong style={{ color: 'var(--text-primary)' }}>
+                    {fmtGiB(group.totalLogicalBytes)}
+                  </strong>{' '}
+                  · Excess logical:{' '}
+                  <strong style={{ color: 'var(--text-primary)' }}>
+                    {fmtGiB(group.excessLogicalBytes)}
+                  </strong>
+                </span>
+                <span
+                  className="text-[10px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {isSharedBackingOnly
+                    ? 'Shared physical backing (alias/hardlink) — no extra physical copy'
+                    : group.confidence === 'verified'
+                      ? 'Actual reclaimable depends on allocated blocks/clones'
+                      : 'Logical estimate only — reclaimable bytes unverified'}
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                {group.copies.map((copy, idx) => (
+                  <div
+                    key={`${group.id}:${copy.nodeId}:${copy.rootLabel}:${idx}`}
+                    className="mono-num flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <Link
+                        to={`/node/${encodeURIComponent(copy.nodeId)}`}
+                        className="font-semibold hover:underline"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        {copy.nodeName}
+                      </Link>
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        {copy.rootLabel}
+                      </span>
+                      {copy.sharedBacking && (
+                        <Pill tone="info">Shared backing</Pill>
+                      )}
+                      <ModelStatePills states={copy.states} />
+                    </div>
+                    <span
+                      className="shrink-0"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {fmtGiB(copy.logicalBytes)} logical
+                      {copy.allocatedBytes !== null
+                        ? ` · ${fmtGiB(copy.allocatedBytes)} alloc`
+                        : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function HonestFitCheckerPanel({
+  fitInputGiB,
+  onFitInputGiBChange,
+  fitSelectedModel,
+  onClearFitTarget,
+  fitEvaluations,
+  parsedFitGiB,
+}: {
+  fitInputGiB: string;
+  onFitInputGiBChange: (val: string) => void;
+  fitSelectedModel: {
+    modelId: string;
+    displayName: string;
+    quantization: string | null;
+  } | null;
+  onClearFitTarget: () => void;
+  fitEvaluations: NodeFitEvaluation[];
+  parsedFitGiB: number | null;
+}) {
+  return (
+    <div
+      id="model-fit-checker"
+      className="space-y-2.5 border-t pt-3"
+      style={{ borderColor: 'var(--border-subtle)' }}
+      aria-label="Honest Multi-Factor Fit Indicators"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <SlidersHorizontal
+            className="h-3.5 w-3.5"
+            style={{ color: 'var(--text-muted)' }}
+          />
+          <h3
+            className="text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Multi-Factor Fit Check
+          </h3>
+          {fitSelectedModel && (
+            <Pill tone="accent">
+              <span className="inline-flex items-center gap-1">
+                <Layers className="h-2.5 w-2.5" />
+                {fitSelectedModel.displayName}
+                {fitSelectedModel.quantization
+                  ? ` (${fitSelectedModel.quantization})`
+                  : ''}
+              </span>
+            </Pill>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <label className="inline-flex items-center gap-1.5 text-[11px]">
+            <span style={{ color: 'var(--text-muted)' }}>
+              Target weights (GiB):
+            </span>
+            <input
+              type="number"
+              min={0.1}
+              step={0.5}
+              value={fitInputGiB}
+              onChange={(e) => onFitInputGiBChange(e.target.value)}
+              placeholder="e.g. 24"
+              aria-label="Target model weight size in GiB"
+              className="mono-num w-24 rounded-lg px-2 py-1 text-[11px] outline-none"
+              style={{
+                backgroundColor: 'var(--bg-inset)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            />
+          </label>
+          {(fitInputGiB || fitSelectedModel) && (
+            <button
+              type="button"
+              onClick={onClearFitTarget}
+              className="cursor-pointer rounded-md px-2 py-1 text-[10.5px] font-medium hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Explicit honesty disclaimer: never promise "will run" */}
+      <div
+        className="flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[10.5px]"
+        style={{
+          backgroundColor: 'var(--bg-inset)',
+          border: '1px solid var(--border-subtle)',
+          color: 'var(--text-muted)',
+        }}
+      >
+        <Info
+          className="mt-0.5 h-3.5 w-3.5 shrink-0"
+          style={{ color: 'var(--status-info)' }}
+        />
+        <span>
+          Compares raw weight size against the largest single local filesystem
+          (+10% headroom), available RAM/VRAM, and complete-scan cache status
+          separately.{' '}
+          <strong style={{ color: 'var(--text-secondary)' }}>
+            KV cache, context length, and runtime overhead are unknown and not
+            included.
+          </strong>
+        </span>
+      </div>
+
+      {parsedFitGiB !== null && fitEvaluations.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[600px] border-collapse text-left text-[11px]">
+            <thead>
+              <tr
+                className="border-b text-[9.5px] uppercase tracking-wider"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                <th className="py-1.5 pr-3 font-semibold">Node</th>
+                <th className="px-2 py-1.5 font-semibold">
+                  Local Disk Headroom (Single FS, +10%)
+                </th>
+                <th className="px-2 py-1.5 font-semibold">
+                  Estimated Memory Headroom
+                </th>
+                <th className="py-1.5 pl-2 font-semibold">Cached Status</th>
+              </tr>
+            </thead>
+            <tbody
+              className="divide-y"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              {fitEvaluations.map((ev) => (
+                <tr key={ev.nodeId}>
+                  <td className="py-1.5 pr-3 align-middle">
+                    <div className="flex items-center gap-1.5">
+                      <Link
+                        to={`/node/${encodeURIComponent(ev.nodeId)}`}
+                        className="font-semibold hover:underline"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {ev.nodeName}
+                      </Link>
+                      <PlatformBadge platform={ev.platform} compact />
+                    </div>
+                  </td>
+                  <td className="px-2 py-1.5 align-middle">
+                    <div className="flex flex-col items-start gap-0.5">
+                      <Pill tone={fitToneToPillTone(ev.disk.status)}>
+                        {ev.disk.label}
+                      </Pill>
+                      {ev.disk.detail && (
+                        <span
+                          className="text-[10px]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {ev.disk.detail}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="px-2 py-1.5 align-middle">
+                    <div className="flex flex-col items-start gap-0.5">
+                      <Pill tone={fitToneToPillTone(ev.memory.status)}>
+                        {ev.memory.label}
+                      </Pill>
+                      {ev.memory.detail && (
+                        <span
+                          className="text-[10px]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {ev.memory.detail}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="py-1.5 pl-2 align-middle">
+                    <div className="flex flex-col items-start gap-0.5">
+                      <Pill tone={cachedStatusToPillTone(ev.cached.status)}>
+                        {ev.cached.label}
+                      </Pill>
+                      {ev.cached.detail && (
+                        <span
+                          className="text-[10px]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {ev.cached.detail}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

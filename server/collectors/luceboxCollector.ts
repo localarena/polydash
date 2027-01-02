@@ -286,7 +286,10 @@ export class LuceboxCollector implements NodeCollector {
 
   updateConfig(config: NodeConfig): void {
     const nextCfg = structuredClone(config);
-    if (JSON.stringify(this.config) === JSON.stringify(nextCfg)) {
+    const { scanModelCaches: _ps, modelDirs: _pm, ...prevHw } = this.config;
+    const { scanModelCaches: _ns, modelDirs: _nm, ...nextHw } = nextCfg;
+    if (JSON.stringify(prevHw) === JSON.stringify(nextHw)) {
+      this.config = nextCfg;
       return;
     }
     const changed = isTargetChanged(this.config, nextCfg);

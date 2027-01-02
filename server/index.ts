@@ -38,7 +38,10 @@ import {
   createAgentApiRouter,
   createAgentDiscoveryRouter,
 } from "./routes/agentApi.ts";
-import { createStorageApiHandler } from "./routes/storageApi.ts";
+import {
+  createStorageApiHandler,
+  createStorageRefreshHandler,
+} from "./routes/storageApi.ts";
 import { ClusterManager } from "./store/clusterManager.ts";
 import { historySince } from "./store/historyStore.ts";
 import { WsSnapshotBroadcaster } from "./wsStream.ts";
@@ -896,8 +899,26 @@ app.get("/api/achievements", (_req, res) => {
 
 app.get(
   "/api/storage",
-  createStorageApiHandler(() => clusterManager.getLastSnapshot()),
+  createStorageApiHandler(() => clusterManager.getLastSnapshot(), {
+    getModelInventories: () => clusterManager.getModelInventories(),
+    getConfigs: () => configStore.getNodes(),
+  }),
 );
+
+app.post("/api/storage/refresh", (req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!verifyMutationAuth(req, res)) return;
+  if (!(clusterManager instanceof ClusterManager)) {
+    res.status(403).json({
+      error: "Model cache refresh is disabled in demo mode (POLYDASH_DEMO=1)",
+    });
+    return;
+  }
+  const handler = createStorageRefreshHandler((nowMs) =>
+    clusterManager.refreshModelInventories(nowMs),
+  );
+  handler(req, res, next);
+});
 
 app.get("/api/pricing", (_req, res) => {
   res.setHeader("Cache-Control", "no-store");

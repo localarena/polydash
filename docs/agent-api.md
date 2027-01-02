@@ -25,6 +25,7 @@ A strictly **read-only**, token-efficient HTTP JSON API designed for lab agents,
 | `GET` | `/api/agent/nodes/:id` | Single node lookup (exact `id` prioritized first, then case-insensitive `name` with/without `.local` or `sshHost`; `409` on ambiguous alias) with optional requirement eligibility check |
 | `GET` / `POST` | `/api/agent/placement` | Workload placement solver (single-node or multi-node connected RDMA peer groups) with ranked `eligible` candidates and structured `ineligible[].reasons` |
 | `GET` | `/api/agent/endpoints` | Live inference endpoint catalog filterable by model, backend, node, reachability, and active traffic |
+| `GET` | `/api/agent/models` | Unified catalog of opt-in (`scanModelCaches: true`) on-disk cached models and live-served engine models with independent `cached`/`catalog`/`loaded`/`active` states (`?model=`, `?format=`, `?node=`, `?state=`) |
 
 ---
 
@@ -148,13 +149,22 @@ For **LuceBox** appliances (`platform: "lucebox"`), both `connection: "http"` (z
 
 For **HTTP-Only Inference Endpoints** (`platform: "http-endpoint"`, `connection: "http"` only), `polydash` polls standalone OpenAI-compatible, TensorFold, or Prometheus-enabled HTTP servers directly without SSH (`apiPort` defaults to `8080`, optional `webUiPort`, `llmPorts`, `extraPorts`, `ignoredPorts`). An optional plaintext HTTP Bearer `apiKey` may be configured on a trusted private LAN/overlay (`0600` `config/nodes.json`, origin-scoped strictly to `(host, effective apiPort)` and never sent to `llmPorts`/`extraPorts`/`webUiPort`, cleared automatically on platform switch, redacted from `GET /api/config`, and never exposed on `/api/agent/*`). Unavailable host hardware telemetry remains honestly `null`, so idle endpoints report `availability: "unknown"` while active endpoints report `availability: "busy"`.
 
-### 9. Fetch the OpenAPI 3.1 schema
+### 9. Query opt-in cached and live-served models
+
+Returns unified model presence across nodes without exposing raw filesystem paths or non-opted-in local caches (`?model=`, `?format=gguf|mlx|safetensors|ollama|pytorch|unknown`, `?node=`, `?state=cached|catalog|loaded|active`):
+
+```bash
+curl -s 'http://127.0.0.1:5555/api/agent/models?state=cached' \
+  | jq '.models[] | {nodeId, displayName, format, quantization, rootLabel, logicalBytes, states}'
+```
+
+### 10. Fetch the OpenAPI 3.1 schema
 
 ```bash
 curl -s http://127.0.0.1:5555/api/agent/openapi.json | jq '{openapi, info, paths: (.paths | keys)}'
 ```
 
-### 10. Authenticated requests when `POLYDASH_AUTH_READ=1` is enabled
+### 11. Authenticated requests when `POLYDASH_AUTH_READ=1` is enabled
 
 When `POLYDASH_AUTH_READ=1` is active, root discovery docs (`/llms.txt`, `/llms-full.txt`, `/AGENTS.md`, `/.well-known/agent.json`) and `/api/*` (except `/api/health` and `/api/auth/{status,session,logout}`) require a valid Bearer token (`POLYDASH_READ_TOKEN` or `POLYDASH_TOKEN`) or browser session cookie:
 

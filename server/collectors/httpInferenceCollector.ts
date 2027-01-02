@@ -6,6 +6,7 @@ import type {
   NodeStaticInfo,
   UnavailableMetric,
 } from "../../shared/types.ts";
+import { makeUnsupportedStorageObservation } from "../../shared/storage.ts";
 import { classifyDestinationHost } from "../config.ts";
 import type { NodeCollector } from "./collectorInterface.ts";
 import { EngineProbe } from "./engineProbe.ts";
@@ -245,6 +246,7 @@ export class HttpInferenceCollector implements NodeCollector {
       ane: null,
       thermals: null,
       storage: [],
+      storageObservation: makeUnsupportedStorageObservation(),
       diskIo: [],
       network: [],
       rdma: [],
@@ -350,6 +352,7 @@ export class HttpInferenceCollector implements NodeCollector {
         ane: null,
         thermals: null,
         storage: [],
+        storageObservation: makeUnsupportedStorageObservation(),
         diskIo: [],
         network: [],
         rdma: [],
@@ -450,6 +453,7 @@ export class HttpInferenceCollector implements NodeCollector {
         ane: null,
         thermals: null,
         storage: [],
+        storageObservation: makeUnsupportedStorageObservation(),
         diskIo: [],
         network: [],
         rdma: [],
@@ -528,6 +532,7 @@ export class HttpInferenceCollector implements NodeCollector {
       ane: null,
       thermals: null,
       storage: [],
+      storageObservation: makeUnsupportedStorageObservation(),
       diskIo: [],
       network: [],
       rdma: [],

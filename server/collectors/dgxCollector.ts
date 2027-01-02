@@ -16,12 +16,18 @@ import type {
   NodeSnapshot,
   NodeStaticInfo,
   RdmaPort,
+  StorageObservationMeta,
   StorageVolume,
   ThermalMetrics,
   ThermalSensor,
   ThermalSensorCategory,
   UnavailableMetric,
 } from "../../shared/types.ts";
+import {
+  classifyMount,
+  makeOpaqueFsId,
+  redactMountForDisplay,
+} from "../../shared/storage.ts";
 import type { NodeCollector } from "./collectorInterface.ts";
 import {
   applyKaiLlmGgufModelName,
@@ -211,8 +217,6 @@ echo "===UPTIME==="
 slurp /proc/uptime; printf "%s" "$v"
 echo "===DISKSTATS==="
 cat /proc/diskstats 2>/dev/null || true
-echo "===DF==="
-df -kP -T -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null || true
 echo "===NETDEV==="
 cat /proc/net/dev 2>/dev/null || true
 echo "===HWMON==="
@@ -352,10 +356,52 @@ function wrapForRemoteSh(script: string): string {
   return `sh -c '${script.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Isolated local-only storage capacity & mount-table probe.
+ * Reads `/proc/self/mountinfo` (in-memory kernel table, never blocks on hung NAS)
+ * and runs `df -l` (strictly local filesystems only) so a wedged network mount
+ * can never stall fast telemetry, Docker readiness, or local capacity reporting.
+ */
+const LINUX_LOCAL_STORAGE_SCRIPT = `
+echo "===MOUNTINFO==="
+cat /proc/self/mountinfo 2>/dev/null || true
+echo "===DF_LOCAL==="
+LC_ALL=C df -l -kP -T -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null
+df_rc=$?
+echo "===DF_LOCAL_RC==="
+echo "$df_rc"
+`;
+
+/**
+ * Isolated optional network-filesystem capacity probe.
+ * Invoked ONLY when `/proc/self/mountinfo` reports mounted network filesystems.
+ * Bounded timeout + independent failure backoff ensure a hung NAS never affects
+ * local storage, Docker, ports, or core GPU/CPU telemetry.
+ */
+const LINUX_NETWORK_STORAGE_SCRIPT = `
+echo "===DF_NET==="
+if command -v timeout >/dev/null 2>&1; then
+  LC_ALL=C timeout 5 df -kP -T -t nfs -t nfs3 -t nfs4 -t cifs -t smb -t smb2 -t smb3 -t smbfs -t afpfs -t fuse.sshfs -t sshfs -t webdav -t davfs -t fuse.davfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t fuse.rclone -t rclone 2>/dev/null
+  df_rc=$?
+else
+  LC_ALL=C df -kP -T -t nfs -t nfs3 -t nfs4 -t cifs -t smb -t smb2 -t smb3 -t smbfs -t afpfs -t fuse.sshfs -t sshfs -t webdav -t davfs -t fuse.davfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t fuse.rclone -t rclone 2>/dev/null
+  df_rc=$?
+fi
+echo "===DF_NET_RC==="
+echo "$df_rc"
+`;
+
 const CORE_POLL_TIMEOUT_MS = 10_000;
 const SLOW_POLL_TIMEOUT_MS = 10_000;
 const SLOW_POLL_INTERVAL_MS = 10_000;
 const SLOW_DISCOVERY_MAX_AGE_MS = 60_000;
+const LOCAL_STORAGE_POLL_INTERVAL_MS = 15_000;
+const LOCAL_STORAGE_TIMEOUT_MS = 10_000;
+const LOCAL_STORAGE_MAX_AGE_MS = 60_000;
+const NET_STORAGE_POLL_INTERVAL_MS = 60_000;
+const NET_STORAGE_TIMEOUT_MS = 8_000;
+const NET_STORAGE_MAX_BACKOFF_MS = 300_000;
+const NET_STORAGE_MAX_AGE_MS = 180_000;
 
 interface PrevCpuStat {
   total: number;
@@ -1003,12 +1049,264 @@ function isTargetChanged(a: NodeConfig, b: NodeConfig): boolean {
 
 const DGX_OFFLINE_FAIL_THRESHOLD = 3;
 
+export type DgxExecKind =
+  | "core"
+  | "slow"
+  | "storage-local"
+  | "storage-network";
+
 export type DgxExecFn = (
   script: string,
   timeoutMs: number,
-  kind: "core" | "slow",
+  kind: DgxExecKind,
   signal?: AbortSignal,
 ) => Promise<SshExecResult>;
+
+interface LinuxMountinfoParsed {
+  majorMinorByMount: Map<string, string>;
+  networkMounts: Array<{
+    mount: string;
+    fsType: string;
+    source: string;
+    identity: string;
+    majorMinor: string;
+  }>;
+  parsedLines: number;
+}
+
+interface LinuxStorageCache {
+  localVolumes: StorageVolume[];
+  localObservedAt: number | null;
+  localSeq: number;
+  localStatus: StorageObservationMeta["localStatus"];
+  localLastAttemptAt: number;
+  localLastSuccessAt: number;
+  consecutiveLocalFailures: number;
+  hasDetectedNetworkMounts: boolean;
+  detectedNetworkMountCount: number;
+  /** Maps raw unredacted mount path -> full mount identity (mountId + major:minor + fsType + rawSource). */
+  authorizedNetworkMounts: Map<string, string>;
+  netInventoryGen: number;
+  networkVolumesByRawMount: Map<string, StorageVolume>;
+  networkVolumes: StorageVolume[];
+  networkObservedAt: number | null;
+  networkSeq: number;
+  networkStatus: StorageObservationMeta["networkStatus"];
+  netLastAttemptAt: number;
+  netNextAttemptAt: number;
+  netLastSuccessAt: number;
+  consecutiveNetFailures: number;
+}
+
+function emptyLinuxStorageCache(): LinuxStorageCache {
+  return {
+    localVolumes: [],
+    localObservedAt: null,
+    localSeq: 0,
+    localStatus: "unavailable",
+    localLastAttemptAt: 0,
+    localLastSuccessAt: 0,
+    consecutiveLocalFailures: 0,
+    hasDetectedNetworkMounts: false,
+    detectedNetworkMountCount: 0,
+    authorizedNetworkMounts: new Map(),
+    netInventoryGen: 0,
+    networkVolumesByRawMount: new Map(),
+    networkVolumes: [],
+    networkObservedAt: null,
+    networkSeq: 0,
+    networkStatus: "none",
+    netLastAttemptAt: 0,
+    netNextAttemptAt: 0,
+    netLastSuccessAt: 0,
+    consecutiveNetFailures: 0,
+  };
+}
+
+function mapsEqual(
+  a: ReadonlyMap<string, string>,
+  b: ReadonlyMap<string, string>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a.entries()) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+function unescapeMountinfoField(raw: string): string {
+  return raw.replace(/\\([0-7]{3})/g, (_m, oct: string) =>
+    String.fromCharCode(Number.parseInt(oct, 8)),
+  );
+}
+
+function isExcludedLinuxMount(mount: string): boolean {
+  return (
+    mount === "/boot" ||
+    mount.startsWith("/boot/") ||
+    mount === "/snap" ||
+    mount.startsWith("/snap/") ||
+    mount === "/run" ||
+    mount.startsWith("/run/") ||
+    mount === "/sys" ||
+    mount.startsWith("/sys/") ||
+    mount === "/proc" ||
+    mount.startsWith("/proc/") ||
+    mount === "/dev" ||
+    mount.startsWith("/dev/") ||
+    mount.startsWith("/var/lib/docker/") ||
+    mount.startsWith("/var/lib/containerd/")
+  );
+}
+
+/**
+ * Parse `/proc/self/mountinfo` to map local mounts to their kernel `major:minor`
+ * device identity and detect whether any network filesystems are mounted.
+ */
+export function parseLinuxMountinfo(text: string): LinuxMountinfoParsed {
+  const majorMinorByMount = new Map<string, string>();
+  const networkMounts: LinuxMountinfoParsed["networkMounts"] = [];
+  let parsedLines = 0;
+
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const fields = line.split(" ");
+    if (fields.length < 10) continue;
+    const mountId = fields[0];
+    const majorMinor = fields[2];
+    const mountPoint = unescapeMountinfoField(fields[4]);
+    const dashIdx = fields.indexOf("-", 6);
+    if (dashIdx === -1 || dashIdx + 2 >= fields.length) continue;
+    const fsType = fields[dashIdx + 1];
+    const source = unescapeMountinfoField(fields[dashIdx + 2]);
+    parsedLines += 1;
+
+    if (!mountPoint.startsWith("/") || isExcludedLinuxMount(mountPoint)) {
+      continue;
+    }
+
+    const classified = classifyMount(source, fsType);
+    if (classified.scope === "network") {
+      networkMounts.push({
+        mount: mountPoint,
+        fsType,
+        source: classified.sanitizedDevice,
+        identity: `${mountId}|${majorMinor}|${fsType}|${source}`,
+        majorMinor,
+      });
+    } else if (/^\d+:\d+$/.test(majorMinor)) {
+      majorMinorByMount.set(mountPoint, majorMinor);
+    }
+  }
+
+  return { majorMinorByMount, networkMounts, parsedLines };
+}
+
+const DF_POSIX_WITH_TYPE_RE =
+  /^(.*?)\s+(\S+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(?:\d+%|-\s*)\s+(\/.*)$/;
+
+/**
+ * Parse POSIX `df -kP -T` output safely even when source or mount paths contain spaces,
+ * or when GNU `df` reports negative signed available blocks due to reserved space.
+ * Deduplicates strictly by ORIGINAL unredacted mount path before display redaction.
+ */
+export function parseLinuxDfOutput(
+  text: string,
+  expectedScope: "local" | "network",
+  majorMinorByMount?: ReadonlyMap<string, string>,
+): {
+  volumes: StorageVolume[];
+  rawMounts: string[];
+  sawHeader: boolean;
+  unparsedLines: number;
+} {
+  const volumes: StorageVolume[] = [];
+  const rawMounts: string[] = [];
+  const seenRawMount = new Set<string>();
+  let sawHeader = false;
+  let unparsedLines = 0;
+
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^Filesystem\b/i.test(line)) {
+      sawHeader = true;
+      continue;
+    }
+    const match = DF_POSIX_WITH_TYPE_RE.exec(line);
+    if (!match) {
+      // Tolerate localized df header line (e.g. German "Dateisystem ...") as header if first line
+      if (!sawHeader && volumes.length === 0 && !line.startsWith("/")) {
+        sawHeader = true;
+        continue;
+      }
+      unparsedLines += 1;
+      continue;
+    }
+    const rawDevice = match[1].trim();
+    const fsType = match[2].trim() || null;
+    const totalK = Number(match[3]);
+    const usedK = Number(match[4]);
+    const availK = Number(match[5]);
+    const rawMount = match[6].trim();
+
+    if (!rawMount || isExcludedLinuxMount(rawMount)) {
+      continue;
+    }
+
+    const classified = classifyMount(rawDevice, fsType);
+    if (classified.scope !== expectedScope) {
+      continue;
+    }
+
+    if (seenRawMount.has(rawMount)) {
+      continue;
+    }
+    const safeMount = redactMountForDisplay(rawMount);
+    if (!safeMount) {
+      continue;
+    }
+
+    const totalBytes = totalK * 1024;
+    const usedBytes = Math.max(0, usedK * 1024);
+    const availBytes = Math.max(0, availK * 1024);
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+      continue;
+    }
+    seenRawMount.add(rawMount);
+
+    let fsId: string;
+    if (expectedScope === "local") {
+      const majorMinor = majorMinorByMount?.get(rawMount);
+      fsId = majorMinor
+        ? makeOpaqueFsId(`linux:${majorMinor}`)
+        : makeOpaqueFsId(`linux-dev:${classified.sanitizedDevice}:${rawMount}`);
+    } else {
+      fsId = makeOpaqueFsId(
+        `net:${classified.poolLabel ?? classified.sanitizedDevice}:${rawMount}`,
+      );
+    }
+    const volumeId = makeOpaqueFsId(`vol:${expectedScope}:${fsId}:${rawMount}`);
+
+    rawMounts.push(rawMount);
+    volumes.push({
+      mount: safeMount,
+      device: classified.sanitizedDevice,
+      fsType,
+      totalBytes,
+      usedBytes,
+      availBytes,
+      usedPct: round1(Math.min(100, (usedBytes / totalBytes) * 100)),
+      scope: expectedScope,
+      fsId,
+      volumeId,
+      poolLabel: expectedScope === "network" ? classified.poolLabel : null,
+    });
+  }
+
+  return { volumes, rawMounts, sawHeader, unparsedLines };
+}
 
 export class DgxCollector implements NodeCollector {
   private config: NodeConfig;
@@ -1027,12 +1325,17 @@ export class DgxCollector implements NodeCollector {
   private slowLastAttemptAt = 0;
   private slowLastSuccessAt = 0;
   private consecutiveSlowFailures = 0;
+  private storageCache: LinuxStorageCache = emptyLinuxStorageCache();
   private lastSnapshot: NodeSnapshot;
   private disposed = false;
 
-  // Single-flight background slow refresh + cancellation controllers (M4)
+  // Single-flight background refreshes + cancellation controllers (M4)
   private slowInFlight = false;
   private slowAbort: AbortController | null = null;
+  private localStorageInFlight = false;
+  private localStorageAbort: AbortController | null = null;
+  private netStorageInFlight = false;
+  private netStorageAbort: AbortController | null = null;
   private coreAbort: AbortController | null = null;
 
   constructor(
@@ -1064,6 +1367,16 @@ export class DgxCollector implements NodeCollector {
       this.slowAbort = null;
     }
     this.slowInFlight = false;
+    if (this.localStorageAbort) {
+      this.localStorageAbort.abort();
+      this.localStorageAbort = null;
+    }
+    this.localStorageInFlight = false;
+    if (this.netStorageAbort) {
+      this.netStorageAbort.abort();
+      this.netStorageAbort = null;
+    }
+    this.netStorageInFlight = false;
   }
 
   updateConfig(config: NodeConfig): void {
@@ -1088,6 +1401,7 @@ export class DgxCollector implements NodeCollector {
       this.slowLastAttemptAt = 0;
       this.slowLastSuccessAt = 0;
       this.consecutiveSlowFailures = 0;
+      this.storageCache = emptyLinuxStorageCache();
       this.lastSnapshot = this.makeInitialSnapshot(nextCfg);
     } else {
       this.lastSnapshot = {
@@ -1114,20 +1428,28 @@ export class DgxCollector implements NodeCollector {
     this.slowLastAttemptAt = 0;
     this.slowLastSuccessAt = 0;
     this.consecutiveSlowFailures = 0;
+    this.storageCache = emptyLinuxStorageCache();
   }
 
   private execScript(
     cfg: NodeConfig,
     script: string,
     timeoutMs: number,
-    kind: "core" | "slow",
+    kind: DgxExecKind,
     signal?: AbortSignal,
   ): Promise<SshExecResult> {
     if (this.customExec) {
       return this.customExec(script, timeoutMs, kind, signal);
     }
     if (this.isLocalConfig(cfg)) {
-      const label = kind === "slow" ? "Local slow poll" : "Local poll";
+      const label =
+        kind === "slow"
+          ? "Local slow poll"
+          : kind === "storage-local"
+            ? "Local storage poll"
+            : kind === "storage-network"
+              ? "Local network storage poll"
+              : "Local poll";
       return localExec(script, timeoutMs, label, { signal });
     }
     return sshExec(cfg, wrapForRemoteSh(script), timeoutMs, {
@@ -1209,6 +1531,14 @@ export class DgxCollector implements NodeCollector {
       cpu: null,
       thermals: null,
       storage: [],
+      storageObservation: {
+        localObservedAt: null,
+        localSeq: 0,
+        localStatus: "unavailable",
+        networkObservedAt: null,
+        networkSeq: 0,
+        networkStatus: "none",
+      },
       diskIo: [],
       network: [],
       rdma: [],
@@ -1265,6 +1595,293 @@ export class DgxCollector implements NodeCollector {
       });
   }
 
+  private buildStorageObservation(): StorageObservationMeta {
+    return {
+      localObservedAt: this.storageCache.localObservedAt,
+      localSeq: this.storageCache.localSeq,
+      localStatus: this.storageCache.localStatus,
+      networkObservedAt: this.storageCache.networkObservedAt,
+      networkSeq: this.storageCache.networkSeq,
+      networkStatus: this.storageCache.networkStatus,
+    };
+  }
+
+  private parseLocalStoragePoll(stdout: string, now: number): void {
+    const sections = splitSections(stdout);
+    const mountinfoText = sections.get("MOUNTINFO") ?? "";
+    const dfLocalText = sections.get("DF_LOCAL") ?? "";
+    const dfRcRaw = (sections.get("DF_LOCAL_RC") ?? "").trim();
+    const dfRc = dfRcRaw ? Number(dfRcRaw) : 0;
+
+    const mountinfo = parseLinuxMountinfo(mountinfoText);
+    if (mountinfo.parsedLines > 0) {
+      const nextAuthorized = new Map<string, string>();
+      for (const m of mountinfo.networkMounts) {
+        nextAuthorized.set(m.mount, m.identity);
+      }
+      const prevAuthorized = this.storageCache.authorizedNetworkMounts;
+      const membershipChanged = !mapsEqual(nextAuthorized, prevAuthorized);
+      this.storageCache.hasDetectedNetworkMounts = nextAuthorized.size > 0;
+      this.storageCache.detectedNetworkMountCount = nextAuthorized.size;
+
+      if (membershipChanged) {
+        this.storageCache.netInventoryGen += 1;
+        this.storageCache.authorizedNetworkMounts = nextAuthorized;
+        // Abort any in-flight network job authorized by the superseded mount inventory
+        if (this.netStorageAbort) {
+          this.netStorageAbort.abort();
+          this.netStorageAbort = null;
+        }
+        this.netStorageInFlight = false;
+        // Immediately prune any cached network volume that was unmounted OR replaced at the same path
+        for (const rawMount of Array.from(
+          this.storageCache.networkVolumesByRawMount.keys(),
+        )) {
+          if (
+            !nextAuthorized.has(rawMount) ||
+            nextAuthorized.get(rawMount) !== prevAuthorized.get(rawMount)
+          ) {
+            this.storageCache.networkVolumesByRawMount.delete(rawMount);
+          }
+        }
+        this.storageCache.networkVolumes = Array.from(
+          this.storageCache.networkVolumesByRawMount.values(),
+        );
+        if (nextAuthorized.size === 0) {
+          this.storageCache.networkVolumesByRawMount.clear();
+          this.storageCache.networkVolumes = [];
+          this.storageCache.networkObservedAt = now;
+          this.storageCache.networkStatus = "none";
+          this.storageCache.consecutiveNetFailures = 0;
+          this.storageCache.netNextAttemptAt = 0;
+        } else {
+          if (this.storageCache.networkVolumes.length === 0) {
+            this.storageCache.networkStatus = "unavailable";
+          } else if (
+            this.storageCache.networkStatus === "ok" &&
+            this.storageCache.networkVolumes.length < nextAuthorized.size
+          ) {
+            this.storageCache.networkStatus = "partial";
+          }
+          // Schedule immediate fresh network observation for changed/replaced mount set
+          this.storageCache.consecutiveNetFailures = 0;
+          this.storageCache.netNextAttemptAt = 0;
+        }
+      } else if (nextAuthorized.size === 0) {
+        this.storageCache.networkVolumesByRawMount.clear();
+        this.storageCache.networkVolumes = [];
+        this.storageCache.networkObservedAt = now;
+        this.storageCache.networkStatus = "none";
+        this.storageCache.consecutiveNetFailures = 0;
+        this.storageCache.netNextAttemptAt = 0;
+      }
+    }
+
+    const parsed = parseLinuxDfOutput(
+      dfLocalText,
+      "local",
+      mountinfo.majorMinorByMount,
+    );
+
+    if (parsed.volumes.length > 0 || (parsed.sawHeader && dfRc === 0)) {
+      const isPartial =
+        (Number.isFinite(dfRc) && dfRc !== 0) || parsed.unparsedLines > 0;
+      this.storageCache.localVolumes = parsed.volumes;
+      this.storageCache.localObservedAt = now;
+      this.storageCache.localLastSuccessAt = now;
+      this.storageCache.localSeq += 1;
+      this.storageCache.localStatus = isPartial ? "partial" : "ok";
+      this.storageCache.consecutiveLocalFailures = 0;
+    } else {
+      // Failed/empty df output: hold localSeq unchanged and mark unavailable
+      this.storageCache.consecutiveLocalFailures += 1;
+      this.storageCache.localStatus = "unavailable";
+    }
+  }
+
+  private parseNetStoragePoll(
+    stdout: string,
+    now: number,
+    expectedInvGen: number,
+  ): void {
+    if (this.storageCache.netInventoryGen !== expectedInvGen) return;
+
+    const sections = splitSections(stdout);
+    const dfNetText = sections.get("DF_NET") ?? "";
+    const dfRcRaw = (sections.get("DF_NET_RC") ?? "").trim();
+    const dfRc = dfRcRaw ? Number(dfRcRaw) : 0;
+
+    const parsed = parseLinuxDfOutput(dfNetText, "network");
+    const authorized = this.storageCache.authorizedNetworkMounts;
+    const filteredMap = new Map<string, StorageVolume>();
+    for (let i = 0; i < parsed.volumes.length; i += 1) {
+      const rawMount = parsed.rawMounts[i];
+      if (authorized.size > 0 && !authorized.has(rawMount)) continue;
+      filteredMap.set(rawMount, parsed.volumes[i]);
+    }
+    const filteredVolumes = Array.from(filteredMap.values());
+
+    if (filteredVolumes.length > 0) {
+      const isPartial =
+        (Number.isFinite(dfRc) && dfRc !== 0) ||
+        parsed.unparsedLines > 0 ||
+        (authorized.size > 0 && filteredMap.size < authorized.size);
+      this.storageCache.networkVolumesByRawMount = filteredMap;
+      this.storageCache.networkVolumes = filteredVolumes;
+      this.storageCache.networkObservedAt = now;
+      this.storageCache.netLastSuccessAt = now;
+      this.storageCache.networkSeq += 1;
+      if (isPartial) {
+        // Keep usable partial rows, but advance backoff until a complete inventory succeeds
+        this.storageCache.networkStatus = "partial";
+        this.advanceNetStorageBackoff(now);
+      } else {
+        this.storageCache.networkStatus = "ok";
+        this.storageCache.consecutiveNetFailures = 0;
+        this.storageCache.netNextAttemptAt = now + NET_STORAGE_POLL_INTERVAL_MS;
+      }
+    } else if (!this.storageCache.hasDetectedNetworkMounts) {
+      this.storageCache.networkVolumesByRawMount.clear();
+      this.storageCache.networkVolumes = [];
+      this.storageCache.networkObservedAt = now;
+      this.storageCache.networkStatus = "none";
+      this.storageCache.consecutiveNetFailures = 0;
+      this.storageCache.netNextAttemptAt = now + NET_STORAGE_POLL_INTERVAL_MS;
+    } else {
+      this.recordNetStorageFailure(now);
+    }
+  }
+
+  private advanceNetStorageBackoff(now: number): void {
+    this.storageCache.consecutiveNetFailures += 1;
+    const backoffMs = Math.min(
+      NET_STORAGE_MAX_BACKOFF_MS,
+      NET_STORAGE_POLL_INTERVAL_MS *
+        Math.pow(2, this.storageCache.consecutiveNetFailures - 1),
+    );
+    this.storageCache.netNextAttemptAt = now + backoffMs;
+  }
+
+  private recordNetStorageFailure(now: number): void {
+    this.storageCache.networkStatus = "unavailable";
+    this.advanceNetStorageBackoff(now);
+  }
+
+  /**
+   * Isolated single-flight background local storage refresh (15s cadence, 60s expiry).
+   * Strictly local (`df -l`) + `/proc/self/mountinfo` so hung NAS mounts can never stall it.
+   */
+  private triggerLocalStorageRefresh(cfg: NodeConfig, gen: number): void {
+    if (
+      this.disposed ||
+      this.configGen !== gen ||
+      this.localStorageInFlight
+    ) {
+      return;
+    }
+
+    this.localStorageInFlight = true;
+    this.storageCache.localLastAttemptAt = Date.now();
+    const ctrl = new AbortController();
+    this.localStorageAbort = ctrl;
+
+    void this.execScript(
+      cfg,
+      LINUX_LOCAL_STORAGE_SCRIPT,
+      LOCAL_STORAGE_TIMEOUT_MS,
+      "storage-local",
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (this.disposed || this.localStorageAbort !== ctrl) return;
+        const okNow = Date.now();
+        this.parseLocalStoragePoll(res.stdout, okNow);
+        if (
+          this.storageCache.hasDetectedNetworkMounts &&
+          !this.backoff.isUnreachable() &&
+          okNow >= this.storageCache.netNextAttemptAt
+        ) {
+          this.triggerNetStorageRefresh(this.config, this.configGen);
+        }
+      })
+      .catch((err) => {
+        if (
+          this.disposed ||
+          this.localStorageAbort !== ctrl ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        this.storageCache.consecutiveLocalFailures += 1;
+        this.storageCache.localStatus = "unavailable";
+      })
+      .finally(() => {
+        if (this.localStorageAbort === ctrl) {
+          this.localStorageAbort = null;
+          this.localStorageInFlight = false;
+        }
+      });
+  }
+
+  /**
+   * Isolated optional network storage refresh (60s cadence + exponential backoff).
+   * Launched ONLY when `/proc/self/mountinfo` reports mounted network filesystems.
+   */
+  private triggerNetStorageRefresh(cfg: NodeConfig, gen: number): void {
+    if (
+      this.disposed ||
+      this.configGen !== gen ||
+      this.netStorageInFlight ||
+      !this.storageCache.hasDetectedNetworkMounts
+    ) {
+      return;
+    }
+
+    const attemptNow = Date.now();
+    if (attemptNow < this.storageCache.netNextAttemptAt) return;
+
+    this.netStorageInFlight = true;
+    this.storageCache.netLastAttemptAt = attemptNow;
+    const invGen = this.storageCache.netInventoryGen;
+    const ctrl = new AbortController();
+    this.netStorageAbort = ctrl;
+
+    void this.execScript(
+      cfg,
+      LINUX_NETWORK_STORAGE_SCRIPT,
+      NET_STORAGE_TIMEOUT_MS,
+      "storage-network",
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (
+          this.disposed ||
+          this.netStorageAbort !== ctrl ||
+          this.storageCache.netInventoryGen !== invGen
+        ) {
+          return;
+        }
+        this.parseNetStoragePoll(res.stdout, Date.now(), invGen);
+      })
+      .catch((err) => {
+        if (
+          this.disposed ||
+          this.netStorageAbort !== ctrl ||
+          this.storageCache.netInventoryGen !== invGen ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        this.recordNetStorageFailure(Date.now());
+      })
+      .finally(() => {
+        if (this.netStorageAbort === ctrl) {
+          this.netStorageAbort = null;
+          this.netStorageInFlight = false;
+        }
+      });
+  }
+
   async poll(): Promise<NodeSnapshot> {
     if (this.disposed) return this.lastSnapshot;
 
@@ -1280,10 +1897,20 @@ export class DgxCollector implements NodeCollector {
     const needSlow =
       this.slowLastAttemptAt === 0 ||
       pollStartMs - this.slowLastAttemptAt >= SLOW_POLL_INTERVAL_MS;
+    const needLocalStorage =
+      this.storageCache.localLastAttemptAt === 0 ||
+      pollStartMs - this.storageCache.localLastAttemptAt >=
+        LOCAL_STORAGE_POLL_INTERVAL_MS;
+    const needNetStorage =
+      this.storageCache.hasDetectedNetworkMounts &&
+      pollStartMs >= this.storageCache.netNextAttemptAt;
+
     // After an attempt that never connected, try only the core poll until it gets through
     const unreachable = this.backoff.isUnreachable();
-    if (needSlow && !unreachable) {
-      this.triggerSlowRefresh(cfg, gen);
+    if (!unreachable) {
+      if (needSlow) this.triggerSlowRefresh(cfg, gen);
+      if (needLocalStorage) this.triggerLocalStorageRefresh(cfg, gen);
+      if (needNetStorage) this.triggerNetStorageRefresh(cfg, gen);
     }
 
     const coreCtrl = new AbortController();
@@ -1307,8 +1934,10 @@ export class DgxCollector implements NodeCollector {
         return this.lastSnapshot;
       }
 
-      if (needSlow && unreachable) {
-        this.triggerSlowRefresh(cfg, gen);
+      if (unreachable) {
+        if (needSlow) this.triggerSlowRefresh(cfg, gen);
+        if (needLocalStorage) this.triggerLocalStorageRefresh(cfg, gen);
+        if (needNetStorage) this.triggerNetStorageRefresh(cfg, gen);
       }
 
       const sampleTs = Date.now();
@@ -1372,8 +2001,31 @@ export class DgxCollector implements NodeCollector {
         cpu.tempC = thermals.maxSocTempC;
       }
 
-      // 5. Parse Storage & Disk IO
-      const storage = this.parseDf(sections.get("DF") ?? "");
+      // 5. Storage (from isolated local/network jobs with independent expiry) & Disk IO
+      if (
+        this.storageCache.localLastSuccessAt > 0 &&
+        sampleTs - this.storageCache.localLastSuccessAt >
+          LOCAL_STORAGE_MAX_AGE_MS
+      ) {
+        this.storageCache.localVolumes = [];
+        this.storageCache.localStatus = "unavailable";
+      }
+      if (
+        this.storageCache.netLastSuccessAt > 0 &&
+        sampleTs - this.storageCache.netLastSuccessAt > NET_STORAGE_MAX_AGE_MS
+      ) {
+        this.storageCache.networkVolumesByRawMount.clear();
+        this.storageCache.networkVolumes = [];
+        this.storageCache.networkStatus = this.storageCache
+          .hasDetectedNetworkMounts
+          ? "unavailable"
+          : "none";
+      }
+      const storage: StorageVolume[] = [
+        ...this.storageCache.localVolumes,
+        ...this.storageCache.networkVolumes,
+      ];
+      const storageObservation = this.buildStorageObservation();
       const { diskIo, nextDisk } = this.parseDiskStats(
         sections.get("DISKSTATS") ?? "",
         sampleTs,
@@ -1533,6 +2185,7 @@ export class DgxCollector implements NodeCollector {
         cpu,
         thermals,
         storage,
+        storageObservation,
         diskIo,
         network,
         rdma,
@@ -2259,44 +2912,6 @@ export class DgxCollector implements NodeCollector {
       maxNvmeTempC: maxOf("nvme"),
       thermalPressure: null,
     };
-  }
-
-  private parseDf(text: string): StorageVolume[] {
-    const vols: StorageVolume[] = [];
-    const seenMount = new Set<string>();
-    for (const raw of text.split("\n")) {
-      const line = raw.trim();
-      if (!line || line.startsWith("Filesystem")) continue;
-      const parts = line.split(/\s+/);
-      if (parts.length < 7) continue;
-      const [device, fsType, totalK, usedK, availK, , ...mountParts] = parts;
-      const mount = mountParts.join(" ");
-      if (
-        !mount ||
-        mount.startsWith("/boot") ||
-        mount.startsWith("/snap") ||
-        mount.startsWith("/run") ||
-        mount.startsWith("/sys") ||
-        seenMount.has(mount)
-      ) {
-        continue;
-      }
-      const totalBytes = Number(totalK) * 1024;
-      const usedBytes = Number(usedK) * 1024;
-      const availBytes = Number(availK) * 1024;
-      if (!Number.isFinite(totalBytes) || totalBytes <= 0) continue;
-      seenMount.add(mount);
-      vols.push({
-        mount,
-        device,
-        fsType,
-        totalBytes,
-        usedBytes,
-        availBytes,
-        usedPct: round1((usedBytes / totalBytes) * 100),
-      });
-    }
-    return vols;
   }
 
   private parseDiskStats(

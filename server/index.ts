@@ -38,6 +38,7 @@ import {
   createAgentApiRouter,
   createAgentDiscoveryRouter,
 } from "./routes/agentApi.ts";
+import { createStorageApiHandler } from "./routes/storageApi.ts";
 import { ClusterManager } from "./store/clusterManager.ts";
 import { historySince } from "./store/historyStore.ts";
 import { WsSnapshotBroadcaster } from "./wsStream.ts";
@@ -892,6 +893,11 @@ app.get("/api/achievements", (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.json(clusterManager.getAchievementsReport());
 });
+
+app.get(
+  "/api/storage",
+  createStorageApiHandler(() => clusterManager.getLastSnapshot()),
+);
 
 app.get("/api/pricing", (_req, res) => {
   res.setHeader("Cache-Control", "no-store");

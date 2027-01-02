@@ -234,6 +234,30 @@ export interface ThermalMetrics {
   thermalPressure?: string | null;
 }
 
+export type StorageVolumeScope = "local" | "network";
+
+export type StorageLocalStatus =
+  | "ok"
+  | "partial"
+  | "unavailable"
+  | "unsupported";
+
+export type StorageNetworkStatus =
+  | "ok"
+  | "partial"
+  | "unavailable"
+  | "none"
+  | "unsupported";
+
+export interface StorageObservationMeta {
+  localObservedAt: number | null;
+  localSeq: number;
+  localStatus: StorageLocalStatus;
+  networkObservedAt: number | null;
+  networkSeq: number;
+  networkStatus: StorageNetworkStatus;
+}
+
 export interface StorageVolume {
   mount: string;
   device: string;
@@ -242,6 +266,14 @@ export interface StorageVolume {
   usedBytes: number;
   availBytes: number;
   usedPct: number;
+  /** Explicit local vs. network mount classification (optional for legacy snapshots). */
+  scope?: StorageVolumeScope;
+  /** Stable opaque filesystem/container ID (Linux mountinfo major:minor or macOS APFS container diskX hash) used for capacity-pool deduplication. */
+  fsId?: string | null;
+  /** Stable opaque per-volume mount ID derived from unredacted mount identity (distinct across APFS sibling volumes sharing `fsId` and redacted home mounts). */
+  volumeId?: string | null;
+  /** Safe sanitized display label for network mounts (never contains raw credentials or private usernames). */
+  poolLabel?: string | null;
 }
 
 export interface DiskIo {
@@ -527,6 +559,8 @@ export interface NodeSnapshot {
   ane?: AneMetrics | null;
   thermals: ThermalMetrics | null;
   storage: StorageVolume[];
+  /** Independent storage freshness & sequence metadata (optional for WS v2 backward compatibility). */
+  storageObservation?: StorageObservationMeta;
   diskIo: DiskIo[];
   network: NetworkInterface[];
   rdma: RdmaPort[];
@@ -1109,6 +1143,8 @@ export interface AgentStorageVolume {
   totalGiB: number;
   availableGiB: number;
   usedPct: number;
+  fsType?: string | null;
+  scope?: StorageVolumeScope;
 }
 
 export interface AgentNodeEngineSummary {
@@ -2082,4 +2118,119 @@ export interface AchievementDiskState {
   streakPrefixDays?: number;
   /** First retained UTC date (`YYYY-MM-DD`, equal to `activeUtcDates[0]`) anchored to `streakPrefixDays`, or `null`. */
   streakPrefixBeforeDate?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Local-First Storage Overview (/api/storage, /storage)
+// ---------------------------------------------------------------------------
+
+export type StorageVendorFilter = EnergyVendorFilter;
+
+export type NodeStorageHealthState =
+  | "ok"
+  | "partial"
+  | "unavailable"
+  | "unsupported"
+  | "offline"
+  | "stale";
+
+export interface StorageTightestMountSummary {
+  nodeId: string;
+  nodeName: string;
+  mount: string;
+  fsType: string | null;
+  totalBytes: number;
+  usedBytes: number;
+  availBytes: number;
+  usedPct: number;
+}
+
+export interface StorageFleetTotals {
+  /** Sum of conservatively deduplicated local capacity across fresh-online covered nodes, or `null` if 0 covered nodes. */
+  localTotalBytes: number | null;
+  localUsedBytes: number | null;
+  localAvailBytes: number | null;
+  localUsedPct: number | null;
+  totalNodes: number;
+  coveredNodes: number;
+  unsupportedNodes: number;
+  unavailableNodes: number;
+  offlineOrStaleNodes: number;
+  totalReadBytesPerSec: number | null;
+  totalWriteBytesPerSec: number | null;
+  tightestMount: StorageTightestMountSummary | null;
+  detectedNetworkShareCount: number;
+}
+
+export interface NodeStorageOverview {
+  nodeId: string;
+  nodeName: string;
+  platform: PlatformType;
+  vendor: EnergyVendorTag;
+  status: NodeStatus;
+  stale: boolean;
+  storageState: NodeStorageHealthState;
+  localObservedAt: number | null;
+  localSeq: number;
+  networkObservedAt: number | null;
+  networkStatus: StorageNetworkStatus;
+  localTotalBytes: number | null;
+  localUsedBytes: number | null;
+  localAvailBytes: number | null;
+  localUsedPct: number | null;
+  primaryMount: string | null;
+  localVolumes: StorageVolume[];
+  networkVolumes: StorageVolume[];
+  maxNvmeTempC: number | null;
+  readBytesPerSec: number | null;
+  writeBytesPerSec: number | null;
+  readIops: number | null;
+  writeIops: number | null;
+  diskAlerts: Array<{
+    id: string;
+    severity: AlertSeverity;
+    title: string;
+    detail: string;
+  }>;
+}
+
+export interface DetectedNetworkShareNodeMount {
+  nodeId: string;
+  nodeName: string;
+  mount: string;
+  device: string;
+  fsType: string | null;
+  totalBytes: number;
+  usedBytes: number;
+  availBytes: number;
+  usedPct: number;
+}
+
+export interface StorageCapacityBytesSummary {
+  totalBytes: number;
+  usedBytes: number;
+  availBytes: number;
+  usedPct: number;
+}
+
+export interface DetectedNetworkShareSummary {
+  id: string;
+  label: string;
+  fsType: string | null;
+  mounts: DetectedNetworkShareNodeMount[];
+  nodeCount: number;
+  /** Conservative share capacity ONLY when pool identity is unambiguous; `null` otherwise. */
+  aggregateBytes: StorageCapacityBytesSummary | null;
+  aggregateAmbiguousReason: string | null;
+}
+
+export interface StorageOverviewResponse {
+  generatedAt: number;
+  vendor: StorageVendorFilter;
+  totals: StorageFleetTotals;
+  nodes: NodeStorageOverview[];
+  /** Empty `[]` on local-only clusters; populated only when network mounts are detected. */
+  networkShares: DetectedNetworkShareSummary[];
+  /** Fleet-level network aggregate across multiple shares; `null` when >1 share exists or pool identity is ambiguous. */
+  networkAggregateBytes: StorageCapacityBytesSummary | null;
 }

@@ -46,6 +46,7 @@ import {
   addPairedSample,
   createEmptyCalibrationState,
 } from "../shared/powerCalibration.ts";
+import { makeOpaqueFsId } from "../shared/storage.ts";
 import { ConfigStore, type AppConfig } from "./config.ts";
 import { AchievementStore } from "./store/achievementStore.ts";
 import { ComparisonStore } from "./store/comparisonStore.ts";
@@ -492,6 +493,8 @@ function buildSparkNode(
 
   const storageTotal = Math.round(3.66 * TiB);
   const storageUsed = Math.round((1.52 + idx * 0.14) * TiB);
+  const scratchTotal = Math.round(1.82 * TiB);
+  const scratchUsed = Math.round((0.54 + idx * 0.09) * TiB);
 
   return {
     id,
@@ -620,8 +623,35 @@ function buildSparkNode(
         usedBytes: storageUsed,
         availBytes: storageTotal - storageUsed,
         usedPct: round1((storageUsed / storageTotal) * 100),
+        scope: "local",
+        fsId: makeOpaqueFsId(`demo:${id}:259:2`),
+        poolLabel: null,
       },
+      ...(idx === 1 || idx === 3
+        ? [
+            {
+              mount: "/mnt/models",
+              device: "/dev/nvme1n1p1",
+              fsType: "ext4",
+              totalBytes: scratchTotal,
+              usedBytes: scratchUsed,
+              availBytes: scratchTotal - scratchUsed,
+              usedPct: round1((scratchUsed / scratchTotal) * 100),
+              scope: "local" as const,
+              fsId: makeOpaqueFsId(`demo:${id}:259:5`),
+              poolLabel: null,
+            },
+          ]
+        : []),
     ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: tick + 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 0,
+      networkStatus: "none",
+    },
     diskIo: [
       {
         device: "nvme0n1",
@@ -869,6 +899,9 @@ function buildStudioNode(
         usedBytes: rootUsed,
         availBytes: rootTotal - rootUsed,
         usedPct: round1((rootUsed / rootTotal) * 100),
+        scope: "local",
+        fsId: makeOpaqueFsId("demo:studio-1:apfs:disk3"),
+        poolLabel: null,
       },
       {
         mount: "/Volumes/Models",
@@ -878,8 +911,19 @@ function buildStudioNode(
         usedBytes: modelsUsed,
         availBytes: modelsTotal - modelsUsed,
         usedPct: round1((modelsUsed / modelsTotal) * 100),
+        scope: "local",
+        fsId: makeOpaqueFsId("demo:studio-1:apfs:disk5"),
+        poolLabel: null,
       },
     ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: tick + 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 0,
+      networkStatus: "none",
+    },
     diskIo: [
       {
         device: "disk3",
@@ -1234,8 +1278,19 @@ function buildMiniAneNode(
         usedBytes: rootUsed,
         availBytes: rootTotal - rootUsed,
         usedPct: round1((rootUsed / rootTotal) * 100),
+        scope: "local",
+        fsId: makeOpaqueFsId("demo:mini-ane:apfs:disk3"),
+        poolLabel: null,
       },
     ],
+    storageObservation: {
+      localObservedAt: now,
+      localSeq: tick + 1,
+      localStatus: "ok",
+      networkObservedAt: now,
+      networkSeq: 0,
+      networkStatus: "none",
+    },
     diskIo: [
       {
         device: "disk3",

@@ -1,4 +1,5 @@
 import { ArrowUpRight, BatteryCharging, ExternalLink, Globe, HardDrive, Link2, Network } from 'lucide-react';
+import { selectPrimaryStorageVolume } from '@shared/storage';
 import type { EngineSnapshot, NodeSnapshot } from '@shared/types';
 import {
   DASH,
@@ -171,8 +172,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
   const observedAt = getNodeObservedAt(node);
 
   const ip = node.staticInfo.lanIp || node.staticInfo.tailscaleIp || node.host;
-  const primaryVol =
-    node.storage.find((s) => s.mount === '/') ?? node.storage[0] ?? null;
+  const primaryVol = selectPrimaryStorageVolume(node.storage, node.platform);
 
   const upRdma = node.rdma.filter(
     (r) => r.state.toUpperCase().includes('ACTIVE') || r.state.toUpperCase() === 'UP',

@@ -134,6 +134,7 @@ export const ROUTES = {
   tokens: '/tokens',
   efficiency: '/efficiency',
   energy: '/energy',
+  storage: '/storage',
   compare: '/compare',
   missions: '/missions',
   topology: '/topology',

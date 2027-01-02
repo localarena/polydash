@@ -2634,6 +2634,7 @@ export class MacCollector implements NodeCollector {
           if (this.storageCache.networkVolumes.length === 0) {
             this.storageCache.networkStatus = "unavailable";
           } else if (
+            this.storageCache.networkStatus === "ok" &&
             this.storageCache.networkVolumes.length < nextAuthorized.size
           ) {
             this.storageCache.networkStatus = "partial";

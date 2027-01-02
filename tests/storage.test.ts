@@ -3684,6 +3684,394 @@ test("Final P2 #5: display-only mactop.volumes fallback generates ZERO disk aler
   }
 });
 
+test("Final merge guard: mounting Share B while networkStatus is unavailable NEVER promotes unavailable to partial before a fresh network poll succeeds (Linux & macOS)", async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => []);
+
+  const totalK = Math.round((1000 * GiB) / 1024);
+  const usedK = Math.round((100 * GiB) / 1024);
+  const availK = Math.round((900 * GiB) / 1024);
+
+  // --- A. Linux DgxCollector ---
+  let linuxMounts = [
+    "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+    "98 26 0:54 / /mnt/share-a rw - nfs4 192.0.2.50:/export/a rw",
+  ];
+  const dgxNetJobs: Array<{
+    resolve: (res: { stdout: string; stderr: string; durationMs: number }) => void;
+    reject: (err: Error) => void;
+  }> = [];
+
+  const dgxExec: DgxExecFn = (_script, _timeoutMs, kind) => {
+    if (kind === "core") {
+      return Promise.resolve({
+        stdout: [
+          "===GPU===",
+          "0, GPU-1111, NVIDIA GB10, 5, 10, 42, 18.5, 18.0, 100.0, 2100, 2400, 2100, P0, 5, 5, 16, 16, 0x0000000000000000, 131072, 4096, 126976",
+          "===GPU_APPS===",
+          "===GPU_PROC_ARGS===",
+          "===AMD_GPU===",
+          "===MEMINFO===",
+          "MemTotal: 134217728 kB",
+          "MemAvailable: 100000000 kB",
+          "===STAT===",
+          "cpu 1 0 1 10",
+          "===LOAD===",
+          "0.1 0.1 0.1 1/1 1",
+          "===UPTIME===",
+          "10.0 20.0",
+          "===DISKSTATS===",
+          "===NETDEV===",
+          "===HWMON===",
+          "===RDMA===",
+        ].join("\n"),
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    if (kind === "slow") {
+      return Promise.resolve({
+        stdout:
+          "===STATIC===\nHOSTNAME|spark-unavail\n===IPADDR===\n===LINKS===\n===DOCKER_STATUS===\nrunning|28.1.1|1|1\n===DOCKER===\n===PORTS===\n===PORT_PROC_ARGS===\n",
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    if (kind === "storage-local") {
+      return Promise.resolve({
+        stdout: [
+          "===MOUNTINFO===",
+          ...linuxMounts,
+          "===DF_LOCAL===",
+          "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+          "/dev/nvme0n1p2 ext4 200000000 100000000 100000000 50% /",
+          "===DF_LOCAL_RC===",
+          "0",
+        ].join("\n"),
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    return new Promise((resolve, reject) => {
+      dgxNetJobs.push({ resolve, reject });
+    });
+  };
+
+  const dgxCfg: NodeConfig = {
+    id: "spark-unavail",
+    name: "Spark Unavail",
+    platform: "dgx-spark",
+    host: "192.0.2.11",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const dgx = new DgxCollector(dgxCfg, probe, dgxExec);
+  let latestDgx: NodeSnapshot = dgx.getLastSnapshot();
+  const dgxStore = new ConfigStore({ pollIntervalMs: 2500, nodes: [dgxCfg] });
+  const dgxApp = express();
+  dgxApp.use(express.json());
+  dgxApp.use(
+    "/api/agent",
+    createAgentApiRouter(
+      { getLastSnapshot: () => makeClusterSnapshot([latestDgx], now) },
+      dgxStore,
+    ),
+  );
+
+  try {
+    // 1. Share A succeeds -> ok (900 GiB free)
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(dgxNetJobs.length, 1);
+    dgxNetJobs[0].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `192.0.2.50:/export/a nfs4 ${totalK} ${usedK} ${availK} 10% /mnt/share-a`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 2500;
+    latestDgx = await dgx.poll();
+    assert.equal(latestDgx.storageObservation?.networkStatus, "ok");
+    const okRes = await invokeExpress(dgxApp, {
+      url: "/api/agent/placement?mount=/mnt/share-a&minAvailableStorageGiB=500",
+    });
+    assert.equal((okRes.json() as { ok: boolean }).ok, true);
+
+    // 2. After 60s, network poll times out -> unavailable (1 cached row retained for display only)
+    now += 61_000;
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(dgxNetJobs.length, 2);
+    dgxNetJobs[1].reject(new Error("timeout"));
+    await new Promise((r) => setImmediate(r));
+    now += 1000;
+    latestDgx = await dgx.poll();
+    assert.equal(latestDgx.storageObservation?.networkStatus, "unavailable");
+    assert.equal(latestDgx.storage.filter((v) => v.scope === "network").length, 1);
+    const unavailPlace = await invokeExpress(dgxApp, {
+      url: "/api/agent/placement?mount=/mnt/share-a&minAvailableStorageGiB=500",
+    });
+    assert.equal((unavailPlace.json() as { ok: boolean }).ok, false);
+    const unavailOverview = buildStorageOverview(
+      makeClusterSnapshot([latestDgx], now),
+      { nowMs: now },
+    );
+    assert.equal(unavailOverview.networkShares[0]?.aggregateBytes, null);
+
+    // 3. Share B appears while fresh retry is pending -> MUST STAY `unavailable` (NEVER promote to `partial`!)
+    linuxMounts = [
+      "26 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+      "98 26 0:54 / /mnt/share-a rw - nfs4 192.0.2.50:/export/a rw",
+      "99 26 0:55 / /mnt/share-b rw - nfs4 192.0.2.51:/export/b rw",
+    ];
+    now += 16_000;
+    await dgx.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(dgxNetJobs.length, 3);
+    now += 1000;
+    latestDgx = await dgx.poll();
+    assert.equal(
+      latestDgx.storageObservation?.networkStatus,
+      "unavailable",
+      "Linux: mounting Share B during unavailable state must NOT promote unavailable -> partial",
+    );
+    const stillRejected = await invokeExpress(dgxApp, {
+      url: "/api/agent/placement?mount=/mnt/share-a&minAvailableStorageGiB=500",
+    });
+    assert.equal((stillRejected.json() as { ok: boolean }).ok, false);
+    const stillNullOverview = buildStorageOverview(
+      makeClusterSnapshot([latestDgx], now),
+      { nowMs: now },
+    );
+    assert.equal(stillNullOverview.networkShares[0]?.aggregateBytes, null);
+
+    // 4. Fresh network observation succeeds -> now transitions cleanly back to `ok`
+    dgxNetJobs[2].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `192.0.2.50:/export/a nfs4 ${totalK} ${usedK} ${availK} 10% /mnt/share-a`,
+        `192.0.2.51:/export/b nfs4 ${totalK} ${usedK} ${availK} 10% /mnt/share-b`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 1000;
+    latestDgx = await dgx.poll();
+    assert.equal(latestDgx.storageObservation?.networkStatus, "ok");
+    const recoveredPlace = await invokeExpress(dgxApp, {
+      url: "/api/agent/placement?mount=/mnt/share-a&minAvailableStorageGiB=500",
+    });
+    assert.equal((recoveredPlace.json() as { ok: boolean }).ok, true);
+  } finally {
+    dgx.dispose();
+  }
+
+  // --- B. macOS MacCollector ---
+  let macMounts = [
+    "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled)",
+    "//192.0.2.50/a on /Volumes/ShareA (smbfs, nodev)",
+  ];
+  const macNetJobs: Array<{
+    resolve: (res: { stdout: string; stderr: string; durationMs: number }) => void;
+    reject: (err: Error) => void;
+  }> = [];
+
+  const macExec: MacExecFn = (_script, _timeoutMs, kind) => {
+    if (kind === "storage-local") {
+      return Promise.resolve({
+        stdout: [
+          "===MOUNT===",
+          ...macMounts,
+          "===DF_LOCAL===",
+          "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+          "/dev/disk3s5 apfs 200000000 100000000 100000000 50% /System/Volumes/Data",
+          "===DF_LOCAL_RC===",
+          "0",
+        ].join("\n"),
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    if (kind === "storage-network") {
+      return new Promise((resolve, reject) => {
+        macNetJobs.push({ resolve, reject });
+      });
+    }
+    if (kind === "slow") {
+      return Promise.resolve({
+        stdout:
+          "===STATIC===\nHOSTNAME|studio-unavail\n===PERFLEVELS===\n===IFCONFIG===\n===ARP===\n===LSOF===\n===NATIV_PIDS===\n===SPLASH_PIDS===\n===MTPLX_PIDS===\n===STRATA_PIDS===\n===DOCKER_STATUS===\nmissing\n===DOCKER===\n",
+        stderr: "",
+        durationMs: 5,
+      });
+    }
+    return Promise.resolve({
+      stdout: [
+        "===IOACCEL===",
+        '    "PerformanceStatistics" = {"Device Utilization %"=4}',
+        "===VMSTAT===",
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+        "Pages free: 200000.",
+        "Pages active: 100000.",
+        "===SWAP===",
+        "total = 0.00M used = 0.00M free = 0.00M",
+        "===PRESSURE===",
+        "1",
+        "===MEMSIZE===",
+        "137438953472",
+        "===LOAD===",
+        "{ 0.5 0.4 0.3 }",
+        "===BOOTTIME===",
+        "{ sec = 1749990000, usec = 0 }",
+        "===PS===",
+        "===PCPU===",
+        "===TOPCPU===",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 5,
+    });
+  };
+
+  const macCfg: NodeConfig = {
+    id: "studio-unavail",
+    name: "Studio Unavail",
+    platform: "apple-silicon",
+    host: "192.0.2.21",
+    connection: "ssh",
+    enabled: true,
+    order: 0,
+  };
+  const mac = new MacCollector(macCfg, probe, macExec);
+  let latestMac: NodeSnapshot = mac.getLastSnapshot();
+  const macStore = new ConfigStore({ pollIntervalMs: 2500, nodes: [macCfg] });
+  const macApp = express();
+  macApp.use(express.json());
+  macApp.use(
+    "/api/agent",
+    createAgentApiRouter(
+      { getLastSnapshot: () => makeClusterSnapshot([latestMac], now) },
+      macStore,
+    ),
+  );
+
+  try {
+    // 1. Share A succeeds -> ok (900 GiB free)
+    await mac.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(macNetJobs.length, 1);
+    macNetJobs[0].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `//192.0.2.50/a smbfs ${totalK} ${usedK} ${availK} 10% /Volumes/ShareA`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 2500;
+    latestMac = await mac.poll();
+    assert.equal(latestMac.storageObservation?.networkStatus, "ok");
+    const okMacRes = await invokeExpress(macApp, {
+      url: "/api/agent/placement?mount=/Volumes/ShareA&minAvailableStorageGiB=500",
+    });
+    assert.equal((okMacRes.json() as { ok: boolean }).ok, true);
+
+    // 2. Network timeout -> unavailable (1 cached row retained for display only)
+    now += 61_000;
+    await mac.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(macNetJobs.length, 2);
+    macNetJobs[1].reject(new Error("timeout"));
+    await new Promise((r) => setImmediate(r));
+    now += 1000;
+    latestMac = await mac.poll();
+    assert.equal(latestMac.storageObservation?.networkStatus, "unavailable");
+    assert.equal(latestMac.storage.filter((v) => v.scope === "network").length, 1);
+    const macUnavailPlace = await invokeExpress(macApp, {
+      url: "/api/agent/placement?mount=/Volumes/ShareA&minAvailableStorageGiB=500",
+    });
+    assert.equal((macUnavailPlace.json() as { ok: boolean }).ok, false);
+    const macUnavailOverview = buildStorageOverview(
+      makeClusterSnapshot([latestMac], now),
+      { nowMs: now },
+    );
+    assert.equal(macUnavailOverview.networkShares[0]?.aggregateBytes, null);
+
+    // 3. Share B appears while retry is pending -> MUST STAY `unavailable`!
+    macMounts = [
+      "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled)",
+      "//192.0.2.50/a on /Volumes/ShareA (smbfs, nodev)",
+      "//192.0.2.51/b on /Volumes/ShareB (smbfs, nodev)",
+    ];
+    now += 16_000;
+    await mac.poll();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(macNetJobs.length, 3);
+    now += 1000;
+    latestMac = await mac.poll();
+    assert.equal(
+      latestMac.storageObservation?.networkStatus,
+      "unavailable",
+      "macOS: mounting Share B during unavailable state must NOT promote unavailable -> partial",
+    );
+    const macStillRejected = await invokeExpress(macApp, {
+      url: "/api/agent/placement?mount=/Volumes/ShareA&minAvailableStorageGiB=500",
+    });
+    assert.equal((macStillRejected.json() as { ok: boolean }).ok, false);
+    const macStillNullOverview = buildStorageOverview(
+      makeClusterSnapshot([latestMac], now),
+      { nowMs: now },
+    );
+    assert.equal(macStillNullOverview.networkShares[0]?.aggregateBytes, null);
+
+    // 4. Fresh network observation succeeds -> transitions cleanly to `ok`
+    macNetJobs[2].resolve({
+      stdout: [
+        "===DF_NET===",
+        "Filesystem Type 1024-blocks Used Available Capacity Mounted on",
+        `//192.0.2.50/a smbfs ${totalK} ${usedK} ${availK} 10% /Volumes/ShareA`,
+        `//192.0.2.51/b smbfs ${totalK} ${usedK} ${availK} 10% /Volumes/ShareB`,
+        "===DF_NET_RC===",
+        "0",
+      ].join("\n"),
+      stderr: "",
+      durationMs: 10,
+    });
+    await new Promise((r) => setImmediate(r));
+    now += 1000;
+    latestMac = await mac.poll();
+    assert.equal(latestMac.storageObservation?.networkStatus, "ok");
+    const macRecoveredPlace = await invokeExpress(macApp, {
+      url: "/api/agent/placement?mount=/Volumes/ShareA&minAvailableStorageGiB=500",
+    });
+    assert.equal((macRecoveredPlace.json() as { ok: boolean }).ok, true);
+  } finally {
+    mac.dispose();
+  }
+});
+
 // ===========================================================================
 // Live Loopback: Real server/index.ts GET /api/storage with POLYDASH_AUTH_READ=1
 // ===========================================================================

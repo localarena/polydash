@@ -139,17 +139,40 @@ export function EngineDetailCard({
     typeof engine.extra?.phase === 'string' && engine.extra.phase
       ? engine.extra.phase
       : null;
-  const thermalState = isNum(engine.extra?.thermalState)
-    ? Math.round(engine.extra!.thermalState as number)
-    : null;
+  const thermalState =
+    isNum(engine.extra?.thermalState) &&
+    (engine.extra!.thermalState as number) >= 0 &&
+    (engine.extra!.thermalState as number) <= 6
+      ? Math.round(engine.extra!.thermalState as number)
+      : null;
   const thermalStateLabel =
     typeof engine.extra?.thermalStateLabel === 'string' && engine.extra.thermalStateLabel
       ? engine.extra.thermalStateLabel
+      : null;
+  const memoryAvailableBytes =
+    isNum(engine.extra?.memoryAvailableBytes) &&
+    (engine.extra!.memoryAvailableBytes as number) >= 0
+      ? (engine.extra!.memoryAvailableBytes as number)
       : null;
   const residentGpus =
     typeof engine.extra?.residentGpus === 'string' && engine.extra.residentGpus
       ? engine.extra.residentGpus
       : null;
+  const deviceMemLine = isNum(engine.vramUsedGiB)
+    ? `${engine.vramUsedGiB.toFixed(1)} GiB resident${residentGpus ? ` · ${residentGpus}` : ''}`
+    : isNum(engine.deviceMemBytes)
+      ? `${fmtGiB(engine.deviceMemBytes)} active${
+          isNum(engine.deviceMemPeakBytes)
+            ? ` · ${fmtGiB(engine.deviceMemPeakBytes)} peak`
+            : ''
+        }${
+          memoryAvailableBytes !== null
+            ? ` · ${fmtGiB(memoryAvailableBytes)} avail`
+            : ''
+        }`
+      : memoryAvailableBytes !== null
+        ? `${fmtGiB(memoryAvailableBytes)} avail`
+        : 'Device mem —';
   const authStatusCode: 401 | 403 | null =
     engine.extra?.authRequired === true
       ? (engine.extra?.authStatusCode ?? engine.extra?.httpStatus) === 403 ||
@@ -651,17 +674,12 @@ export function EngineDetailCard({
           <div
             className="mono-num mt-1 truncate text-[10px]"
             style={{ color: 'var(--mem-gpu)' }}
-            title={residentGpus ?? undefined}
+            title={
+              residentGpus ??
+              (deviceMemLine !== 'Device mem —' ? deviceMemLine : undefined)
+            }
           >
-            {isNum(engine.vramUsedGiB)
-              ? `${engine.vramUsedGiB.toFixed(1)} GiB resident${residentGpus ? ` · ${residentGpus}` : ''}`
-              : isNum(engine.deviceMemBytes)
-                ? `${fmtGiB(engine.deviceMemBytes)} active${
-                    isNum(engine.deviceMemPeakBytes)
-                      ? ` · ${fmtGiB(engine.deviceMemPeakBytes)} peak`
-                      : ''
-                  }`
-                : 'Device mem —'}
+            {deviceMemLine}
           </div>
         </div>
       </div>

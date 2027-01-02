@@ -4901,15 +4901,25 @@ export class EngineProbe {
     const live = (health?.live as Record<string, unknown> | undefined) ?? {};
     const mem = (health?.memory as Record<string, unknown> | undefined) ?? {};
 
+    const modelInfoSamples = prom?.getAll("tensorfold:model_info") ?? [];
     const modelInfoLabels =
-      prom?.getAll("tensorfold:model_info")[0]?.labels ?? null;
+      (
+        modelInfoSamples.find((s) => Number.isFinite(s.value) && s.value > 0) ??
+        modelInfoSamples[0]
+      )?.labels ?? null;
+    const modelInfoModel =
+      typeof modelInfoLabels?.model === "string" && modelInfoLabels.model.trim()
+        ? modelInfoLabels.model.trim()
+        : null;
     const model =
       (typeof health?.model === "string" && health.model) ||
       oai.primaryModel ||
-      (typeof modelInfoLabels?.model === "string" && modelInfoLabels.model) ||
+      modelInfoModel ||
       null;
     const models =
       oai.models.length > 0 ? oai.models : model ? [model] : [];
+    const rawModelLoaded = prom?.getValue("tensorfold:model_loaded") ?? null;
+    const residentModels = rawModelLoaded === 0 ? [] : models;
 
     const version =
       typeof health?.version === "string" ? health.version : null;
@@ -5213,7 +5223,15 @@ export class EngineProbe {
       prom?.getValue("tensorfold:device_memory_peak_bytes") ??
       (typeof mem.peak === "number" ? mem.peak : null);
 
-    const promBackend = modelInfoLabels?.backend ?? null;
+    const promBackend =
+      typeof modelInfoLabels?.backend === "string" &&
+      modelInfoLabels.backend.trim()
+        ? modelInfoLabels.backend.trim()
+        : null;
+    const healthBackend =
+      typeof health?.backend === "string" && health.backend.trim()
+        ? health.backend.trim()
+        : null;
 
     const rawUptime = prom?.getValue("tensorfold:uptime_seconds") ?? null;
     const uptimeSec =
@@ -5243,12 +5261,15 @@ export class EngineProbe {
 
     const rawThermal = prom?.getValue("tensorfold:thermal_state") ?? null;
     const thermalState =
-      rawThermal !== null && Number.isFinite(rawThermal) && rawThermal >= 0
+      rawThermal !== null &&
+      Number.isFinite(rawThermal) &&
+      rawThermal >= 0 &&
+      rawThermal <= 6
         ? Math.round(rawThermal)
         : null;
     let thermalStateLabel: string | undefined;
     if (thermalState !== null) {
-      const backendLow = promBackend?.toLowerCase();
+      const backendLow = (promBackend ?? healthBackend)?.toLowerCase();
       if (backendLow === "localfrontier-ios" || backendLow === "metal") {
         const iosLabels: Record<number, string> = {
           0: "Nominal",
@@ -5332,7 +5353,7 @@ export class EngineProbe {
       models,
       activeModels: tfActiveModels,
       currentlyActiveModels: tfActiveModels,
-      residentModels: models,
+      residentModels,
       promptIncludesCached,
       contextLength: oai.contextLength,
       modalities,
@@ -5373,7 +5394,7 @@ export class EngineProbe {
       uptimeSec,
       containerName,
       extra: {
-        backendLabel: promBackend ?? health?.backend ?? "tensorfold",
+        backendLabel: promBackend ?? healthBackend ?? "tensorfold",
         promptCacheStates: prom?.getValue("tensorfold:prompt_cache_states"),
         openConnections: prom?.getValue("tensorfold:open_connections"),
         device: health?.device ?? null,

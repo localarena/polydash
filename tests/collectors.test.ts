@@ -2621,6 +2621,182 @@ tensorfold:last_prefill_tokens_per_second 999999999
   assert.equal(invalidSnap.extra?.memoryAvailableBytes, undefined);
   assert.equal(invalidSnap.extra?.lastDecodeTps, undefined);
   assert.equal(invalidSnap.extra?.lastPrefillTps, undefined);
+
+  // model_loaded=0 reports empty residentModels while preserving catalog models,
+  // and positive model_info series is preferred over an inactive 0-valued series.
+  const unloadedSnap = parseTensorFold(
+    'mobile-ios-unloaded:tensorfold:8080',
+    'mobile-ios-unloaded',
+    8080,
+    'direct',
+    { status: 'ok' },
+    modelsJson,
+    parsePrometheusText(`
+tensorfold:up 1
+tensorfold:model_loaded 0
+tensorfold:model_info{model="stale-model",backend="localfrontier-ios"} 0
+tensorfold:model_info{model="qwen4-35b-a3b",backend="localfrontier-ios"} 1
+tensorfold:memory_available_bytes 0
+`),
+    null,
+    now,
+  );
+  assert.deepEqual(unloadedSnap.models, ['qwen4-35b-a3b']);
+  assert.deepEqual(unloadedSnap.residentModels, []);
+  assert.equal(unloadedSnap.extra?.memoryAvailableBytes, 0);
+
+  const positiveSeriesSnap = parseTensorFold(
+    'mobile-ios-series:tensorfold:8080',
+    'mobile-ios-series',
+    8080,
+    'direct',
+    { status: 'ok' },
+    null,
+    parsePrometheusText(`
+tensorfold:model_loaded 1
+tensorfold:model_info{model="inactive-model",backend="vulkan"} 0
+tensorfold:model_info{model="active-model",backend="metal"} 1
+tensorfold:thermal_state 1
+`),
+    null,
+    now,
+  );
+  assert.equal(positiveSeriesSnap.model, 'active-model');
+  assert.deepEqual(positiveSeriesSnap.residentModels, ['active-model']);
+  assert.equal(positiveSeriesSnap.extra?.backendLabel, 'metal');
+  assert.equal(positiveSeriesSnap.extra?.thermalStateLabel, 'Fair');
+
+  // Empty/whitespace model_info labels fall back cleanly to health.backend / "tensorfold"
+  const emptyBackendWithHealth = parseTensorFold(
+    'mobile-empty-backend-1:tensorfold:8080',
+    'mobile-empty-backend-1',
+    8080,
+    'direct',
+    { status: 'ok', backend: 'vulkan' },
+    modelsJson,
+    parsePrometheusText(`
+tensorfold:model_info{model="  ",backend=""} 1
+tensorfold:thermal_state 3
+`),
+    null,
+    now,
+  );
+  assert.equal(emptyBackendWithHealth.model, 'qwen4-35b-a3b');
+  assert.equal(emptyBackendWithHealth.extra?.backendLabel, 'vulkan');
+  assert.equal(emptyBackendWithHealth.extra?.thermalStateLabel, 'Severe');
+
+  const emptyBackendDefault = parseTensorFold(
+    'mobile-empty-backend-2:tensorfold:8080',
+    'mobile-empty-backend-2',
+    8080,
+    'direct',
+    { status: 'ok' },
+    null,
+    parsePrometheusText(`
+tensorfold:model_info{model="  ",backend="   "} 1
+`),
+    null,
+    now,
+  );
+  assert.equal(emptyBackendDefault.model, null);
+  assert.equal(emptyBackendDefault.extra?.backendLabel, 'tensorfold');
+
+  // Android thermal levels 4..6 and generic thermal fallback labels 0..6
+  const androidHighStates: Array<[number, string]> = [
+    [4, 'Critical'],
+    [5, 'Emergency'],
+    [6, 'Shutdown'],
+  ];
+  for (const [level, label] of androidHighStates) {
+    const snap = parseTensorFold(
+      `mobile-android-hi-${level}:tensorfold:8765`,
+      `mobile-android-hi-${level}`,
+      8765,
+      'direct',
+      { status: 'ok' },
+      modelsJson,
+      parsePrometheusText(`
+tensorfold:model_info{model="qwen4-35b-a3b",backend="vulkan"} 1
+tensorfold:thermal_state ${level}
+`),
+      null,
+      now,
+    );
+    assert.equal(snap.extra?.thermalState, level);
+    assert.equal(snap.extra?.thermalStateLabel, label);
+  }
+
+  const genericStates: Array<[number, string]> = [
+    [0, 'Nominal'],
+    [1, 'Light'],
+    [2, 'Moderate'],
+    [3, 'Serious'],
+    [4, 'Critical'],
+    [6, 'Critical'],
+  ];
+  for (const [level, label] of genericStates) {
+    const snap = parseTensorFold(
+      `mobile-generic-t${level}:tensorfold:8080`,
+      `mobile-generic-t${level}`,
+      8080,
+      'direct',
+      { status: 'ok' },
+      modelsJson,
+      parsePrometheusText(`
+tensorfold:model_info{model="qwen4-35b-a3b",backend="cuda"} 1
+tensorfold:thermal_state ${level}
+`),
+      null,
+      now,
+    );
+    assert.equal(snap.extra?.thermalState, level);
+    assert.equal(snap.extra?.thermalStateLabel, label);
+  }
+
+  // Out-of-range (> 6) thermal_state and NaN/+Inf/-Inf Prometheus values are rejected
+  for (const bogusThermal of [7, 999999]) {
+    const outOfRangeSnap = parseTensorFold(
+      `mobile-thermal-oor-${bogusThermal}:tensorfold:8080`,
+      `mobile-thermal-oor-${bogusThermal}`,
+      8080,
+      'direct',
+      { status: 'ok', model: 'qwen4-35b-a3b' },
+      modelsJson,
+      parsePrometheusText(`
+tensorfold:model_info{model="qwen4-35b-a3b",backend="localfrontier-ios"} 1
+tensorfold:thermal_state ${bogusThermal}
+`),
+      null,
+      now,
+    );
+    assert.equal(outOfRangeSnap.extra?.thermalState, undefined);
+    assert.equal(outOfRangeSnap.extra?.thermalStateLabel, undefined);
+  }
+
+  const nonFiniteSnap = parseTensorFold(
+    'mobile-nonfinite-1:tensorfold:8080',
+    'mobile-nonfinite-1',
+    8080,
+    'direct',
+    { status: 'ok', model: 'qwen4-35b-a3b' },
+    modelsJson,
+    parsePrometheusText(`
+tensorfold:model_info{model="qwen4-35b-a3b",backend="localfrontier-ios"} 1
+tensorfold:uptime_seconds NaN
+tensorfold:thermal_state +Inf
+tensorfold:memory_available_bytes -Inf
+tensorfold:last_decode_tokens_per_second NaN
+tensorfold:last_prefill_tokens_per_second +Inf
+`),
+    null,
+    now,
+  );
+  assert.equal(nonFiniteSnap.uptimeSec, null);
+  assert.equal(nonFiniteSnap.extra?.thermalState, undefined);
+  assert.equal(nonFiniteSnap.extra?.thermalStateLabel, undefined);
+  assert.equal(nonFiniteSnap.extra?.memoryAvailableBytes, undefined);
+  assert.equal(nonFiniteSnap.extra?.lastDecodeTps, undefined);
+  assert.equal(nonFiniteSnap.extra?.lastPrefillTps, undefined);
 });
 
 test('llama.cpp /slots fallback computes live TPS, KV-cache, context length, prefill/decode slots, and monotonic tokens when --metrics is disabled (501), while keeping Prometheus /metrics authoritative when enabled', async (t) => {

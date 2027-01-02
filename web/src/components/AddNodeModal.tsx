@@ -101,8 +101,8 @@ export function AddNodeModal({
   const [connection, setConnection] = useState<NodeConnectionMode>('ssh');
   const [sshUser, setSshUser] = useState('');
   const [sshPort, setSshPort] = useState('');
-  const [apiPort, setApiPort] = useState(String(DEFAULT_LUCEBOX_API_PORT));
-  const [webUiPort, setWebUiPort] = useState(String(DEFAULT_LUCEBOX_WEB_UI_PORT));
+  const [apiPort, setApiPort] = useState('');
+  const [webUiPort, setWebUiPort] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [clearApiKey, setClearApiKey] = useState(false);
   const [sleepTolerant, setSleepTolerant] = useState(false);
@@ -262,14 +262,18 @@ export function AddNodeModal({
       setApiPort(
         activeEditingNode.platform === 'http-endpoint'
           ? String(activeEditingNode.apiPort ?? DEFAULT_HTTP_ENDPOINT_API_PORT)
-          : String(activeEditingNode.apiPort ?? DEFAULT_LUCEBOX_API_PORT),
+          : activeEditingNode.platform === 'lucebox'
+            ? String(activeEditingNode.apiPort ?? DEFAULT_LUCEBOX_API_PORT)
+            : '',
       );
       setWebUiPort(
         activeEditingNode.platform === 'http-endpoint'
           ? activeEditingNode.webUiPort !== undefined
             ? String(activeEditingNode.webUiPort)
             : ''
-          : String(activeEditingNode.webUiPort ?? DEFAULT_LUCEBOX_WEB_UI_PORT),
+          : activeEditingNode.platform === 'lucebox'
+            ? String(activeEditingNode.webUiPort ?? DEFAULT_LUCEBOX_WEB_UI_PORT)
+            : '',
       );
       setApiKey('');
       setClearApiKey(false);
@@ -282,8 +286,8 @@ export function AddNodeModal({
       setConnection('ssh');
       setSshUser('');
       setSshPort('');
-      setApiPort(String(DEFAULT_LUCEBOX_API_PORT));
-      setWebUiPort(String(DEFAULT_LUCEBOX_WEB_UI_PORT));
+      setApiPort('');
+      setWebUiPort('');
       setApiKey('');
       setClearApiKey(false);
       setSleepTolerant(false);
@@ -322,29 +326,47 @@ export function AddNodeModal({
   const handlePlatformChange = (next: PlatformType) => {
     setPlatform(next);
     if (next === 'lucebox') {
-      if (connection !== 'ssh' && connection !== 'http') {
-        setConnection('http');
-      } else if (platform !== 'lucebox') {
-        setConnection('http');
-      }
-      if (!apiPort.trim() || platform === 'http-endpoint') {
-        setApiPort(String(DEFAULT_LUCEBOX_API_PORT));
-      }
-      if (!webUiPort.trim()) setWebUiPort(String(DEFAULT_LUCEBOX_WEB_UI_PORT));
       if (platform !== 'lucebox') {
+        setConnection('http');
+        setApiPort(
+          activeEditingNode?.platform === 'lucebox'
+            ? String(activeEditingNode.apiPort ?? DEFAULT_LUCEBOX_API_PORT)
+            : String(DEFAULT_LUCEBOX_API_PORT),
+        );
+        setWebUiPort(
+          activeEditingNode?.platform === 'lucebox'
+            ? String(activeEditingNode.webUiPort ?? DEFAULT_LUCEBOX_WEB_UI_PORT)
+            : String(DEFAULT_LUCEBOX_WEB_UI_PORT),
+        );
         setApiKey('');
         setClearApiKey(false);
+      } else {
+        if (connection !== 'ssh' && connection !== 'http') {
+          setConnection('http');
+        }
+        if (!apiPort.trim()) setApiPort(String(DEFAULT_LUCEBOX_API_PORT));
+        if (!webUiPort.trim()) setWebUiPort(String(DEFAULT_LUCEBOX_WEB_UI_PORT));
       }
     } else if (next === 'http-endpoint') {
       setConnection('http');
-      if (!apiPort.trim() || platform === 'lucebox') {
+      if (platform !== 'http-endpoint') {
+        setApiPort(
+          activeEditingNode?.platform === 'http-endpoint'
+            ? String(activeEditingNode.apiPort ?? DEFAULT_HTTP_ENDPOINT_API_PORT)
+            : String(DEFAULT_HTTP_ENDPOINT_API_PORT),
+        );
+        setWebUiPort(
+          activeEditingNode?.platform === 'http-endpoint'
+            ? activeEditingNode.webUiPort !== undefined
+              ? String(activeEditingNode.webUiPort)
+              : ''
+            : '',
+        );
+        setApiKey('');
+        setClearApiKey(false);
+      } else if (!apiPort.trim()) {
         setApiPort(String(DEFAULT_HTTP_ENDPOINT_API_PORT));
       }
-      if (platform === 'lucebox' && webUiPort.trim() === String(DEFAULT_LUCEBOX_WEB_UI_PORT)) {
-        setWebUiPort('');
-      }
-      setApiKey('');
-      setClearApiKey(false);
     } else {
       if (connection === 'http') {
         setConnection('ssh');

@@ -75,6 +75,66 @@ function getLuceboxAuthCode(engine: EngineSnapshot | null | undefined): 401 | 40
   return null;
 }
 
+function selectHttpAuthEngine(
+  mainEngines: EngineSnapshot[],
+  platform: NodeSnapshot['platform'],
+): EngineSnapshot | null {
+  if (platform === 'lucebox') {
+    return (
+      mainEngines.find(
+        (e) =>
+          e.backend === 'lucebox' &&
+          e.status === 'degraded' &&
+          getLuceboxAuthCode(e) !== null,
+      ) ??
+      mainEngines.find(
+        (e) => e.status === 'degraded' && getLuceboxAuthCode(e) !== null,
+      ) ??
+      null
+    );
+  }
+  if (platform === 'http-endpoint') {
+    return (
+      mainEngines.find(
+        (e) =>
+          e.port === 8080 &&
+          e.status === 'degraded' &&
+          getLuceboxAuthCode(e) !== null,
+      ) ??
+      mainEngines.find(
+        (e) => e.status === 'degraded' && getLuceboxAuthCode(e) !== null,
+      ) ??
+      null
+    );
+  }
+  return null;
+}
+
+function selectPrimaryHttpEngine(
+  mainEngines: EngineSnapshot[],
+  platform: NodeSnapshot['platform'],
+  authEngine: EngineSnapshot | null,
+): EngineSnapshot | null {
+  if (platform === 'lucebox') {
+    return (
+      mainEngines.find((e) => e.backend === 'lucebox') ??
+      authEngine ??
+      mainEngines[0] ??
+      null
+    );
+  }
+  if (platform === 'http-endpoint') {
+    return (
+      authEngine ??
+      mainEngines.find((e) => e.port === 8080) ??
+      mainEngines.find((e) => e.status === 'online' && Boolean(e.model)) ??
+      mainEngines[0] ??
+      null
+    );
+  }
+  return null;
+}
+
 function getExtraNum(engine: EngineSnapshot | null | undefined, key: string): number | null {
   const val = engine?.extra?.[key];
   return typeof val === 'number' && Number.isFinite(val) ? val : null;
@@ -208,17 +268,23 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
     : 'G';
   const mainEngines = node.engines.filter((e) => e.role !== 'sidecar');
   const sidecars = node.engines.filter((e) => e.role === 'sidecar');
-  const primaryLuceboxEngine = isLucebox
-    ? (mainEngines.find((e) => e.backend === 'lucebox') ?? mainEngines[0] ?? null)
-    : isHttpEndpoint
-      ? (mainEngines[0] ?? null)
-      : null;
-  const luceboxAuthCode =
-    isLucebox || isHttpEndpoint ? getLuceboxAuthCode(primaryLuceboxEngine) : null;
-  const luceboxAuthDegraded = Boolean(
-    (isLucebox || isHttpEndpoint) && node.status === 'degraded' && luceboxAuthCode !== null,
+  const luceboxAuthEngine = selectHttpAuthEngine(mainEngines, node.platform);
+  const primaryLuceboxEngine = selectPrimaryHttpEngine(
+    mainEngines,
+    node.platform,
+    luceboxAuthEngine,
   );
-  const luceboxHttpStatus = isLucebox ? getExtraNum(primaryLuceboxEngine, 'httpStatus') : null;
+  const luceboxAuthCode = getLuceboxAuthCode(luceboxAuthEngine);
+  const luceboxAuthDegraded = Boolean(
+    (isLucebox || isHttpEndpoint) &&
+      luceboxAuthEngine !== null &&
+      luceboxAuthCode !== null &&
+      (node.status === 'degraded' || luceboxAuthEngine.status === 'degraded'),
+  );
+  const luceboxHttpStatus =
+    isLucebox || isHttpEndpoint
+      ? getExtraNum(luceboxAuthEngine ?? primaryLuceboxEngine, 'httpStatus')
+      : null;
   const luceboxEmaDecodeTps = isLucebox ? getExtraNum(primaryLuceboxEngine, 'emaDecodeTps') : null;
   const luceboxEmaPrefillTps = isLucebox ? getExtraNum(primaryLuceboxEngine, 'emaPrefillTps') : null;
   const luceboxPhase = isLucebox ? getExtraStr(primaryLuceboxEngine, 'phase') : null;
@@ -572,7 +638,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
             {observedAt !== null ? ` — last seen ${fmtRelativeTime(observedAt)}` : ''}
           </div>
         )}
-        {!initializing && !offline && !stale && node.status === 'degraded' && (
+        {!initializing && !offline && !stale && (node.status === 'degraded' || luceboxAuthDegraded) && (
           <div
             className="truncate rounded-md px-2 py-1 text-[10.5px]"
             style={{
@@ -590,7 +656,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
             }
           >
             {luceboxAuthDegraded && luceboxAuthCode !== null
-              ? `API key ${luceboxAuthCode === 403 ? 'forbidden' : 'required or invalid'} — :${primaryLuceboxEngine?.port ?? (isHttpEndpoint ? 8080 : 8081)} returned ${luceboxAuthCode}`
+              ? `API key ${luceboxAuthCode === 403 ? 'forbidden' : 'required or invalid'} — :${luceboxAuthEngine?.port ?? primaryLuceboxEngine?.port ?? (isHttpEndpoint ? 8080 : 8081)} returned ${luceboxAuthCode}`
               : isLucebox || isHttpEndpoint
                 ? fmtConciseError(node.error, 72) ||
                   (luceboxHttpStatus !== null
@@ -1347,7 +1413,9 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                 )}
               </div>
               <div className="mono-num shrink-0" style={{ color: 'var(--text-muted)' }}>
-                {primaryLuceboxEngine?.port ? `API :${primaryLuceboxEngine.port}` : 'HTTP-only'}
+                {primaryLuceboxEngine?.port
+                  ? `API :${primaryLuceboxEngine.port}${mainEngines.length > 1 ? ` (+${mainEngines.length - 1})` : ''}`
+                  : 'HTTP-only'}
               </div>
             </>
           ) : (
@@ -1792,18 +1860,18 @@ function EngineCompactBlock({
             ) : null}
           </div>
 
-          {isLuceboxEngine && !hasDecode ? (
-            isAuthDegraded && authCode !== null ? (
-              <span
-                className="mono-num shrink-0 whitespace-nowrap rounded px-1 py-px text-[9px] font-semibold leading-none"
-                style={{
-                  backgroundColor: 'var(--status-warning-soft)',
-                  color: 'var(--status-warning)',
-                }}
-              >
-                Auth {authCode}
-              </span>
-            ) : ctxStr ? (
+          {isAuthDegraded && authCode !== null && !hasDecode ? (
+            <span
+              className="mono-num shrink-0 whitespace-nowrap rounded px-1 py-px text-[9px] font-semibold leading-none"
+              style={{
+                backgroundColor: 'var(--status-warning-soft)',
+                color: 'var(--status-warning)',
+              }}
+            >
+              Auth {authCode}
+            </span>
+          ) : isLuceboxEngine && !hasDecode ? (
+            ctxStr ? (
               <span
                 className="mono-num shrink-0 whitespace-nowrap text-[9.5px] font-medium leading-none"
                 style={{ color: 'var(--text-muted)' }}
@@ -1950,6 +2018,9 @@ function EngineCompactBlock({
     );
   }
 
+  const kioskAuthCode = getLuceboxAuthCode(engine);
+  const kioskAuthDegraded = engine.status === 'degraded' && kioskAuthCode !== null;
+
   return (
     <div
       className="rounded-lg p-2.5"
@@ -1962,6 +2033,9 @@ function EngineCompactBlock({
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex flex-wrap items-center gap-1">
           <EngineBadge backend={engine.backend} version={engine.version} />
+          {kioskAuthDegraded && kioskAuthCode !== null && (
+            <Pill tone="warning">Auth {kioskAuthCode}</Pill>
+          )}
           {ctxStr && <Pill>{ctxStr}</Pill>}
           {engine.vision && <Pill tone="info">Vision</Pill>}
           {engine.drafter && <Pill tone="violet">Drafter</Pill>}

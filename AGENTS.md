@@ -370,6 +370,7 @@ Optional top-level `powerMeters` entries in `config/nodes.json` (and admin CRUD 
 | `apiKey` | No | Optional plaintext HTTP Bearer API key for `lucebox` or `http-endpoint` with `connection: "http"` only (max 512 chars, no control chars/newlines; use only on a trusted LAN/overlay). Stored in `0600` `config/nodes.json`, redacted from `GET /api/config` (`hasApiKey: true`), preserved ONLY on same-origin `(host, effective apiPort)` metadata edits (changing `host`/`apiPort` requires re-entry or explicit `null`/`""` clear; switching to `connection: "ssh"` or switching platforms clears it automatically). |
 | `lanIp`, `tailscaleIp`, `ringIp` | No | Optional IP/host overrides for display, direct probing, and topology labeling (prioritized over auto-detected IPs). |
 | `enabled` | No | Boolean (default `true`). Disabled nodes stay in config without polling. |
+| `sleepTolerant` | No | Optional boolean (default `false`; omitted when `false`). Suppresses critical `"Node unreachable"` alerts and critical outage activity events for intermittent/mobile/laptop nodes while honestly reporting `status: "offline"` and `stale: true` (excluded from `freeOnly=true`, placement, and `reachableOnly=true`). Toggling preserves same-origin `apiKey` and re-evaluates alerts immediately. |
 | `order` | No | Integer `-1000..100000` controlling dashboard sort order. |
 | `tags` | No | Up to 32 short strings (max 64 chars each). |
 | `llmPorts`, `extraPorts`, `ignoredPorts` | No | Up to 32 unique integers (`1..65535`) per array. |

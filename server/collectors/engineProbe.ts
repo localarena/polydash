@@ -38,6 +38,28 @@ const IGNORED_PORTS = new Set<number>([
   5555, 7000, 8377, 8642, 9099, 9100, 9119, 11000, 18950, 49605,
 ]);
 
+function isLiteLlmContainer(c: ContainerInfo): boolean {
+  const haystack = `${c.name ?? ""} ${c.image ?? ""} ${c.command ?? ""}`;
+  return /(?:^|[\s/:_-])litellm(?:$|[\s/:_-])/i.test(haystack);
+}
+
+function isLiteLlmReadinessPayload(
+  json: Record<string, unknown> | null,
+): boolean {
+  if (!json) return false;
+  if ("litellm_version" in json) return true;
+  if (
+    typeof json.db === "string" &&
+    ("cache" in json ||
+      "success_callbacks" in json ||
+      "proxy_uptime_ms" in json ||
+      json.db === "Not connected")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 const KNOWN_ENGINE_PORTS = new Set<number>([
   1234, 8000, 8001, 8080, 8081, 8188, 8765, 8888, 8889, 11234, 11235, 11238,
   11434, 11435, 12345, 30000, 52415,
@@ -2959,10 +2981,15 @@ export class EngineProbe {
     }
 
     const byPort = new Map<number, ProbeTarget>();
+    const excludedProxyPorts = new Set<number>();
 
     for (const lp of listeningPorts) {
       if (!isValidPort(lp.port) || ignored.has(lp.port)) continue;
       const procLower = (lp.process ?? "").toLowerCase();
+      if (procLower.includes("litellm")) {
+        excludedProxyPorts.add(lp.port);
+        continue;
+      }
       if (IGNORED_PROCESS_HINTS.some((h) => procLower.includes(h))) continue;
       const matchesHint = ENGINE_PROCESS_HINTS.some((h) =>
         procLower.includes(h),
@@ -3021,8 +3048,12 @@ export class EngineProbe {
       }
     }
 
+    for (const port of excludedProxyPorts) {
+      byPort.delete(port);
+    }
+
     for (const port of explicitPorts) {
-      if (byPort.has(port)) continue;
+      if (byPort.has(port) || excludedProxyPorts.has(port)) continue;
       byPort.set(port, {
         port,
         loopbackOnly: false,
@@ -3597,6 +3628,9 @@ export class EngineProbe {
     const now = Date.now();
     const engineId = `${node.id}:${target.port}`;
     const matchedContainer = resolveUniquePortContainer(containers, target.port);
+    if (matchedContainer && isLiteLlmContainer(matchedContainer)) {
+      return null;
+    }
     const containerName = matchedContainer?.name ?? null;
     const directNonLoopbackHosts = new Set<string>();
 
@@ -3650,6 +3684,22 @@ export class EngineProbe {
         node.platform !== "http-endpoint" &&
         target.priority < 3
       ) {
+        return null;
+      }
+    }
+
+    // Exclusion-only guard for suspected LiteLLM proxy targets (:4000 or litellm hint):
+    // probe /health/readiness first (never /health, which in LiteLLM triggers live
+    // billable upstream model completion checks) and skip if LiteLLM-specific evidence
+    // is present. Legitimate inference servers explicitly configured on :4000 fall through.
+    if (
+      target.port === 4000 ||
+      (target.processHint ?? "").toLowerCase().includes("litellm")
+    ) {
+      const readyOut = await fetchEp("/health/readiness");
+      if (isStale()) return null;
+      const readyJson = safeJsonObject(readyOut.res);
+      if (isLiteLlmReadinessPayload(readyJson)) {
         return null;
       }
     }

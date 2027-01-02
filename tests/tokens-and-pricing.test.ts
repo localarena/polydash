@@ -8704,3 +8704,74 @@ test('TokenStore preserves baseline continuity across verified vllm->tundra recl
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('TokenStore normalizes retired backend IDs (e.g. legacy litellm) to unknown while preserving totals and keys (Issue #17)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polydash-legacy-litellm-'));
+  try {
+    const filePath = path.join(tmpDir, 'tokens.json');
+    const legacyPayload = {
+      schemaVersion: 2,
+      updatedAt: 1_700_000_000_000,
+      rows: [
+        {
+          key: 'spark-1::litellm::legacy-model',
+          nodeId: 'spark-1',
+          nodeName: 'Spark 1',
+          backend: 'litellm',
+          model: 'legacy-model',
+          promptTokens: 1000,
+          cachedTokens: 200,
+          uncachedPromptTokens: 800,
+          outputTokens: 400,
+          firstSeenTs: 1_700_000_000_000,
+          lastSeenTs: 1_700_000_000_000,
+        },
+      ],
+      dailyBuckets: {
+        '2026-06-01': {
+          date: '2026-06-01',
+          promptTokens: 1000,
+          cachedTokens: 200,
+          uncachedPromptTokens: 800,
+          outputTokens: 400,
+          models: [
+            {
+              model: 'legacy-model',
+              backend: 'litellm',
+              promptTokens: 1000,
+              cachedTokens: 200,
+              uncachedPromptTokens: 800,
+              outputTokens: 400,
+            },
+          ],
+        },
+      },
+    };
+    fs.writeFileSync(filePath, JSON.stringify(legacyPayload, null, 2), 'utf8');
+
+    const store = new TokenStore({ filePath });
+    const rows = store.getRows();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].key, 'spark-1::litellm::legacy-model');
+    assert.equal(rows[0].backend, 'unknown');
+    assert.equal(rows[0].promptTokens, 1000);
+    assert.equal(rows[0].cachedTokens, 200);
+    assert.equal(rows[0].uncachedPromptTokens, 800);
+    assert.equal(rows[0].outputTokens, 400);
+
+    const summary = store.getSummary();
+    assert.equal(summary.dailyHistory?.length, 1);
+    assert.equal(summary.dailyHistory?.[0]?.models?.[0]?.backend, 'unknown');
+    assert.equal(summary.promptTokens, 1000);
+    assert.equal(summary.outputTokens, 400);
+
+    assert.equal(await store.dispose(2000), true);
+
+    const reloaded = new TokenStore({ filePath });
+    assert.equal(reloaded.getRows()[0].backend, 'unknown');
+    assert.equal(reloaded.getSummary().dailyHistory?.[0]?.models?.[0]?.backend, 'unknown');
+    assert.equal(await reloaded.dispose(2000), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

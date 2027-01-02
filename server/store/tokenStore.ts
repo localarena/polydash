@@ -21,6 +21,7 @@ import {
   matchModelPricingProfile,
   type PricingRateOverrides,
 } from "../../shared/pricing.ts";
+import { isValidEngineBackend } from "../../shared/comparisons.ts";
 import { getConfigDir } from "../config.ts";
 
 export type { ArchivedTokenTotals, TokenSummary } from "../../shared/types.ts";
@@ -310,9 +311,8 @@ function finiteNonNeg(v: unknown): number {
 }
 
 function normalizeBackendId(backend: string): EngineSnapshot["backend"] {
-  return backend === "flare"
-    ? "hyperflare"
-    : (backend as EngineSnapshot["backend"]);
+  if (backend === "flare") return "hyperflare";
+  return isValidEngineBackend(backend) ? backend : "unknown";
 }
 
 const VLLM_FAMILY_KEY = "vllm-family";
@@ -1678,7 +1678,11 @@ export class TokenStore {
             rawBackend === "flare" || keyHadLegacyFlare
               ? `${item.nodeId}::${normalizedBackend}::${item.model}`
               : item.key;
-          if (rawBackend === "flare" || keyHadLegacyFlare) {
+          if (
+            rawBackend === "flare" ||
+            keyHadLegacyFlare ||
+            (rawBackend.length > 0 && rawBackend !== normalizedBackend)
+          ) {
             this.markDirty();
           }
 
@@ -2233,7 +2237,9 @@ export class TokenStore {
                 rawMBackend.length > 0
                   ? normalizeBackendId(rawMBackend)
                   : undefined;
-              if (rawMBackend === "flare") this.markDirty();
+              if (rawMBackend.length > 0 && rawMBackend !== mBackend) {
+                this.markDirty();
+              }
               const mPrompt = Math.max(0, Math.round(finiteNonNeg(m.promptTokens)));
               const mCached = Math.max(0, Math.round(finiteNonNeg(m.cachedTokens)));
               const mUncached =

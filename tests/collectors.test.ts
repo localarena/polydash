@@ -7686,14 +7686,16 @@ tensorfold:http_requests_active 2
   assert.deepEqual(unloadedWithActivity.activeModels, []);
 });
 
-test('LiteLLM proxy is excluded from auto-discovery and EngineBackend validation (Issue #17)', async (t) => {
+test('LiteLLM proxy is excluded from auto-discovery, explicit/dual-stack/Docker/HTTP paths, and EngineBackend validation (Issue #17)', async (t) => {
   const { isValidEngineBackend } = await import('../shared/comparisons.ts');
+  const { HttpInferenceCollector } = await import('../server/collectors/httpInferenceCollector.ts');
   assert.equal(isValidEngineBackend('litellm'), false);
 
   const probedUrls: string[] = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request) => {
-    probedUrls.push(String(input));
+    const url = String(input);
+    probedUrls.push(url);
     return new Response(
       JSON.stringify({
         object: 'list',
@@ -7707,7 +7709,7 @@ test('LiteLLM proxy is excluded from auto-discovery and EngineBackend validation
   });
 
   const probe = new EngineProbe();
-  const node: import('../shared/types.ts').NodeConfig = {
+  const baseNode: import('../shared/types.ts').NodeConfig = {
     id: 'gpu-1',
     name: 'GPU 1',
     platform: 'linux-gpu',
@@ -7717,18 +7719,162 @@ test('LiteLLM proxy is excluded from auto-discovery and EngineBackend validation
     order: 0,
   };
 
-  // Both :4000 (generic python listener) and litellm process on a known port (:8000)
-  // must be skipped completely without probing or classifying as openai-compat.
-  const engines = await probe.probeNodeEngines(
-    node,
-    '192.0.2.21',
-    [
-      { port: 4000, bind: '0.0.0.0', process: 'python3', pid: 4001 },
-      { port: 8000, bind: '0.0.0.0', process: 'litellm', pid: 4002 },
-    ],
+  // 1. Default :4000 (generic python) and litellm process on :8000 -> skipped with 0 HTTP probes
+  assert.deepEqual(
+    await probe.probeNodeEngines(
+      baseNode,
+      '192.0.2.21',
+      [
+        { port: 4000, bind: '0.0.0.0', process: 'python3', pid: 4001 },
+        { port: 8000, bind: '0.0.0.0', process: 'litellm', pid: 4002 },
+      ],
+      [],
+      '192.0.2.21',
+    ),
     [],
-    '192.0.2.21',
   );
-  assert.deepEqual(engines, []);
+
+  // 2. litellm on :8000 even when explicitly listed in llmPorts -> port-level exclusion, 0 probes
+  assert.deepEqual(
+    await probe.probeNodeEngines(
+      { ...baseNode, llmPorts: [8000] },
+      '192.0.2.21',
+      [{ port: 8000, bind: '0.0.0.0', process: 'litellm', pid: 4002 }],
+      [],
+      '192.0.2.21',
+    ),
+    [],
+  );
+
+  // 3. Dual-stack listeners on :8000 where one row identifies litellm -> port-level exclusion, 0 probes
+  assert.deepEqual(
+    await probe.probeNodeEngines(
+      baseNode,
+      '192.0.2.21',
+      [
+        { port: 8000, bind: '0.0.0.0', process: null, pid: null },
+        { port: 8000, bind: '::', process: 'litellm', pid: 4003 },
+      ],
+      [],
+      '192.0.2.21',
+    ),
+    [],
+  );
+
+  // 4. Docker-published :8000 with uniquely matched LiteLLM container -> excluded before any HTTP probe
+  assert.deepEqual(
+    await probe.probeNodeEngines(
+      baseNode,
+      '192.0.2.21',
+      [{ port: 8000, bind: '0.0.0.0', process: 'docker-proxy', pid: 4004 }],
+      [
+        {
+          id: 'c-lite',
+          name: 'litellm-proxy',
+          image: 'ghcr.io/berriai/litellm:main-stable',
+          state: 'running',
+          status: 'Up 2 hours',
+          command: 'litellm --port 4000',
+          ports: '0.0.0.0:8000->4000/tcp',
+        },
+      ],
+      '192.0.2.21',
+    ),
+    [],
+  );
   assert.deepEqual(probedUrls, []);
+
+  // 5. P1: Explicit HTTP-only LiteLLM target on :4000 checks ONLY /health/readiness
+  //    and skips BEFORE /health or /v1/models (never triggers billable LiteLLM /health completions)
+  const litePaths: string[] = [];
+  const liteHttpCollector = new HttpInferenceCollector(
+    {
+      id: 'proxy-4000',
+      name: 'Proxy 4000',
+      platform: 'http-endpoint',
+      host: '192.0.2.40',
+      connection: 'http',
+      apiPort: 4000,
+      enabled: true,
+      order: 1,
+    },
+    new EngineProbe(),
+    {
+      httpGet: async (_h, _p, urlPath) => {
+        litePaths.push(urlPath);
+        if (urlPath === '/health/readiness') {
+          return {
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              status: 'connected',
+              db: 'Not connected',
+              cache: null,
+              litellm_version: '1.55.0',
+            }),
+          };
+        }
+        return {
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ object: 'list', data: [{ id: 'gpt-4o', object: 'model' }] }),
+        };
+      },
+    },
+  );
+  const liteSnap = await liteHttpCollector.poll();
+  assert.deepEqual(liteSnap.engines, []);
+  assert.deepEqual(litePaths, ['/health/readiness']);
+  liteHttpCollector.dispose();
+
+  // 6. Negative control: legitimate OpenAI-compatible inference server explicitly configured on :4000
+  //    (no LiteLLM readiness fingerprint) still discovers cleanly as openai-compat
+  const legitPaths: string[] = [];
+  const legitHttpCollector = new HttpInferenceCollector(
+    {
+      id: 'legit-4000',
+      name: 'Legit 4000',
+      platform: 'http-endpoint',
+      host: '192.0.2.41',
+      connection: 'http',
+      apiPort: 4000,
+      enabled: true,
+      order: 2,
+    },
+    new EngineProbe(),
+    {
+      httpGet: async (_h, _p, urlPath) => {
+        legitPaths.push(urlPath);
+        if (urlPath === '/health/readiness') {
+          return { status: 404, contentType: 'text/plain', body: 'not found' };
+        }
+        if (urlPath === '/health') {
+          return {
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ status: 'ok' }),
+          };
+        }
+        if (urlPath === '/v1/models') {
+          return {
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              object: 'list',
+              data: [{ id: 'local-inference-model', object: 'model' }],
+            }),
+          };
+        }
+        return null;
+      },
+    },
+  );
+  const legitSnap = await legitHttpCollector.poll();
+  assert.equal(legitSnap.status, 'online');
+  assert.equal(legitSnap.engines.length, 1);
+  assert.equal(legitSnap.engines[0].backend, 'openai-compat');
+  assert.equal(legitSnap.engines[0].model, 'local-inference-model');
+  assert.ok(legitPaths.includes('/health/readiness'));
+  assert.ok(legitPaths.includes('/v1/models'));
+  legitHttpCollector.dispose();
 });

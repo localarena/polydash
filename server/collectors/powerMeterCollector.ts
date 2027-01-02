@@ -62,6 +62,39 @@ function buildOrigin(meter: PowerMeterConfig): string {
     : `${scheme}://${urlHost}:${port}`;
 }
 
+const MAX_ERROR_CAUSE_NODES = 16;
+
+function extractErrorCauseCode(err: unknown): string | null {
+  if (!err || typeof err !== "object") return null;
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [(err as { cause?: unknown }).cause];
+  while (queue.length > 0 && seen.size < MAX_ERROR_CAUSE_NODES) {
+    const cur = queue.shift();
+    if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    const rec = cur as {
+      code?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    if (
+      typeof rec.code === "string" &&
+      /^[A-Z][A-Z0-9_]{1,39}$/.test(rec.code.trim())
+    ) {
+      return rec.code.trim();
+    }
+    if (Array.isArray(rec.errors)) {
+      for (const nested of rec.errors.slice(0, 4)) {
+        queue.push(nested);
+      }
+    }
+    if (rec.cause !== undefined) {
+      queue.push(rec.cause);
+    }
+  }
+  return null;
+}
+
 function sanitizeErrorMessage(err: unknown, secret?: string): string {
   let msg =
     err instanceof Error
@@ -69,6 +102,10 @@ function sanitizeErrorMessage(err: unknown, secret?: string): string {
       : typeof err === "string"
         ? err
         : String(err);
+  const causeCode = extractErrorCauseCode(err);
+  if (causeCode && !msg.toUpperCase().includes(causeCode)) {
+    msg = `${msg} (${causeCode})`;
+  }
   if (secret && secret.length > 0 && msg.includes(secret)) {
     msg = msg.split(secret).join("[REDACTED]");
   }

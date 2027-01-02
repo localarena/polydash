@@ -7685,3 +7685,50 @@ tensorfold:http_requests_active 2
   assert.deepEqual(unloadedWithActivity.currentlyActiveModels, []);
   assert.deepEqual(unloadedWithActivity.activeModels, []);
 });
+
+test('LiteLLM proxy is excluded from auto-discovery and EngineBackend validation (Issue #17)', async (t) => {
+  const { isValidEngineBackend } = await import('../shared/comparisons.ts');
+  assert.equal(isValidEngineBackend('litellm'), false);
+
+  const probedUrls: string[] = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    probedUrls.push(String(input));
+    return new Response(
+      JSON.stringify({
+        object: 'list',
+        data: [{ id: 'proxied-model', object: 'model' }],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const probe = new EngineProbe();
+  const node: import('../shared/types.ts').NodeConfig = {
+    id: 'gpu-1',
+    name: 'GPU 1',
+    platform: 'linux-gpu',
+    host: '192.0.2.21',
+    connection: 'local',
+    enabled: true,
+    order: 0,
+  };
+
+  // Both :4000 (generic python listener) and litellm process on a known port (:8000)
+  // must be skipped completely without probing or classifying as openai-compat.
+  const engines = await probe.probeNodeEngines(
+    node,
+    '192.0.2.21',
+    [
+      { port: 4000, bind: '0.0.0.0', process: 'python3', pid: 4001 },
+      { port: 8000, bind: '0.0.0.0', process: 'litellm', pid: 4002 },
+    ],
+    [],
+    '192.0.2.21',
+  );
+  assert.deepEqual(engines, []);
+  assert.deepEqual(probedUrls, []);
+});

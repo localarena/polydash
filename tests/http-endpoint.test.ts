@@ -1675,7 +1675,7 @@ test("P1 #1: HttpInferenceCollector dispose/updateConfig invalidates EngineProbe
   newCollector.dispose();
 });
 
-test("P1 #2: partial auth failures (TensorFold public /metrics + 401/403 /v1/models, LiteLLM fast path) degrade inference & block reachableOnly, while metrics-only 401 preserves inference availability", async () => {
+test("P1 #2: partial auth failures (TensorFold public /metrics + 401/403 /v1/models, openai-compat /health + 401/403 /v1/models) degrade inference & block reachableOnly, while metrics-only 401 preserves inference availability", async () => {
   // 1. Public TensorFold /metrics (200) + /v1/models (401 and 403)
   for (const code of [401, 403] as const) {
     const tfCollector = new HttpInferenceCollector(
@@ -1724,22 +1724,18 @@ test("P1 #2: partial auth failures (TensorFold public /metrics + 401/403 /v1/mod
     tfCollector.dispose();
   }
 
-  // 2. LiteLLM fast path (:4000): /health/readiness 200 + /v1/models 401/403
+  // 2. OpenAI-compatible server: /health 200 + /v1/models 401/403
   for (const code of [401, 403] as const) {
-    const liteCollector = new HttpInferenceCollector(
-      makeHttpNodeConfig({ id: `litellm-auth-${code}`, apiPort: 4000 }),
+    const oaiCollector = new HttpInferenceCollector(
+      makeHttpNodeConfig({ id: `oai-auth-${code}`, apiPort: 8080 }),
       new EngineProbe(),
       {
         httpGet: async (_h, _p, urlPath) => {
-          if (urlPath === "/health/readiness") {
+          if (urlPath === "/health") {
             return {
               status: 200,
               contentType: "application/json",
-              body: JSON.stringify({
-                status: "healthy",
-                litellm_version: "1.55.0",
-                db: "connected",
-              }),
+              body: JSON.stringify({ status: "ok" }),
             };
           }
           if (urlPath === "/v1/models") {
@@ -1753,17 +1749,16 @@ test("P1 #2: partial auth failures (TensorFold public /metrics + 401/403 /v1/mod
         },
       },
     );
-    const snap = await liteCollector.poll();
+    const snap = await oaiCollector.poll();
     assert.equal(snap.status, "degraded");
     assert.equal(snap.engines.length, 1);
-    assert.equal(snap.engines[0].backend, "litellm");
+    assert.equal(snap.engines[0].backend, "openai-compat");
     assert.equal(snap.engines[0].status, "degraded");
     assert.equal(snap.engines[0].directHttpReachable, false);
     assert.equal(snap.engines[0].extra?.authRequired, true);
     assert.equal(snap.engines[0].extra?.authStatusCode, code);
     assert.equal(snap.engines[0].extra?.authScope, "inference");
-    assert.equal(snap.engines[0].extra?.authProtected, true);
-    liteCollector.dispose();
+    oaiCollector.dispose();
   }
 
   // 3. Protected optional telemetry only: /v1/models 200 + /metrics 401 ->

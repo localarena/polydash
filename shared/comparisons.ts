@@ -90,7 +90,6 @@ const VALID_ENGINE_BACKENDS = new Set<EngineBackend>([
   "sushi",
   "anemll-forge",
   "localcode",
-  "litellm",
   "comfyui",
   "lucebox",
   "openai-compat",
@@ -101,7 +100,6 @@ const EMA_BACKENDS = new Set<EngineBackend>(["lucebox"]);
 const NEVER_RATE_BACKENDS = new Set<EngineBackend>([
   "ollama",
   "comfyui",
-  "litellm",
   "localcode",
 ]);
 

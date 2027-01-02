@@ -165,7 +165,6 @@ const ENGINE_BACKEND_LABELS: Record<Exclude<EngineBackend, "unknown">, string> =
   sushi: "Sushi",
   "anemll-forge": "ANEMLL-Forge",
   localcode: "LocalCode",
-  litellm: "LiteLLM",
   comfyui: "ComfyUI",
   lucebox: "LuceBox",
   "openai-compat": "OpenAI-compatible",

@@ -1,4 +1,9 @@
-export type PlatformType = "dgx-spark" | "apple-silicon" | "linux-gpu" | "lucebox";
+export type PlatformType =
+  | "dgx-spark"
+  | "apple-silicon"
+  | "linux-gpu"
+  | "lucebox"
+  | "http-endpoint";
 
 /** Canonical minimum node staleness window shared across server and UI. */
 export const NODE_STALE_MS = 20_000;
@@ -489,6 +494,7 @@ export type NodeCollectorSource =
   | "nvidia-smi"
   | "amdgpu-sysfs"
   | "lucebox-http"
+  | "http-inference"
   | "unknown";
 
 export interface NodeSnapshot {

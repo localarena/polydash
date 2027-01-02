@@ -130,6 +130,7 @@ export const COLLECTOR_SOURCE_LABELS: Record<NodeCollectorSource, string> = {
   "nvidia-smi": "nvidia-smi",
   "amdgpu-sysfs": "AMD amdgpu sysfs",
   "lucebox-http": "LuceBox HTTP API",
+  "http-inference": "HTTP inference API",
   unknown: "Unknown",
 };
 
@@ -139,6 +140,7 @@ const VALID_COLLECTOR_SOURCES = new Set<NodeCollectorSource>([
   "nvidia-smi",
   "amdgpu-sysfs",
   "lucebox-http",
+  "http-inference",
   "unknown",
 ]);
 
@@ -732,14 +734,16 @@ export function diagnoseNodeCollector(
       ? diagnoseNodePerformance(node, nowMs, pollIntervalMs, options)
       : null;
 
-  // Unexplained missing GPU telemetry on an online host (not explained by explicit `unavailable` `gpu`
-  // or `lucebox-http` appliance mode). Unrelated capability limits must NOT mask missing GPU telemetry.
+  // Unexplained missing GPU telemetry on an online host (not explained by explicit `unavailable` `gpu`,
+  // `lucebox-http` appliance mode, or `http-inference` HTTP-only endpoints).
+  // Unrelated capability limits must NOT mask missing GPU telemetry.
   const hasUnexplainedMissingGpu =
     !initializing &&
     !isOffline &&
     node.status === "online" &&
     node.gpu === null &&
     source !== "lucebox-http" &&
+    source !== "http-inference" &&
     !hasExplicitUnavailableGpu;
 
   // Ambiguous / unknown cause: degraded/sleeping without specific evidence,

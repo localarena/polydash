@@ -37,6 +37,10 @@ import type { NodeCollector } from "../collectors/collectorInterface.ts";
 import { DgxCollector } from "../collectors/dgxCollector.ts";
 import { EngineProbe } from "../collectors/engineProbe.ts";
 import {
+  DEFAULT_HTTP_ENDPOINT_API_PORT,
+  HttpInferenceCollector,
+} from "../collectors/httpInferenceCollector.ts";
+import {
   DEFAULT_LUCEBOX_API_PORT,
   DEFAULT_LUCEBOX_WEBUI_PORT,
   LuceboxCollector,
@@ -238,16 +242,29 @@ function nodeMatchesPeerIp(node: NodeSnapshot, peerIp: string): boolean {
   return false;
 }
 
-function collectorIdentityChanged(prev: NodeConfig, next: NodeConfig): boolean {
+function defaultNodeApiPort(platform: NodeConfig["platform"]): number {
+  return platform === "http-endpoint"
+    ? DEFAULT_HTTP_ENDPOINT_API_PORT
+    : DEFAULT_LUCEBOX_API_PORT;
+}
+
+function defaultNodeWebUiPort(platform: NodeConfig["platform"]): number | null {
+  return platform === "http-endpoint" ? null : DEFAULT_LUCEBOX_WEBUI_PORT;
+}
+
+export function collectorIdentityChanged(
+  prev: NodeConfig,
+  next: NodeConfig,
+): boolean {
   return (
     prev.platform !== next.platform ||
     prev.host !== next.host ||
     (prev.sshUser ?? "") !== (next.sshUser ?? "") ||
     (prev.sshPort ?? 22) !== (next.sshPort ?? 22) ||
-    (prev.apiPort ?? DEFAULT_LUCEBOX_API_PORT) !==
-      (next.apiPort ?? DEFAULT_LUCEBOX_API_PORT) ||
-    (prev.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT) !==
-      (next.webUiPort ?? DEFAULT_LUCEBOX_WEBUI_PORT) ||
+    (prev.apiPort ?? defaultNodeApiPort(prev.platform)) !==
+      (next.apiPort ?? defaultNodeApiPort(next.platform)) ||
+    (prev.webUiPort ?? defaultNodeWebUiPort(prev.platform)) !==
+      (next.webUiPort ?? defaultNodeWebUiPort(next.platform)) ||
     (prev.apiKey ?? "") !== (next.apiKey ?? "") ||
     prev.connection !== next.connection ||
     Boolean(prev.isLocal) !== Boolean(next.isLocal)
@@ -515,15 +532,22 @@ export class ClusterManager {
   }
 
   private createCollector(node: NodeConfig): NodeCollector {
+    if (node.platform === "http-endpoint" && node.connection === "http") {
+      return new HttpInferenceCollector(node, this.engineProbe);
+    }
     if (node.platform === "lucebox" && node.connection === "http") {
       return new LuceboxCollector(node);
     }
     if (node.platform === "lucebox" && node.connection === "ssh") {
       return new DgxCollector(node, this.engineProbe);
     }
-    if (node.platform === "lucebox" || node.connection === "http") {
+    if (
+      node.platform === "lucebox" ||
+      node.platform === "http-endpoint" ||
+      node.connection === "http"
+    ) {
       throw new ConfigValidationError(
-        `Invalid platform/connection pair for node '${node.id}': platform '${node.platform}' cannot use connection '${node.connection}' (lucebox supports http or ssh, and http requires lucebox)`,
+        `Invalid platform/connection pair for node '${node.id}': platform '${node.platform}' cannot use connection '${node.connection}' (lucebox supports http or ssh, http-endpoint supports http only, and http requires lucebox or http-endpoint)`,
       );
     }
     if (node.platform === "apple-silicon") {
@@ -651,18 +675,17 @@ export class ClusterManager {
       }
     }
 
-    let unlockedOnSync = false;
     if (this.bootstrapped) {
       const newlyUnlocked = this.achievementStore.observeConfiguredNodeCount(
         allConfigNodes.length,
       );
       if (newlyUnlocked.length > 0) {
         this.emitAchievementUnlockActivity(newlyUnlocked);
-        unlockedOnSync = true;
       }
     }
     this.syncPowerMeters();
-    if (unlockedOnSync && this.lastSnapshot !== null) {
+    // Reads show the saved config at once; clients and fleet history keep the broadcast cadence
+    if (this.lastSnapshot !== null) {
       this.safePublishSnapshot(false);
     }
   }
@@ -705,7 +728,6 @@ export class ClusterManager {
     const allMeterIds = new Set(allMeters.map((m) => m.id));
     const desiredMeters = allMeters.filter((m) => m.enabled);
     const desiredIds = new Set(desiredMeters.map((m) => m.id));
-    let metersChanged = false;
 
     // Handle completely deleted meters (including meters that were disabled before deletion)
     for (const prevId of Array.from(this.lastKnownMeterConfigs.keys())) {
@@ -726,7 +748,6 @@ export class ClusterManager {
 
     for (const [id, entry] of Array.from(this.meterSchedulers.entries())) {
       if (!desiredIds.has(id)) {
-        metersChanged = true;
         this.meterSchedulers.delete(id);
         this.powerMeterHealth.clearMeter(id);
         this.energyStore.resetMeterBaseline(id);
@@ -749,7 +770,6 @@ export class ClusterManager {
       const existing = this.meterSchedulers.get(meter.id);
       if (existing) {
         if (meterTargetChanged(existing.config, meter)) {
-          metersChanged = true;
           if (existing.timer) {
             clearTimeout(existing.timer);
             existing.timer = null;
@@ -765,7 +785,6 @@ export class ClusterManager {
             void this.runMeterLoop(recreated);
           }
         } else if (JSON.stringify(existing.config) !== JSON.stringify(meter)) {
-          metersChanged = true;
           existing.config = structuredClone(meter);
           const { publicName, safeName } = computeMeterDisplayNames(meter);
           const { safeName: _prevSafeName, ...restSnap } = existing.lastSnapshot;
@@ -777,7 +796,6 @@ export class ClusterManager {
           };
         }
       } else {
-        metersChanged = true;
         const created = this.registerMeterScheduler(meter);
         if (this.running) {
           void this.runMeterLoop(created);
@@ -789,10 +807,6 @@ export class ClusterManager {
       allMeters,
       this.configStore.getNodes(),
     );
-
-    if (metersChanged && this.lastSnapshot !== null) {
-      this.safePublishSnapshot(false);
-    }
   }
 
   private registerMeterScheduler(meter: PowerMeterConfig): MeterSchedulerEntry {

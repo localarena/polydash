@@ -135,7 +135,8 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
   const isApple = node.platform === 'apple-silicon';
   const isLucebox = node.platform === 'lucebox';
   const isSleepTolerant = node.sleepTolerant === true;
-  const isHttpAppliance = isLucebox && !isNum(node.gpu?.utilPct);
+  const isHttpEndpoint = node.platform === 'http-endpoint';
+  const isHttpAppliance = (isLucebox || isHttpEndpoint) && !isNum(node.gpu?.utilPct);
   const discreteVram = getDiscreteVramSummary(node);
   const webUiHref = safeWebUiUrl(node.webUiUrl);
   const webUiPortLabel = webUiHref ? webUiPortSuffix(webUiHref) : '';
@@ -209,10 +210,13 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
   const sidecars = node.engines.filter((e) => e.role === 'sidecar');
   const primaryLuceboxEngine = isLucebox
     ? (mainEngines.find((e) => e.backend === 'lucebox') ?? mainEngines[0] ?? null)
-    : null;
-  const luceboxAuthCode = isLucebox ? getLuceboxAuthCode(primaryLuceboxEngine) : null;
+    : isHttpEndpoint
+      ? (mainEngines[0] ?? null)
+      : null;
+  const luceboxAuthCode =
+    isLucebox || isHttpEndpoint ? getLuceboxAuthCode(primaryLuceboxEngine) : null;
   const luceboxAuthDegraded = Boolean(
-    isLucebox && node.status === 'degraded' && luceboxAuthCode !== null,
+    (isLucebox || isHttpEndpoint) && node.status === 'degraded' && luceboxAuthCode !== null,
   );
   const luceboxHttpStatus = isLucebox ? getExtraNum(primaryLuceboxEngine, 'httpStatus') : null;
   const luceboxEmaDecodeTps = isLucebox ? getExtraNum(primaryLuceboxEngine, 'emaDecodeTps') : null;
@@ -565,15 +569,17 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
             }}
             title={
               luceboxAuthDegraded && luceboxAuthCode !== null
-                ? `Inference API returned ${luceboxAuthCode} ${luceboxAuthCode === 403 ? 'Forbidden' : 'Unauthorized'} — configure a valid API key for this LuceBox node.`
-                : isLucebox && node.error
+                ? isLucebox
+                  ? `Inference API returned ${luceboxAuthCode} ${luceboxAuthCode === 403 ? 'Forbidden' : 'Unauthorized'} — configure a valid API key for this LuceBox node.`
+                  : `Inference endpoint returned ${luceboxAuthCode} ${luceboxAuthCode === 403 ? 'Forbidden' : 'Unauthorized'} — configure a valid API key for this HTTP endpoint node.`
+                : (isLucebox || isHttpEndpoint) && node.error
                   ? node.error
                   : undefined
             }
           >
             {luceboxAuthDegraded && luceboxAuthCode !== null
-              ? `API key ${luceboxAuthCode === 403 ? 'forbidden' : 'required or invalid'} — :${primaryLuceboxEngine?.port ?? 8081} returned ${luceboxAuthCode}`
-              : isLucebox
+              ? `API key ${luceboxAuthCode === 403 ? 'forbidden' : 'required or invalid'} — :${primaryLuceboxEngine?.port ?? (isHttpEndpoint ? 8080 : 8081)} returned ${luceboxAuthCode}`
+              : isLucebox || isHttpEndpoint
                 ? fmtConciseError(node.error, 72) ||
                   (luceboxHttpStatus !== null
                     ? `Inference API returned HTTP ${luceboxHttpStatus}`
@@ -624,7 +630,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                   className="truncate text-[10px] font-semibold uppercase tracking-wider"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  HTTP Appliance
+                  {isHttpEndpoint ? 'HTTP Endpoint' : 'HTTP Appliance'}
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-1">
@@ -687,7 +693,11 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                     color: 'var(--accent)',
                     border: '1px solid var(--accent-border)',
                   }}
-                  title={`Open LuceBox Management UI (${webUiHref})`}
+                  title={
+                    isLucebox
+                      ? `Open LuceBox Management UI (${webUiHref})`
+                      : `Open Web UI (${webUiHref})`
+                  }
                 >
                   <span>Manage{webUiPortLabel ? ` ${webUiPortLabel}` : ''}</span>
                   <ExternalLink className="h-2.5 w-2.5" />
@@ -1309,7 +1319,11 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                     onClick={(e) => e.stopPropagation()}
                     className="mono-num inline-flex items-center gap-1 truncate font-medium hover:underline"
                     style={{ color: 'var(--text-secondary)' }}
-                    title={`Open LuceBox Manage UI (${webUiHref})`}
+                    title={
+                      isLucebox
+                        ? `Open LuceBox Manage UI (${webUiHref})`
+                        : `Open Web UI (${webUiHref})`
+                    }
                   >
                     <span>Manage {webUiPortLabel || 'UI'}</span>
                     <ExternalLink className="h-2.5 w-2.5 shrink-0" />

@@ -58,16 +58,21 @@ export function PlatformBadge({
   const label = chipLabel || platformShortLabel(platform, gpuModel);
   const isApple = platform === 'apple-silicon';
   const isLucebox = platform === 'lucebox';
+  const isHttpEndpoint = platform === 'http-endpoint';
   const color = isLucebox
     ? 'var(--accent)'
-    : isApple
-      ? 'var(--status-violet)'
-      : 'var(--text-secondary)';
+    : isHttpEndpoint
+      ? 'var(--status-cyan)'
+      : isApple
+        ? 'var(--status-violet)'
+        : 'var(--text-secondary)';
   const bg = isLucebox
     ? 'var(--accent-soft)'
-    : isApple
-      ? 'var(--status-violet-soft)'
-      : 'var(--bg-elevated)';
+    : isHttpEndpoint
+      ? 'var(--status-cyan-soft)'
+      : isApple
+        ? 'var(--status-violet-soft)'
+        : 'var(--bg-elevated)';
   const border = isLucebox ? '1px solid var(--accent-border)' : '1px solid var(--border-subtle)';
 
   return (

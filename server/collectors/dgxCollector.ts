@@ -42,39 +42,143 @@ import {
   type SshExecResult,
 } from "./ssh.ts";
 
-const FAST_POLL_SCRIPT = `
+/**
+ * Fork-free sysfs/procfs reads for the poll scripts. Starting `cat`, `tr` and
+ * `basename` for every sensor costs the watched machine far more than the read
+ * itself, so values go through the shell's own `read`. Plain POSIX sh only
+ * (dash, bash, busybox sh, zsh in sh mode). Each helper leaves its result in $v:
+ *
+ *   slurp F      contents of F ("" when unreadable)
+ *   val F        $(cat F): trailing newlines dropped
+ *   bare F       contents of F without spaces, tabs, CRs and newlines
+ *   flat         $v with every "|", newline and CR turned into a space
+ *   cmdlines P.. prints one line per pid: its argv, space separated, max 1024
+ */
+const SH_READ_HELPERS = `
+nl="
+"
+slurp() {
+  v=""
+  l=""
+  { while IFS= read -r l; do v="$v$l$nl"; done < "$1"; } 2>/dev/null
+  v="$v$l"
+}
+val() {
+  slurp "$1"
+  while :; do
+    case "$v" in
+      *"$nl") v="\${v%"$nl"}" ;;
+      *) break ;;
+    esac
+  done
+}
+bare() {
+  slurp "$1"
+  while :; do
+    case "$v" in
+      *[" \t\r$nl"]*) v="\${v%%[" \t\r$nl"]*}\${v#*[" \t\r$nl"]}" ;;
+      *) break ;;
+    esac
+  done
+}
+flat() {
+  while :; do
+    case "$v" in
+      *["|\r$nl"]*) v="\${v%%["|\r$nl"]*} \${v#*["|\r$nl"]}" ;;
+      *) break ;;
+    esac
+  done
+}
+cmdlines() {
+  for p in "$@"; do
+    tr "\\000\\n\\r" "   " < "/proc/$p/cmdline"
+    echo
+  done 2>/dev/null | cut -c1-1024
+}
+`;
+
+const FAST_POLL_SCRIPT = `${SH_READ_HELPERS}
 echo "===GPU==="
 nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.draw.average,power.limit,clocks.current.sm,clocks.max.sm,clocks.current.graphics,pstate,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,clocks_event_reasons.active,memory.total,memory.used,memory.free --format=csv,noheader,nounits 2>/dev/null || true
 echo "===GPU_APPS==="
 gpu_apps=$(nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory,gpu_uuid --format=csv,noheader,nounits 2>/dev/null || true)
 printf "%s\\n" "$gpu_apps"
 echo "===GPU_PROC_ARGS==="
-for p in $(printf "%s\\n" "$gpu_apps" | cut -d, -f1 | tr -d " " | grep -E "^[0-9]+$" | sort -u); do
-  [ -r "/proc/$p/cmdline" ] || continue
-  et=$(ps -o etimes= -p "$p" 2>/dev/null | tr -d " ")
-  cmd=$(tr "\\000" " " < "/proc/$p/cmdline" 2>/dev/null | tr "\\n\\r" "  " | cut -c1-1024)
-  echo "PROC|$p|$et|$cmd"
+pids=""
+rest="$gpu_apps$nl"
+while [ -n "$rest" ]; do
+  p="\${rest%%"$nl"*}"
+  rest="\${rest#*"$nl"}"
+  p="\${p%%,*}"
+  while :; do
+    case "$p" in
+      *" "*) p="\${p%% *}\${p#* }" ;;
+      *) break ;;
+    esac
+  done
+  case "$p" in
+    "" | *[!0-9]*) continue ;;
+  esac
+  case "$nl$pids" in
+    *"$nl$p$nl"*) ;;
+    *) pids="$pids$p$nl" ;;
+  esac
 done
+case "$pids" in
+  *"$nl"?*) pids=$(printf "%s" "$pids" | sort) ;;
+esac
+live=""
+list=""
+for p in $pids; do
+  [ -r "/proc/$p/cmdline" ] && live="$live $p" && list="$list,$p"
+done
+if [ -n "$live" ]; then
+  ages=","
+  k=""
+  for v in $(ps -o pid= -o etimes= -p "\${list#,}" 2>/dev/null); do
+    if [ -z "$k" ]; then k="$v"; else ages="$ages$k:$v,"; k=""; fi
+  done
+  cmds="$(cmdlines $live)$nl"
+  for p in $live; do
+    et=""
+    case "$ages" in
+      *",$p:"*) et="\${ages#*",$p:"}"; et="\${et%%,*}" ;;
+    esac
+    echo "PROC|$p|$et|\${cmds%%"$nl"*}"
+    cmds="\${cmds#*"$nl"}"
+  done
+fi
 echo "===AMD_GPU==="
 for card in /sys/class/drm/card[0-9]*; do
-  cname=$(basename "$card")
+  cname="\${card##*/}"
   case "$cname" in
     card[0-9]|card[0-9][0-9]) ;;
     *) continue ;;
   esac
   [ -r "$card/device/vendor" ] || continue
-  vendor=$(cat "$card/device/vendor" 2>/dev/null | tr -d " \\t\\r\\n" || true)
+  bare "$card/device/vendor"; vendor="$v"
   [ "$vendor" = "0x1002" ] || continue
-  devid=$(cat "$card/device/device" 2>/dev/null | tr -d " \\t\\r\\n" || true)
-  pname=$(cat "$card/device/product_name" 2>/dev/null | tr "|\\n\\r" "   " || true)
-  busy=$(cat "$card/device/gpu_busy_percent" 2>/dev/null | tr -d " \\t\\r\\n" || true)
-  vused=$(cat "$card/device/mem_info_vram_used" 2>/dev/null | tr -d " \\t\\r\\n" || true)
-  vtot=$(cat "$card/device/mem_info_vram_total" 2>/dev/null | tr -d " \\t\\r\\n" || true)
-  gused=$(cat "$card/device/mem_info_gtt_used" 2>/dev/null | tr -d " \\t\\r\\n" || true)
-  gtot=$(cat "$card/device/mem_info_gtt_total" 2>/dev/null | tr -d " \\t\\r\\n" || true)
-  sclk=$(grep "\\*" "$card/device/pp_dpm_sclk" 2>/dev/null | head -n 1 | tr "|\\n\\r" "   " || true)
-  sclk_max=$(tail -n 1 "$card/device/pp_dpm_sclk" 2>/dev/null | tr "|\\n\\r" "   " || true)
-  perf_level=$(cat "$card/device/power_dpm_force_performance_level" 2>/dev/null | tr -d " \\t\\r\\n" || true)
+  bare "$card/device/device"; devid="$v"
+  slurp "$card/device/product_name"; flat; pname="$v"
+  bare "$card/device/gpu_busy_percent"; busy="$v"
+  bare "$card/device/mem_info_vram_used"; vused="$v"
+  bare "$card/device/mem_info_vram_total"; vtot="$v"
+  bare "$card/device/mem_info_gtt_used"; gused="$v"
+  bare "$card/device/mem_info_gtt_total"; gtot="$v"
+  sclk=""
+  sclk_max=""
+  l=""
+  { while IFS= read -r l; do
+    sclk_max="$l$nl"
+    [ -n "$sclk" ] || case "$l" in *"*"*) sclk="$l$nl" ;; esac
+  done < "$card/device/pp_dpm_sclk"; } 2>/dev/null
+  if [ -n "$l" ]; then
+    sclk_max="$l"
+    [ -n "$sclk" ] || case "$l" in *"*"*) sclk="$l$nl" ;; esac
+  fi
+  v="$sclk"; flat; sclk="$v"
+  v="$sclk_max"; flat; sclk_max="$v"
+  bare "$card/device/power_dpm_force_performance_level"; perf_level="$v"
   t1=""
   t2=""
   pw=""
@@ -82,15 +186,15 @@ for card in /sys/class/drm/card[0-9]*; do
   fan=""
   for hm in "$card"/device/hwmon/hwmon*; do
     [ -d "$hm" ] || continue
-    [ -r "$hm/temp1_input" ] && t1=$(cat "$hm/temp1_input" 2>/dev/null | tr -d " \\t\\r\\n" || true)
-    [ -r "$hm/temp2_input" ] && t2=$(cat "$hm/temp2_input" 2>/dev/null | tr -d " \\t\\r\\n" || true)
+    [ -r "$hm/temp1_input" ] && { bare "$hm/temp1_input"; t1="$v"; }
+    [ -r "$hm/temp2_input" ] && { bare "$hm/temp2_input"; t2="$v"; }
     if [ -r "$hm/power1_average" ]; then
-      pw=$(cat "$hm/power1_average" 2>/dev/null | tr -d " \\t\\r\\n" || true)
+      bare "$hm/power1_average"; pw="$v"
     elif [ -r "$hm/power1_input" ]; then
-      pw=$(cat "$hm/power1_input" 2>/dev/null | tr -d " \\t\\r\\n" || true)
+      bare "$hm/power1_input"; pw="$v"
     fi
-    [ -r "$hm/power1_cap" ] && pcap=$(cat "$hm/power1_cap" 2>/dev/null | tr -d " \\t\\r\\n" || true)
-    [ -r "$hm/fan1_input" ] && fan=$(cat "$hm/fan1_input" 2>/dev/null | tr -d " \\t\\r\\n" || true)
+    [ -r "$hm/power1_cap" ] && { bare "$hm/power1_cap"; pcap="$v"; }
+    [ -r "$hm/fan1_input" ] && { bare "$hm/fan1_input"; fan="$v"; }
     break
   done
   echo "AMDGPU|$cname|$devid|$pname|$busy|$vused|$vtot|$gused|$gtot|$sclk|$t1|$t2|$pw|$fan|$sclk_max|$pcap|$perf_level"
@@ -98,11 +202,12 @@ done
 echo "===MEMINFO==="
 cat /proc/meminfo 2>/dev/null || true
 echo "===STAT==="
-head -n 1 /proc/stat 2>/dev/null || true
+l=""
+if { IFS= read -r l < /proc/stat; } 2>/dev/null; then printf "%s\\n" "$l"; else printf "%s" "$l"; fi
 echo "===LOAD==="
-cat /proc/loadavg 2>/dev/null || true
+slurp /proc/loadavg; printf "%s" "$v"
 echo "===UPTIME==="
-cat /proc/uptime 2>/dev/null || true
+slurp /proc/uptime; printf "%s" "$v"
 echo "===DISKSTATS==="
 cat /proc/diskstats 2>/dev/null || true
 echo "===DF==="
@@ -112,45 +217,49 @@ cat /proc/net/dev 2>/dev/null || true
 echo "===HWMON==="
 for d in /sys/class/hwmon/hwmon*; do
   [ -d "$d" ] || continue
-  name=$(cat "$d/name" 2>/dev/null || echo unknown)
-  idx=$(basename "$d")
-  echo "HWMON|$idx|$name"
+  val "$d/name"
+  [ -n "$v" ] || v=$(cat "$d/name" 2>/dev/null || echo unknown)
+  echo "HWMON|\${d##*/}|$v"
   for f in "$d"/temp*_input "$d"/fan*_input; do
     [ -r "$f" ] || continue
-    base=$(basename "$f")
-    prefix=\${base%_input}
-    lbl=$(cat "$d/\${prefix}_label" 2>/dev/null || echo "")
-    val=$(cat "$f" 2>/dev/null || echo "")
-    echo "SENSOR|$base|$lbl|$val"
+    val "\${f%_input}_label"; lbl="$v"
+    val "$f"
+    echo "SENSOR|\${f##*/}|$lbl|$v"
   done
 done
 echo "===RDMA==="
 for ib in /sys/class/infiniband/*; do
   [ -d "$ib" ] || continue
-  hca=$(basename "$ib")
+  hca="\${ib##*/}"
   p="$ib/ports/1"
   [ -d "$p" ] || continue
-  st=$(cat "$p/state" 2>/dev/null || true)
-  pst=$(cat "$p/phys_state" 2>/dev/null || true)
-  rt=$(cat "$p/rate" 2>/dev/null || true)
-  ll=$(cat "$p/link_layer" 2>/dev/null || true)
-  nd=$(ls "$ib/device/net" 2>/dev/null | head -n 1 || true)
+  val "$p/state"; st="$v"
+  val "$p/phys_state"; pst="$v"
+  val "$p/rate"; rt="$v"
+  val "$p/link_layer"; ll="$v"
+  set -- "$ib/device/net"/*
+  nd=""
+  if [ "$#" -gt 1 ]; then
+    nd=$(ls "$ib/device/net" 2>/dev/null | head -n 1 || true)
+  elif [ -e "$1" ] || [ -L "$1" ]; then
+    nd="\${1##*/}"
+  fi
   mtu=""
-  [ -n "$nd" ] && mtu=$(cat "/sys/class/net/$nd/mtu" 2>/dev/null || true)
-  rx_d=$(cat "$p/counters/port_rcv_data" 2>/dev/null || true)
-  tx_d=$(cat "$p/counters/port_xmit_data" 2>/dev/null || true)
-  e1=$(cat "$p/counters/port_rcv_errors" 2>/dev/null || true)
-  e2=$(cat "$p/counters/port_xmit_discards" 2>/dev/null || true)
-  e3=$(cat "$p/counters/symbol_error" 2>/dev/null || true)
-  e4=$(cat "$p/counters/link_downed" 2>/dev/null || true)
-  e5=$(cat "$p/hw_counters/packet_seq_err" 2>/dev/null || true)
-  e6=$(cat "$p/hw_counters/local_ack_timeout_err" 2>/dev/null || true)
-  e7=$(cat "$p/hw_counters/roce_adp_retrans" 2>/dev/null || true)
+  [ -n "$nd" ] && { val "/sys/class/net/$nd/mtu"; mtu="$v"; }
+  val "$p/counters/port_rcv_data"; rx_d="$v"
+  val "$p/counters/port_xmit_data"; tx_d="$v"
+  val "$p/counters/port_rcv_errors"; e1="$v"
+  val "$p/counters/port_xmit_discards"; e2="$v"
+  val "$p/counters/symbol_error"; e3="$v"
+  val "$p/counters/link_downed"; e4="$v"
+  val "$p/hw_counters/packet_seq_err"; e5="$v"
+  val "$p/hw_counters/local_ack_timeout_err"; e6="$v"
+  val "$p/hw_counters/roce_adp_retrans"; e7="$v"
   echo "RDMA|$hca|$nd|$st|$pst|$rt|$ll|$mtu|$rx_d|$tx_d|$e1|$e2|$e3|$e4|$e5|$e6|$e7"
 done
 `;
 
-const SLOW_POLL_SCRIPT = `
+const SLOW_POLL_SCRIPT = `${SH_READ_HELPERS}
 echo "===STATIC==="
 echo "HOSTNAME|$(hostname 2>/dev/null || true)"
 echo "KERNEL|$(uname -r 2>/dev/null || true)"
@@ -168,11 +277,12 @@ ip -o -4 addr show 2>/dev/null || true
 echo "===LINKS==="
 for d in /sys/class/net/*; do
   [ -d "$d" ] || continue
-  n=$(basename "$d")
-  st=$(cat "$d/operstate" 2>/dev/null || echo unknown)
-  sp=$(cat "$d/speed" 2>/dev/null || echo "")
-  mtu=$(cat "$d/mtu" 2>/dev/null || echo "")
-  echo "LINK|$n|$st|$sp|$mtu"
+  val "$d/operstate"
+  [ -n "$v" ] || v=$(cat "$d/operstate" 2>/dev/null || echo unknown)
+  st="$v"
+  val "$d/speed"; sp="$v"
+  val "$d/mtu"
+  echo "LINK|\${d##*/}|$st|$sp|$v"
 done
 echo "===DOCKER_STATUS==="
 docker_bin=""
@@ -224,11 +334,17 @@ echo "===PORTS==="
 ports_out=$(ss -tlnp 2>/dev/null || true)
 printf "%s\\n" "$ports_out"
 echo "===PORT_PROC_ARGS==="
+live=""
 for p in $(printf "%s\\n" "$ports_out" | grep -oE "pid=[0-9]+" | cut -d= -f2 | sort -u); do
-  [ -r "/proc/$p/cmdline" ] || continue
-  cmd=$(tr "\\000" " " < "/proc/$p/cmdline" 2>/dev/null | tr "\\n\\r" "  " | cut -c1-1024)
-  echo "PPROC|$p|$cmd"
+  [ -r "/proc/$p/cmdline" ] && live="$live $p"
 done
+if [ -n "$live" ]; then
+  cmds="$(cmdlines $live)$nl"
+  for p in $live; do
+    echo "PPROC|$p|\${cmds%%"$nl"*}"
+    cmds="\${cmds#*"$nl"}"
+  done
+fi
 `;
 
 function wrapForRemoteSh(script: string): string {

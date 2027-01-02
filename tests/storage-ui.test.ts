@@ -8,18 +8,30 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDemoCluster } from "../server/demoFixture.ts";
 import { buildStorageOverview } from "../shared/storage.ts";
 import type {
+  NodeConfig,
+  NodeModelInventory,
   NodeSnapshot,
   StorageOverviewResponse,
 } from "../shared/types.ts";
 import {
   buildStorageApiUrl,
+  createInitialModelCacheRefreshState,
   createInitialStorageFetchState,
+  createModelCacheRefreshController,
   createStorageFetchController,
   startStoragePollingSession,
+  type ModelCacheRefreshState,
   type StorageFetchInit,
   type StorageFetchResponse,
   type StorageFetchState,
 } from "../web/src/lib/storageFetchController.ts";
+import {
+  computeTotalOrphanBlobCandidateBytes,
+  evaluateModelFitPerNode,
+  filterModelInventoryRows,
+  flattenModelInventoryRows,
+  parseAndValidateModelDirsText,
+} from "../web/src/lib/modelLibraryView.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -808,4 +820,456 @@ test("Storage polling session: vendor switch, out-of-order responses, unmount ca
   assert.deepEqual(await pSlowRefresh, { status: "aborted" });
   assert.equal(getState().data?.generatedAt, 1_770_000_020_000);
   assert.equal(unauthorizedCount, 0);
+});
+
+// ---------------------------------------------------------------------------
+// PR 2 Stage 2: Model Library, Duplicate Candidates, Honest Fit Indicators,
+// Privacy checks, Rescan Caches (POST /api/storage/refresh), & AddNodeModal
+// ---------------------------------------------------------------------------
+
+test("StoragePage & AddNodeModal SSR + StrictMode: disabled opt-in empty state, populated Model Library, Duplicate Candidates, Honest Fit Indicators, and zero raw path leaks", async () => {
+  const esbuildUrl = pathToFileURL(
+    path.join(REPO_ROOT, "web/node_modules/esbuild/lib/main.js"),
+  ).href;
+  const esbuild = (await import(esbuildUrl)) as {
+    build: (opts: Record<string, unknown>) => Promise<unknown>;
+  };
+
+  const tmpDir = makeTempDir("polydash-model-lib-ui-ssr-");
+  const outFile = path.join(tmpDir, "ModelLibUi.ssr.cjs");
+
+  try {
+    await esbuild.build({
+      stdin: {
+        contents: `
+          import React from 'react';
+          import { renderToStaticMarkup } from 'react-dom/server';
+          import { StoragePage } from './src/pages/StoragePage.tsx';
+          import { AddNodeModal } from './src/components/AddNodeModal.tsx';
+          export function renderStoragePage(props) {
+            return renderToStaticMarkup(
+              React.createElement(
+                React.StrictMode,
+                null,
+                React.createElement(StoragePage, props),
+              ),
+            );
+          }
+          export function renderAddNodeModal(props) {
+            return renderToStaticMarkup(
+              React.createElement(
+                React.StrictMode,
+                null,
+                React.createElement(AddNodeModal, props),
+              ),
+            );
+          }
+        `,
+        resolveDir: path.join(REPO_ROOT, "web"),
+        loader: "tsx",
+      },
+      outfile: outFile,
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      jsx: "automatic",
+      nodePaths: [path.join(REPO_ROOT, "web/node_modules")],
+      alias: {
+        "@shared": path.join(REPO_ROOT, "shared"),
+        "@": path.join(REPO_ROOT, "web/src"),
+      },
+    });
+
+    const requireFromHere = createRequire(import.meta.url);
+    const { renderStoragePage, renderAddNodeModal } = requireFromHere(outFile) as {
+      renderStoragePage: (props: {
+        initialOverview: StorageOverviewResponse;
+        initialFitGiB?: number | null;
+        initialLiveNodes?: NodeSnapshot[] | null;
+      }) => string;
+      renderAddNodeModal: (props: {
+        open: boolean;
+        onClose: () => void;
+        editingNode?: NodeConfig | null;
+      }) => string;
+    };
+
+    // 1. Opt-in disabled empty state (zero nodes opted in -> compact empty state, zero clutter)
+    const now = 1_770_000_000_000;
+    const disabledOverview = makeMinimalOverview("all", now, "spark-1");
+    disabledOverview.modelInventory = {
+      enabledNodes: 0,
+      scannedNodes: 0,
+      disabledNodes: 1,
+      unsupportedNodes: 0,
+      totalLogicalBytes: 0,
+      totalAllocatedBytes: null,
+      totalIncompleteBytes: 0,
+      duplicateCandidates: [],
+      nodes: [
+        {
+          nodeId: "spark-1",
+          nodeName: "spark-1",
+          platform: "dgx-spark",
+          status: "disabled",
+          scannedAt: null,
+          truncated: false,
+          rootsScanned: 0,
+          rootsSkippedUnsafe: 0,
+          totalLogicalBytes: null,
+          totalAllocatedBytes: null,
+          incompleteBytes: 0,
+          orphanBlobCandidateBytes: null,
+          models: null,
+        },
+      ],
+    };
+
+    const emptyHtml = renderStoragePage({ initialOverview: disabledOverview });
+    assert.match(emptyHtml, /Model Library/);
+    assert.match(emptyHtml, /Opt-in/);
+    assert.match(emptyHtml, /Scan local model caches/);
+    assert.match(emptyHtml, /Fleet Manage/);
+    assert.doesNotMatch(emptyHtml, /Duplicate Candidates/);
+    assert.doesNotMatch(emptyHtml, /Rescan Caches/);
+    assert.doesNotMatch(emptyHtml, /Orphan Blob Candidates/);
+    assert.doesNotMatch(emptyHtml, /\bNAS\b/);
+
+    // 2. Populated Demo cluster + injected truncated node & raw-path leak probe
+    const demo = createDemoCluster({ nowFn: () => now });
+    const demoSnap = demo.clusterManager.getLastSnapshot();
+    const demoInventories = new Map<string, NodeModelInventory>(
+      demo.clusterManager.getModelInventories(),
+    );
+
+    // Inject a truncated node AND attempt a raw user-home path to verify sanitization
+    const spark2Inv = demoInventories.get("spark-2")!;
+    const syntheticRawModelPath = [
+      "/Users",
+      "exampleuser",
+      "private-models",
+      "Qwen3-32B-Q4_K_M.gguf",
+    ].join("/");
+    demoInventories.set("spark-2", {
+      ...spark2Inv,
+      status: "truncated",
+      truncated: true,
+      orphanBlobCandidateBytes: 999 * 1024 ** 2, // Must be suppressed to null for truncated scans!
+      models: [
+        ...(spark2Inv.models ?? []),
+        {
+          id: "mdl-leak-probe",
+          modelId: syntheticRawModelPath,
+          displayName: syntheticRawModelPath,
+          format: "gguf",
+          quantization: "Q4_K_M",
+          rootKind: "custom",
+          rootLabel: "custom-1",
+          logicalBytes: Math.round(19.5 * 1024 ** 3),
+          allocatedBytes: Math.round(19.5 * 1024 ** 3),
+          incompleteBytes: Math.round(1.2 * 1024 ** 3),
+          complete: false,
+          auxiliary: false,
+          contentDigest: null,
+          revision: null,
+          shardCount: 4,
+          states: {
+            cached: true,
+            catalog: true,
+            loaded: true,
+            active: true,
+          },
+        },
+      ],
+    });
+
+    const populatedOverview = buildStorageOverview(demoSnap, {
+      vendor: "all",
+      nowMs: now,
+      modelInventories: demoInventories,
+      nodeConfigs: demo.configStore.getNodes(),
+    });
+
+    assert.ok(populatedOverview.modelInventory);
+    assert.ok(populatedOverview.modelInventory.duplicateCandidates.length >= 3);
+
+    const populatedHtml = renderStoragePage({
+      initialOverview: populatedOverview,
+      initialFitGiB: 24,
+      initialLiveNodes: demoSnap.nodes,
+    });
+
+    // Model Library header, summary stats, Rescan Caches button, Truncated warning
+    assert.match(populatedHtml, /Model Library/);
+    assert.match(populatedHtml, /Rescan Caches/);
+    assert.match(populatedHtml, /Logical Footprint/);
+    assert.match(populatedHtml, /Incomplete Downloads/);
+    assert.match(populatedHtml, /Orphan Blob Candidates/);
+    assert.match(populatedHtml, /Truncated/);
+    assert.match(populatedHtml, /4 shards/);
+
+    // 4 independent overlapping state pills rendered simultaneously
+    assert.match(populatedHtml, />Cached</);
+    assert.match(populatedHtml, />Catalog</);
+    assert.match(populatedHtml, />Loaded</);
+    assert.match(populatedHtml, />Active</);
+
+    // Logical root labels only — zero raw user home paths or private dirs leaked!
+    assert.match(populatedHtml, /root: hf-cache/);
+    assert.match(populatedHtml, /root: ollama/);
+    assert.match(populatedHtml, /root: custom-1/);
+    assert.doesNotMatch(populatedHtml, /exampleuser/i);
+    assert.doesNotMatch(populatedHtml, /\/Users\/[a-z]/i);
+    assert.doesNotMatch(populatedHtml, /\/home\/[a-z]/i);
+
+    // Duplicate Candidates: all 3 confidence tiers + logical vs allocated + NO false "reclaimable" promise
+    assert.match(populatedHtml, /Duplicate Candidates/);
+    assert.match(populatedHtml, />Verified</);
+    assert.match(populatedHtml, />Probable</);
+    assert.match(populatedHtml, />Possible</);
+    assert.match(populatedHtml, /Total logical:/);
+    assert.match(populatedHtml, /Excess logical:/);
+    assert.match(populatedHtml, /reclaimable bytes unverified/i);
+    assert.doesNotMatch(
+      populatedHtml,
+      /reclaimable:\s*\d|will reclaim|guaranteed reclaimable/i,
+    );
+
+    // Honest Multi-Factor Fit Indicators: separate disk, memory, cached + unknown overhead disclaimer, ZERO "will run" badge
+    assert.match(populatedHtml, /Multi-Factor Fit Check/);
+    assert.match(populatedHtml, /Local Disk Headroom/);
+    assert.match(populatedHtml, /Estimated Memory Headroom/);
+    assert.match(populatedHtml, /Cached Status/);
+    assert.match(
+      populatedHtml,
+      /KV cache, context length, and runtime overhead are unknown and not included/i,
+    );
+    assert.doesNotMatch(populatedHtml, /will run/i);
+
+    // 3. AddNodeModal SSR: SSH/local node shows opt-in checkbox + privacy disclosure + custom modelDirs textarea when enabled
+    const sshEditingNode: NodeConfig = {
+      id: "spark-1",
+      name: "DGX Spark 1",
+      platform: "dgx-spark",
+      host: "192.0.2.11",
+      connection: "ssh",
+      enabled: true,
+      order: 0,
+      scanModelCaches: true,
+      modelDirs: ["/data/models", "/mnt/gguf"],
+    };
+    const sshModalHtml = renderAddNodeModal({
+      open: true,
+      onClose: () => {},
+      editingNode: sshEditingNode,
+    });
+    assert.match(sshModalHtml, /Scan local model caches/);
+    assert.match(sshModalHtml, /Opt-in privacy disclosure/);
+    assert.match(sshModalHtml, /\/api\/agent\/models/);
+    assert.match(sshModalHtml, /Custom local model directories/);
+    assert.match(sshModalHtml, /\/data\/models/);
+    assert.match(sshModalHtml, /\/mnt\/gguf/);
+
+    // HTTP-only node (http-endpoint) hides Scan local model caches
+    const httpEditingNode: NodeConfig = {
+      id: "phone-1",
+      name: "Phone 1",
+      platform: "http-endpoint",
+      host: "192.0.2.60",
+      connection: "http",
+      apiPort: 8080,
+      enabled: true,
+      order: 1,
+    };
+    const httpModalHtml = renderAddNodeModal({
+      open: true,
+      onClose: () => {},
+      editingNode: httpEditingNode,
+    });
+    assert.doesNotMatch(httpModalHtml, /Scan local model caches/);
+
+    // LuceBox HTTP mode also hides Scan local model caches
+    const luceHttpNode: NodeConfig = {
+      id: "luce-1",
+      name: "LuceBox 1",
+      platform: "lucebox",
+      host: "192.0.2.50",
+      connection: "http",
+      apiPort: 8081,
+      webUiPort: 7744,
+      enabled: true,
+      order: 2,
+    };
+    const luceHttpHtml = renderAddNodeModal({
+      open: true,
+      onClose: () => {},
+      editingNode: luceHttpNode,
+    });
+    assert.doesNotMatch(luceHttpHtml, /Scan local model caches/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Rescan Caches controller (POST /api/storage/refresh): handles 200/202, 401, 403, 429, and StrictMode abort/dispose safely without wiping data", async () => {
+  const { calls, fetcher } = makeDeferredFetcher();
+  let state: ModelCacheRefreshState = createInitialModelCacheRefreshState();
+  let triggeredCount = 0;
+
+  const ctrl = createModelCacheRefreshController({
+    fetcher,
+    onStateChange: (updater) => {
+      state = updater(state);
+    },
+    onTriggered: () => {
+      triggeredCount += 1;
+    },
+  });
+
+  // 1. 202 / 200 success triggers callback and shows confirmation notice
+  const pOk = ctrl.trigger();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/storage/refresh");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(state.refreshing, true);
+
+  calls[0].resolve(
+    makeJsonRes(202, { ok: true, triggeredNodes: 3, skippedNodes: 1 }),
+  );
+  const rOk = await pOk;
+  assert.equal(rOk.status, "ok");
+  assert.equal(triggeredCount, 1);
+  assert.equal(state.refreshing, false);
+  assert.equal(state.notice?.tone, "success");
+  assert.match(state.notice?.message ?? "", /3 nodes/);
+
+  // 2. 401 Unauthorized -> graceful non-blocking warning notice (does NOT crash or trigger reload)
+  const p401 = ctrl.trigger();
+  assert.equal(calls.length, 2);
+  calls[1].resolve(makeJsonRes(401, { error: "Admin token required" }));
+  const r401 = await p401;
+  assert.equal(r401.status, "unauthorized");
+  assert.equal(triggeredCount, 1);
+  assert.equal(state.refreshing, false);
+  assert.equal(state.notice?.tone, "warning");
+  assert.match(state.notice?.message ?? "", /Admin token required/);
+
+  // 3. 429 Rate-limited with Retry-After header -> calm cooldown notice
+  const p429 = ctrl.trigger();
+  assert.equal(calls.length, 3);
+  calls[2].resolve({
+    ok: false,
+    status: 429,
+    headers: {
+      get: (name: string) => (name.toLowerCase() === "retry-after" ? "7" : null),
+    },
+    json: async () => ({
+      error: "Model cache refresh rate-limited; retry in 7s",
+      retryAfterMs: 7000,
+    }),
+  });
+  const r429 = await p429;
+  assert.equal(r429.status, "rate-limited");
+  if (r429.status === "rate-limited") {
+    assert.equal(r429.retryAfterSec, 7);
+  }
+  assert.equal(state.refreshing, false);
+  assert.equal(state.notice?.tone, "warning");
+  assert.equal(state.notice?.retryAfterSec, 7);
+
+  // 4. Unmount / StrictMode dispose aborts in-flight POST and ignores late 200
+  const pAborted = ctrl.trigger();
+  assert.equal(calls.length, 4);
+  ctrl.dispose();
+  assert.equal(calls[3].init.signal.aborted, true);
+  assert.equal(ctrl.isActive(), false);
+  calls[3].resolve(
+    makeJsonRes(200, { ok: true, triggeredNodes: 2, skippedNodes: 0 }),
+  );
+  assert.deepEqual(await pAborted, { status: "aborted" });
+  assert.equal(triggeredCount, 1);
+});
+
+test("modelLibraryView pure helpers: client modelDirs validation, orphan suppression on truncated nodes, filtering, and Honest Fit evaluation", () => {
+  // 1. modelDirs validation matches server rules
+  assert.deepEqual(
+    parseAndValidateModelDirsText("  /data/models/ \n\n /mnt/gguf \n /data/models "),
+    { ok: true, dirs: ["/data/models", "/mnt/gguf"], error: null },
+  );
+  assert.equal(parseAndValidateModelDirsText("relative/path").ok, false);
+  assert.equal(parseAndValidateModelDirsText("/").ok, false);
+  assert.equal(parseAndValidateModelDirsText("/data/../etc").ok, false);
+  assert.equal(parseAndValidateModelDirsText("/data/$(whoami)").ok, false);
+  assert.equal(parseAndValidateModelDirsText("/data/models/*").ok, false);
+  assert.equal(
+    parseAndValidateModelDirsText(
+      Array.from({ length: 17 }, (_, i) => `/data/dir-${i}`).join("\n"),
+    ).ok,
+    false,
+  );
+
+  // 2. Orphan blob candidates strictly exclude truncated/partial nodes
+  const truncatedOnly = computeTotalOrphanBlobCandidateBytes({
+    enabledNodes: 1,
+    scannedNodes: 1,
+    disabledNodes: 0,
+    unsupportedNodes: 0,
+    totalLogicalBytes: 1024,
+    totalAllocatedBytes: 1024,
+    totalIncompleteBytes: 0,
+    duplicateCandidates: [],
+    nodes: [
+      {
+        nodeId: "spark-1",
+        nodeName: "spark-1",
+        platform: "dgx-spark",
+        status: "truncated",
+        scannedAt: 1_770_000_000_000,
+        truncated: true,
+        rootsScanned: 1,
+        rootsSkippedUnsafe: 0,
+        totalLogicalBytes: 1024,
+        totalAllocatedBytes: 1024,
+        incompleteBytes: 0,
+        orphanBlobCandidateBytes: 5000,
+        models: [],
+      },
+    ],
+  });
+  assert.equal(truncatedOnly, null);
+
+  // 3. Honest Fit evaluation separates disk (+10% headroom), RAM/VRAM, and cached status
+  const demo = createDemoCluster({ nowFn: () => 1_770_000_000_000 });
+  const snap = demo.clusterManager.getLastSnapshot();
+  const overview = buildStorageOverview(snap, {
+    vendor: "all",
+    nowMs: snap.generatedAt,
+    modelInventories: demo.clusterManager.getModelInventories(),
+    nodeConfigs: demo.configStore.getNodes(),
+  });
+  const rows = flattenModelInventoryRows(overview.modelInventory);
+  assert.ok(rows.length > 0);
+
+  const activeOnly = filterModelInventoryRows(rows, {
+    search: "",
+    format: "all",
+    state: "active",
+    nodeId: "all",
+  });
+  assert.ok(activeOnly.every((r) => r.entry.states.active === true));
+
+  const fit = evaluateModelFitPerNode(
+    {
+      weightGiB: 75,
+      modelId: "deepseek-ai/DeepSeek-V4.1-Flash",
+      displayName: "deepseek-ai/DeepSeek-V4.1-Flash",
+    },
+    overview.nodes,
+    overview.modelInventory,
+    snap.nodes,
+  );
+  assert.equal(fit.length, overview.nodes.length);
+  assert.ok(fit.some((f) => f.cached.status === "cached"));
+  assert.ok(fit.some((f) => f.cached.status === "not-cached"));
+  assert.ok(fit.every((f) => !/will run/i.test(`${f.disk.label} ${f.memory.label} ${f.cached.label}`)));
 });

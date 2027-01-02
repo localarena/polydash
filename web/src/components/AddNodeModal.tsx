@@ -20,6 +20,11 @@ import {
   type NodeSaveController,
   createNodeSaveController,
 } from '@/lib/nodeSaveSession';
+import {
+  formatModelDirsForTextarea,
+  MAX_MODEL_DIRS_PER_NODE,
+  parseAndValidateModelDirsText,
+} from '@/lib/modelLibraryView';
 import { useClusterData } from '@/lib/useClusterData';
 
 const DEFAULT_LUCEBOX_API_PORT = 8081;
@@ -94,18 +99,43 @@ export function AddNodeModal({
   const isEditing = Boolean(activeEditingNode);
   const isConfigLocked = Boolean(configLoadRequired && !activeEditingNode && editNodeId);
 
-  const [id, setId] = useState('');
-  const [name, setName] = useState('');
-  const [host, setHost] = useState('');
-  const [platform, setPlatform] = useState<PlatformType>('apple-silicon');
-  const [connection, setConnection] = useState<NodeConnectionMode>('ssh');
+  const initialEditing = open ? activeEditingNode : null;
+  const initialPlatform: PlatformType = initialEditing?.platform ?? 'apple-silicon';
+  const initialConnection: NodeConnectionMode = initialEditing
+    ? initialEditing.platform === 'lucebox'
+      ? initialEditing.connection === 'ssh'
+        ? 'ssh'
+        : 'http'
+      : initialEditing.platform === 'http-endpoint'
+        ? 'http'
+        : initialEditing.connection === 'http'
+          ? 'ssh'
+          : initialEditing.connection
+    : 'ssh';
+  const initialNodeIsHttp =
+    initialPlatform === 'http-endpoint' ||
+    (initialPlatform === 'lucebox' && initialConnection !== 'ssh');
+
+  const [id, setId] = useState(() => initialEditing?.id ?? '');
+  const [name, setName] = useState(() => initialEditing?.name ?? '');
+  const [host, setHost] = useState(() => initialEditing?.host ?? '');
+  const [platform, setPlatform] = useState<PlatformType>(initialPlatform);
+  const [connection, setConnection] = useState<NodeConnectionMode>(initialConnection);
   const [sshUser, setSshUser] = useState('');
   const [sshPort, setSshPort] = useState('');
   const [apiPort, setApiPort] = useState('');
   const [webUiPort, setWebUiPort] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [clearApiKey, setClearApiKey] = useState(false);
-  const [sleepTolerant, setSleepTolerant] = useState(false);
+  const [sleepTolerant, setSleepTolerant] = useState(() =>
+    Boolean(initialEditing?.sleepTolerant),
+  );
+  const [scanModelCaches, setScanModelCaches] = useState(() =>
+    initialNodeIsHttp ? false : Boolean(initialEditing?.scanModelCaches),
+  );
+  const [modelDirsText, setModelDirsText] = useState(() =>
+    initialNodeIsHttp ? '' : formatModelDirsForTextarea(initialEditing?.modelDirs),
+  );
   const [submitting, setSubmitting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -135,6 +165,20 @@ export function AddNodeModal({
   const isHttpMode = isLucebox && connection === 'http';
   const isCredentialedHttpMode = (isLucebox || isHttpEndpoint) && connection === 'http';
   const isLuceboxSsh = isLucebox && connection === 'ssh';
+  const effectiveConnectionPreview: NodeConnectionMode =
+    platform === 'lucebox'
+      ? connection === 'ssh'
+        ? 'ssh'
+        : 'http'
+      : platform === 'http-endpoint'
+        ? 'http'
+        : connection === 'http'
+          ? 'ssh'
+          : connection;
+  const supportsModelCacheScanning = effectiveConnectionPreview !== 'http';
+  const modelDirsValidation = scanModelCaches
+    ? parseAndValidateModelDirsText(modelDirsText)
+    : { ok: true, dirs: [], error: null };
 
   const origDefaultApiPort =
     activeEditingNode?.platform === 'http-endpoint'
@@ -214,6 +258,8 @@ export function AddNodeModal({
       invalidateUnlock(null);
       setApiKey('');
       setClearApiKey(false);
+      setScanModelCaches(false);
+      setModelDirsText('');
       setConfirmDelete(false);
       setDeleting(false);
       setError(null);
@@ -278,6 +324,16 @@ export function AddNodeModal({
       setApiKey('');
       setClearApiKey(false);
       setSleepTolerant(Boolean(activeEditingNode.sleepTolerant));
+      const nodeIsHttp =
+        activeEditingNode.platform === 'http-endpoint' ||
+        (activeEditingNode.platform === 'lucebox' &&
+          activeEditingNode.connection !== 'ssh');
+      setScanModelCaches(
+        nodeIsHttp ? false : Boolean(activeEditingNode.scanModelCaches),
+      );
+      setModelDirsText(
+        nodeIsHttp ? '' : formatModelDirsForTextarea(activeEditingNode.modelDirs),
+      );
     } else if (!configLoadRequired) {
       setId('');
       setName('');
@@ -291,6 +347,8 @@ export function AddNodeModal({
       setApiKey('');
       setClearApiKey(false);
       setSleepTolerant(false);
+      setScanModelCaches(false);
+      setModelDirsText('');
     }
 
     if (isReadOnlySession && authStatus?.adminEnabled) {
@@ -304,6 +362,8 @@ export function AddNodeModal({
     invalidateUnlock(null);
     setApiKey('');
     setClearApiKey(false);
+    setScanModelCaches(false);
+    setModelDirsText('');
     setConfirmDelete(false);
     setDeleting(false);
     setError(null);
@@ -340,6 +400,8 @@ export function AddNodeModal({
         );
         setApiKey('');
         setClearApiKey(false);
+        setScanModelCaches(false);
+        setModelDirsText('');
       } else {
         if (connection !== 'ssh' && connection !== 'http') {
           setConnection('http');
@@ -349,6 +411,8 @@ export function AddNodeModal({
       }
     } else if (next === 'http-endpoint') {
       setConnection('http');
+      setScanModelCaches(false);
+      setModelDirsText('');
       if (platform !== 'http-endpoint') {
         setApiPort(
           activeEditingNode?.platform === 'http-endpoint'
@@ -373,6 +437,20 @@ export function AddNodeModal({
       }
       setApiKey('');
       setClearApiKey(false);
+      if (platform === 'lucebox' || platform === 'http-endpoint') {
+        const restoreFromEditing =
+          activeEditingNode &&
+          activeEditingNode.platform !== 'http-endpoint' &&
+          activeEditingNode.connection !== 'http';
+        setScanModelCaches(
+          restoreFromEditing ? Boolean(activeEditingNode.scanModelCaches) : false,
+        );
+        setModelDirsText(
+          restoreFromEditing
+            ? formatModelDirsForTextarea(activeEditingNode.modelDirs)
+            : '',
+        );
+      }
     }
   };
 
@@ -383,11 +461,27 @@ export function AddNodeModal({
       if (normalized === 'ssh') {
         setApiKey('');
         setClearApiKey(false);
+        const restoreFromEditing =
+          activeEditingNode?.platform === 'lucebox' &&
+          activeEditingNode.connection === 'ssh';
+        setScanModelCaches(
+          restoreFromEditing ? Boolean(activeEditingNode.scanModelCaches) : false,
+        );
+        setModelDirsText(
+          restoreFromEditing
+            ? formatModelDirsForTextarea(activeEditingNode.modelDirs)
+            : '',
+        );
+      } else {
+        setScanModelCaches(false);
+        setModelDirsText('');
       }
       return;
     }
     if (platform === 'http-endpoint') {
       setConnection('http');
+      setScanModelCaches(false);
+      setModelDirsText('');
       return;
     }
     if (next === 'http') {
@@ -490,6 +584,16 @@ export function AddNodeModal({
       }
     }
 
+    let validatedModelDirs: string[] | undefined;
+    if (effectiveConnection !== 'http' && scanModelCaches) {
+      const parsedDirs = parseAndValidateModelDirsText(modelDirsText);
+      if (!parsedDirs.ok) {
+        setError(parsedDirs.error || 'Invalid custom model directories.');
+        return;
+      }
+      validatedModelDirs = parsedDirs.dirs;
+    }
+
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     // When already authenticated as admin via HttpOnly session cookie, rely on
     // cookie auth automatically unless a one-time Bearer token was explicitly entered.
@@ -506,6 +610,32 @@ export function AddNodeModal({
     };
     if (isEditing || sleepTolerant) {
       payload.sleepTolerant = sleepTolerant;
+    }
+    if (effectiveConnection !== 'http') {
+      if (isEditing || scanModelCaches) {
+        payload.scanModelCaches = scanModelCaches;
+      }
+      if (scanModelCaches) {
+        if (validatedModelDirs && validatedModelDirs.length > 0) {
+          payload.modelDirs = validatedModelDirs;
+        } else if (
+          isEditing &&
+          activeEditingNode?.modelDirs &&
+          activeEditingNode.modelDirs.length > 0
+        ) {
+          payload.modelDirs = null;
+        }
+      }
+    } else if (isEditing) {
+      if (activeEditingNode?.scanModelCaches) {
+        payload.scanModelCaches = false;
+      }
+      if (
+        activeEditingNode?.modelDirs &&
+        activeEditingNode.modelDirs.length > 0
+      ) {
+        payload.modelDirs = null;
+      }
     }
     if (!isEditing) {
       payload.id = cleanId;
@@ -595,6 +725,8 @@ export function AddNodeModal({
         setApiKey('');
         setClearApiKey(false);
         setSleepTolerant(false);
+        setScanModelCaches(false);
+        setModelDirsText('');
         setError(null);
         onSaved?.();
       },
@@ -1284,6 +1416,81 @@ export function AddNodeModal({
               </span>
             </span>
           </label>
+
+          {supportsModelCacheScanning && (
+            <div
+              className="space-y-2 rounded-lg border px-2.5 py-2 text-[11px]"
+              style={{
+                backgroundColor: 'var(--bg-inset)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={scanModelCaches}
+                  onChange={(e) => setScanModelCaches(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span className="space-y-0.5 leading-snug">
+                  <span className="block font-medium" style={{ color: 'var(--text-primary)' }}>
+                    Scan local model caches
+                  </span>
+                  <span className="block text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    Opt-in privacy disclosure: scans local cache directories (Hugging Face, Ollama,
+                    LM Studio, MLX, plus optional custom directories) and exposes sanitized model
+                    IDs on <code className="mono-num">/storage</code> and{' '}
+                    <code className="mono-num">/api/agent/models</code> (never raw paths or
+                    usernames).
+                  </span>
+                </span>
+              </label>
+
+              {scanModelCaches && (
+                <label className="block space-y-1 pt-0.5">
+                  <span
+                    className="block text-[10.5px] font-medium"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Custom local model directories (optional)
+                  </span>
+                  <textarea
+                    rows={3}
+                    value={modelDirsText}
+                    onChange={(e) => setModelDirsText(e.target.value)}
+                    placeholder={'/data/models\n/mnt/models/gguf'}
+                    aria-label="Custom local model directories"
+                    className="mono-num w-full rounded-lg border px-2.5 py-1.5 text-[11px] outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: modelDirsValidation.ok
+                        ? 'var(--border-subtle)'
+                        : 'var(--status-danger)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                  {modelDirsValidation.error ? (
+                    <span
+                      className="block text-[10px]"
+                      style={{ color: 'var(--status-danger)' }}
+                    >
+                      {modelDirsValidation.error}
+                    </span>
+                  ) : (
+                    <span
+                      className="block text-[10px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      One absolute path per line (max {MAX_MODEL_DIRS_PER_NODE}, starting with{' '}
+                      <code className="mono-num">/</code>, no <code className="mono-num">..</code>{' '}
+                      or shell metacharacters).
+                    </span>
+                  )}
+                </label>
+              )}
+            </div>
+          )}
 
           {needsAuth && !hasAdminSession && (
             <label className="block space-y-1">

@@ -1600,14 +1600,28 @@ function ActivitySplitRow({
   );
 }
 
-function StackedDailyUsageChart({
+export function StackedDailyUsageChart({
   rows,
   maxKwh,
+  initialHoveredIdx = null,
 }: {
   rows: readonly EnergyDailyViewRow[];
   maxKwh: number;
+  initialHoveredIdx?: number | null;
 }) {
-  const [activeIdx, setActiveIdx] = useState<number | null>(null);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(initialHoveredIdx);
+
+  const xLabelIndices = useMemo(() => {
+    const n = rows.length;
+    if (n === 0) return new Set<number>();
+    if (n <= 7) return new Set(Array.from({ length: n }, (_, i) => i));
+    const count = n <= 14 ? 5 : 6;
+    const set = new Set<number>([0, n - 1]);
+    for (let k = 1; k < count - 1; k++) {
+      set.add(Math.round((k * (n - 1)) / (count - 1)));
+    }
+    return set;
+  }, [rows.length]);
 
   if (rows.length === 0) {
     return (
@@ -1617,149 +1631,384 @@ function StackedDailyUsageChart({
     );
   }
 
-  const inspected =
-    activeIdx !== null && activeIdx < rows.length
-      ? rows[activeIdx]
-      : rows[rows.length - 1];
+  const hovered =
+    hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < rows.length
+      ? rows[hoveredIdx]
+      : null;
   const scaleMax = maxKwh > 0 ? maxKwh : 1;
   const barGapClass =
-    rows.length > 35 ? 'gap-[2px]' : rows.length > 14 ? 'gap-[3px]' : 'gap-1';
-  const minTrackWidthPx = rows.length > 35 ? rows.length * 7 : 0;
+    rows.length <= 7
+      ? 'gap-2.5'
+      : rows.length <= 30
+        ? 'gap-1'
+        : rows.length <= 45
+          ? 'gap-0.5'
+          : 'gap-px';
+  const dateSpanLabel =
+    rows.length === 1
+      ? `${rows[0].bucket.date} UTC`
+      : `${fmtShortUtcDate(rows[0].bucket.date)} – ${fmtShortUtcDate(
+          rows[rows.length - 1].bucket.date,
+        )} UTC`;
 
   return (
-    <div className="space-y-2">
-      <div className="overflow-x-auto">
+    <div
+      className="relative rounded-lg px-2.5 pt-2.5 pb-2"
+      style={{
+        backgroundColor: 'var(--bg-inset)',
+        border: '1px solid var(--border-subtle)',
+      }}
+      onMouseLeave={() => setHoveredIdx(null)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setHoveredIdx(null);
+        }
+      }}
+    >
+      {/* Compact Hover Readout Bar */}
+      <div
+        className="mono-num mb-2 flex min-h-[18px] flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[10.5px]"
+        style={{ color: 'var(--text-secondary)' }}
+      >
+        {hovered ? (
+          <>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                {hovered.bucket.date} UTC
+              </span>
+              {hovered.hasMeasuredData ? (
+                <>
+                  <span style={{ color: 'var(--text-primary)' }}>
+                    {fmtKwh(hovered.bucket.measuredTotalKwh)}
+                  </span>
+                  {hovered.bucket.sources.wallCounterKwh > 0 && (
+                    <span style={{ color: 'var(--status-success)' }}>
+                      {fmtKwh(hovered.bucket.sources.wallCounterKwh)} wall
+                    </span>
+                  )}
+                  {hovered.bucket.sources.wallIntegratedKwh > 0 && (
+                    <span style={{ color: 'var(--status-cyan)' }}>
+                      {fmtKwh(hovered.bucket.sources.wallIntegratedKwh)} int
+                    </span>
+                  )}
+                  {hovered.bucket.sources.componentUnmeteredKwh > 0 && (
+                    <span style={{ color: 'var(--status-violet)' }}>
+                      {fmtKwh(hovered.bucket.sources.componentUnmeteredKwh)} comp
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span style={{ color: 'var(--text-muted)' }}>
+                  Unobserved gap (no measured telemetry)
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {hovered.hasMeasuredData && (
+                <>
+                  <span className="font-semibold" style={{ color: 'var(--status-success)' }}>
+                    {fmtEnergyUsd(hovered.costUsd)}
+                  </span>
+                  <span style={{ color: 'var(--status-warning)' }}>
+                    Avg {fmtEnergyWatts(hovered.bucket.avgPowerW)}
+                  </span>
+                </>
+              )}
+              <span style={{ color: 'var(--text-muted)' }}>
+                Cov {fmtCoveragePct(hovered.bucket.coveragePct)}
+              </span>
+            </div>
+          </>
+        ) : (
+          <>
+            <span style={{ color: 'var(--text-muted)' }}>
+              Hover any day for source breakdown, cost &amp; power
+            </span>
+            <span style={{ color: 'var(--text-muted)' }}>{dateSpanLabel}</span>
+          </>
+        )}
+      </div>
+
+      {/* Chart Body: Y-Axis + Stacked Bars */}
+      <div className="flex items-stretch gap-2">
+        {/* Y-Axis */}
         <div
-          className={`flex h-36 items-end pt-2 ${barGapClass}`}
-          style={minTrackWidthPx > 0 ? { minWidth: `${minTrackWidthPx}px` } : undefined}
-          role="list"
-          aria-label="Daily energy bars"
+          className="mono-num flex h-[128px] w-14 shrink-0 flex-col justify-between text-right text-[9.5px] leading-none"
+          style={{ color: 'var(--text-muted)' }}
         >
-          {rows.map((row, idx) => {
-            const b = row.bucket;
-            const total = b.measuredTotalKwh;
-            const isUncovered = total === null;
-            const isSelected = activeIdx === idx;
-            const wcH = isUncovered
-              ? 0
-              : (b.sources.wallCounterKwh / scaleMax) * 100;
-            const wiH = isUncovered
-              ? 0
-              : (b.sources.wallIntegratedKwh / scaleMax) * 100;
-            const compH = isUncovered
-              ? 0
-              : (b.sources.componentUnmeteredKwh / scaleMax) * 100;
+          <span>{maxKwh > 0 ? fmtKwh(maxKwh) : '0.00 kWh'}</span>
+          <span>{maxKwh > 0 ? fmtKwh(maxKwh / 2) : ''}</span>
+          <span>0</span>
+        </div>
 
-            const ariaLabel = `${b.date} UTC: ${
-              isUncovered ? 'no measured observations' : fmtKwh(total)
-            }, coverage ${fmtCoveragePct(b.coveragePct)}, cost ${fmtEnergyUsd(row.costUsd)}`;
+        {/* Plot Area */}
+        <div className="relative min-w-0 flex-1">
+          {/* Subtle Horizontal Gridlines */}
+          <div className="pointer-events-none absolute inset-x-0 top-0 flex h-[128px] flex-col justify-between">
+            <div
+              className="w-full border-t border-dashed"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            />
+            <div
+              className="w-full border-t border-dashed"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            />
+            <div
+              className="w-full border-t"
+              style={{ borderColor: 'var(--border-default)' }}
+            />
+          </div>
 
-            return (
-              <button
-                key={b.date}
-                type="button"
-                tabIndex={0}
-                aria-label={ariaLabel}
-                onMouseEnter={() => setActiveIdx(idx)}
-                onFocus={() => setActiveIdx(idx)}
-                onClick={() => setActiveIdx(idx)}
-                className="group relative flex h-full min-w-[4px] flex-1 cursor-pointer flex-col items-center justify-end focus:outline-none"
-              >
-                <div
-                  className="flex h-[116px] w-full max-w-[26px] flex-col justify-end overflow-hidden rounded-t-sm transition-opacity"
+          {/* Stacked Vertical Bars */}
+          <div
+            className={`relative z-10 flex h-[128px] items-end ${barGapClass}`}
+            role="list"
+            aria-label="Daily energy bars"
+          >
+            {rows.map((row, idx) => {
+              const b = row.bucket;
+              const total = b.measuredTotalKwh;
+              const isUncovered = total === null;
+              const isHovered = hoveredIdx === idx;
+              const totalHeightPct =
+                !isUncovered && total > 0
+                  ? Math.max(2, (total / scaleMax) * 100)
+                  : 0;
+              const srcSum =
+                b.sources.wallCounterKwh +
+                b.sources.wallIntegratedKwh +
+                b.sources.componentUnmeteredKwh;
+              const wcPct = srcSum > 0 ? (b.sources.wallCounterKwh / srcSum) * 100 : 0;
+              const wiPct = srcSum > 0 ? (b.sources.wallIntegratedKwh / srcSum) * 100 : 0;
+              const compPct =
+                srcSum > 0 ? (b.sources.componentUnmeteredKwh / srcSum) * 100 : 0;
+
+              const ariaLabel = `${b.date} UTC: ${
+                isUncovered ? 'no measured observations' : fmtKwh(total)
+              }, coverage ${fmtCoveragePct(b.coveragePct)}, cost ${fmtEnergyUsd(row.costUsd)}`;
+
+              const nativeTooltip = isUncovered
+                ? [
+                    `${b.date} (UTC)`,
+                    'Unobserved gap (no measured telemetry)',
+                    `Coverage: ${fmtCoveragePct(b.coveragePct)}`,
+                  ].join('\n')
+                : [
+                    `${b.date} (UTC)`,
+                    `Measured Total: ${fmtKwh(total)}`,
+                    `Wall Counter: ${fmtKwh(b.sources.wallCounterKwh)}`,
+                    `Wall Integrated: ${fmtKwh(b.sources.wallIntegratedKwh)}`,
+                    `Component Sensors: ${fmtKwh(b.sources.componentUnmeteredKwh)}`,
+                    `Est. Electricity Cost: ${fmtEnergyUsd(row.costUsd)} @ ${fmtEnergyRate(row.ratePerKwh)}`,
+                    `Avg Power: ${fmtEnergyWatts(b.avgPowerW)}${
+                      b.coincidentPeakPowerW !== null
+                        ? ` · Peak: ${fmtEnergyWatts(b.coincidentPeakPowerW)}`
+                        : ''
+                    }`,
+                    `Coverage: ${fmtCoveragePct(b.coveragePct)}${
+                      b.gapCount > 0
+                        ? ` (${b.gapCount} ${b.gapCount === 1 ? 'gap' : 'gaps'})`
+                        : ''
+                    }`,
+                  ].join('\n');
+
+              return (
+                <button
+                  key={b.date}
+                  type="button"
+                  tabIndex={0}
+                  aria-label={ariaLabel}
+                  title={nativeTooltip}
+                  onMouseEnter={() => setHoveredIdx(idx)}
+                  onFocus={() => setHoveredIdx(idx)}
+                  onClick={() => setHoveredIdx(idx)}
+                  className="group relative flex h-full min-w-0 flex-1 cursor-pointer flex-col justify-end rounded-t-sm outline-none transition-colors"
                   style={{
-                    backgroundColor: isUncovered
-                      ? 'transparent'
-                      : 'var(--bg-track)',
-                    border: isUncovered
-                      ? '1px dashed var(--border-default)'
-                      : isSelected
-                        ? '1px solid var(--accent)'
-                        : '1px solid transparent',
+                    backgroundColor: isHovered ? 'var(--bg-hover)' : 'transparent',
                   }}
                 >
-                  {!isUncovered && total === 0 ? (
+                  {/* Stacked Bar Segments (bottom-to-top: Wall Counter -> Wall Integrated -> Component) */}
+                  {isUncovered ? (
                     <div
-                      className="h-[2px] w-full"
-                      style={{ backgroundColor: 'var(--status-success)' }}
+                      className="mx-auto h-full w-full max-w-[36px] rounded-t-[3px] transition-opacity duration-200"
+                      style={{
+                        border: isHovered
+                          ? '1px dashed var(--accent)'
+                          : '1px dashed var(--border-default)',
+                        opacity: hoveredIdx !== null && !isHovered ? 0.35 : 0.65,
+                      }}
                     />
-                  ) : !isUncovered ? (
-                    <>
-                      {compH > 0 && (
+                  ) : totalHeightPct > 0 ? (
+                    <div
+                      className="mx-auto flex w-full max-w-[36px] flex-col-reverse overflow-hidden rounded-t-[3px] transition-[height,opacity] duration-200"
+                      style={{
+                        height: `${totalHeightPct}%`,
+                        opacity: hoveredIdx !== null && !isHovered ? 0.55 : 1,
+                      }}
+                    >
+                      {wcPct > 0 && (
                         <div
+                          className="w-full shrink-0"
                           style={{
-                            height: `${compH}%`,
-                            backgroundColor: 'var(--status-violet)',
-                          }}
-                        />
-                      )}
-                      {wiH > 0 && (
-                        <div
-                          style={{
-                            height: `${wiH}%`,
-                            backgroundColor: 'var(--status-cyan)',
-                          }}
-                        />
-                      )}
-                      {wcH > 0 && (
-                        <div
-                          style={{
-                            height: `${wcH}%`,
+                            height: `${wcPct}%`,
                             backgroundColor: 'var(--status-success)',
                           }}
                         />
                       )}
-                    </>
-                  ) : null}
-                </div>
-                <span
-                  className="mono-num mt-1 truncate text-[9px]"
-                  style={{
-                    color: isSelected
-                      ? 'var(--accent)'
-                      : 'var(--text-muted)',
-                  }}
-                >
-                  {rows.length <= 10 ||
-                  idx === 0 ||
-                  idx === rows.length - 1 ||
-                  idx % Math.ceil(rows.length / 6) === 0
-                    ? fmtShortUtcDate(b.date)
-                    : ''}
-                </span>
-              </button>
-            );
-          })}
+                      {wiPct > 0 && (
+                        <div
+                          className="w-full shrink-0"
+                          style={{
+                            height: `${wiPct}%`,
+                            backgroundColor: 'var(--status-cyan)',
+                          }}
+                        />
+                      )}
+                      {compPct > 0 && (
+                        <div
+                          className="w-full shrink-0"
+                          style={{
+                            height: `${compPct}%`,
+                            backgroundColor: 'var(--status-violet)',
+                          }}
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      className="mx-auto h-[2px] w-full max-w-[36px] rounded-full"
+                      style={{
+                        backgroundColor: 'var(--status-success)',
+                        opacity: hoveredIdx !== null && !isHovered ? 0.45 : 0.85,
+                      }}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Floating Popover Tooltip (anchored inside plot area beside hovered bar — never covers top readout/header) */}
+          {hovered && hoveredIdx !== null && (
+            <div
+              className="pointer-events-none absolute top-1 z-30 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-[10px]"
+              style={{
+                backgroundColor: 'var(--bg-popover)',
+                border: '1px solid var(--border-default)',
+                boxShadow: 'var(--shadow-popover)',
+                color: 'var(--text-primary)',
+                ...(rows.length === 1
+                  ? { right: '4px' }
+                  : hoveredIdx < rows.length / 2
+                    ? { left: `${Math.min(50, ((hoveredIdx + 1) / rows.length) * 100 + 1)}%` }
+                    : { right: `${Math.min(50, ((rows.length - hoveredIdx) / rows.length) * 100 + 1)}%` }),
+              }}
+            >
+              <div
+                className="mono-num font-semibold"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {hovered.bucket.date} UTC ·{' '}
+                {!hovered.hasMeasuredData
+                  ? 'Unobserved gap'
+                  : fmtKwh(hovered.bucket.measuredTotalKwh)}
+              </div>
+
+              {!hovered.hasMeasuredData ? (
+                <>
+                  <div
+                    className="mono-num mt-0.5 text-[9.5px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    No measured telemetry recorded
+                  </div>
+                  <div
+                    className="mono-num mt-0.5 flex items-center justify-between gap-2 border-t pt-0.5 text-[9.5px]"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    <span>Coverage {fmtCoveragePct(hovered.bucket.coveragePct)}</span>
+                    {hovered.bucket.gapCount > 0 && (
+                      <span>
+                        {hovered.bucket.gapCount}{' '}
+                        {hovered.bucket.gapCount === 1 ? 'gap' : 'gaps'}
+                      </span>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mono-num mt-0.5 flex items-center gap-2 text-[9.5px]">
+                    <span style={{ color: 'var(--status-success)' }}>
+                      Counter {fmtKwh(hovered.bucket.sources.wallCounterKwh)}
+                    </span>
+                    <span style={{ color: 'var(--status-cyan)' }}>
+                      Int. {fmtKwh(hovered.bucket.sources.wallIntegratedKwh)}
+                    </span>
+                    <span style={{ color: 'var(--status-violet)' }}>
+                      Comp. {fmtKwh(hovered.bucket.sources.componentUnmeteredKwh)}
+                    </span>
+                  </div>
+                  <div
+                    className="mono-num mt-0.5 flex items-center justify-between gap-3 border-t pt-0.5 text-[9.5px]"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <span>
+                      <span
+                        className="font-semibold"
+                        style={{ color: 'var(--status-success)' }}
+                      >
+                        Est. {fmtEnergyUsd(hovered.costUsd)}
+                      </span>{' '}
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        @ {fmtEnergyRate(hovered.ratePerKwh)}
+                      </span>
+                    </span>
+                    <span style={{ color: 'var(--status-warning)' }}>
+                      Avg {fmtEnergyWatts(hovered.bucket.avgPowerW)}
+                    </span>
+                  </div>
+                  <div
+                    className="mono-num mt-0.5 flex items-center justify-between gap-3 text-[9.5px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <span>
+                      Coverage {fmtCoveragePct(hovered.bucket.coveragePct)}
+                      {hovered.bucket.gapCount > 0
+                        ? ` · ${hovered.bucket.gapCount} ${hovered.bucket.gapCount === 1 ? 'gap' : 'gaps'}`
+                        : ''}
+                    </span>
+                    {hovered.bucket.coincidentPeakPowerW !== null && (
+                      <span>Peak {fmtEnergyWatts(hovered.bucket.coincidentPeakPowerW)}</span>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* X-Axis Labels */}
+          <div
+            className={`mono-num mt-1.5 flex items-center ${barGapClass} text-[9.5px] leading-none`}
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {rows.map((row, idx) => (
+              <div key={row.bucket.date} className="min-w-0 flex-1 text-center">
+                {xLabelIndices.has(idx) ? (
+                  <span className="inline-block whitespace-nowrap">
+                    {fmtShortUtcDate(row.bucket.date)}
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
         </div>
       </div>
-
-      {/* Accessible Inspector Footer */}
-      {inspected && (
-        <div
-          className="mono-num flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[10.5px]"
-          style={{
-            backgroundColor: 'var(--bg-inset)',
-            border: '1px solid var(--border-subtle)',
-            color: 'var(--text-secondary)',
-          }}
-        >
-          <span>
-            <strong style={{ color: 'var(--text-primary)' }}>
-              {inspected.bucket.date} UTC
-            </strong>{' '}
-            ·{' '}
-            {inspected.hasMeasuredData
-              ? `${fmtKwh(inspected.bucket.measuredTotalKwh)} (${fmtEnergyUsd(
-                  inspected.costUsd,
-                )} @ ${fmtEnergyRate(inspected.ratePerKwh)})`
-              : 'Unobserved gap (no measured telemetry)'}
-          </span>
-          <span style={{ color: 'var(--text-muted)' }}>
-            Coverage {fmtCoveragePct(inspected.bucket.coveragePct)} · Avg{' '}
-            {fmtEnergyWatts(inspected.bucket.avgPowerW)}
-          </span>
-        </div>
-      )}
     </div>
   );
 }

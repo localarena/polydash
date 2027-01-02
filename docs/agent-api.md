@@ -39,6 +39,8 @@ Every node summary includes `availability` and `busyReasons`:
 - **`active`**: GPU utilization `> 15%` (or TP peer `> 15%`) without meeting `busy` criteria.
 - **`free`**: Online, fresh telemetry, known GPU utilization `<= 15%`, and `0` active requests.
 
+Nodes opted into `sleepTolerant: true` in `config/nodes.json` emit `"sleepTolerant": true` on `/api/agent/nodes` and `/api/agent/nodes/:id` (omitted when `false`/unset). This flag only suppresses critical `"Node unreachable"` alerts and critical outage activity spam when the node goes offline — `status: "offline"`, `stale: true`, `availability: "offline"`, `freeOnly=true`, `requireFree=true` placement, and `reachableOnly=true` endpoint filtering remain strictly honest.
+
 ---
 
 ## Copy-Pasteable `curl` Examples

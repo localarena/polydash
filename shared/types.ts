@@ -44,6 +44,7 @@ export interface NodeConfig {
   webUiPort?: number;
   apiKey?: string;
   hasApiKey?: boolean;
+  sleepTolerant?: boolean;
   enabled: boolean;
   order: number;
   tags?: string[];
@@ -512,6 +513,7 @@ export interface NodeSnapshot {
   observedAt?: number | null;
   stale?: boolean;
   initializing?: boolean;
+  sleepTolerant?: boolean;
   metricsSource?: "mactop" | "fallback";
   /** Parser-evidenced telemetry source (in-memory collector metadata, zero extra probes). */
   collectorSource?: NodeCollectorSource;
@@ -1124,6 +1126,7 @@ export interface AgentNodeSummary {
   chip: string;
   status: NodeStatus;
   stale: boolean;
+  sleepTolerant?: boolean;
   observedAt: number | null;
   ageMs: number | null;
   sshHost: string;

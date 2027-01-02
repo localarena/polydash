@@ -105,6 +105,7 @@ export function AddNodeModal({
   const [webUiPort, setWebUiPort] = useState(String(DEFAULT_LUCEBOX_WEB_UI_PORT));
   const [apiKey, setApiKey] = useState('');
   const [clearApiKey, setClearApiKey] = useState(false);
+  const [sleepTolerant, setSleepTolerant] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -272,6 +273,7 @@ export function AddNodeModal({
       );
       setApiKey('');
       setClearApiKey(false);
+      setSleepTolerant(Boolean(activeEditingNode.sleepTolerant));
     } else if (!configLoadRequired) {
       setId('');
       setName('');
@@ -284,6 +286,7 @@ export function AddNodeModal({
       setWebUiPort(String(DEFAULT_LUCEBOX_WEB_UI_PORT));
       setApiKey('');
       setClearApiKey(false);
+      setSleepTolerant(false);
     }
 
     if (isReadOnlySession && authStatus?.adminEnabled) {
@@ -479,6 +482,9 @@ export function AddNodeModal({
       connection: effectiveConnection,
       isLocal: effectiveConnection === 'local',
     };
+    if (isEditing || sleepTolerant) {
+      payload.sleepTolerant = sleepTolerant;
+    }
     if (!isEditing) {
       payload.id = cleanId;
       payload.enabled = true;
@@ -566,6 +572,7 @@ export function AddNodeModal({
         setSshPort('');
         setApiKey('');
         setClearApiKey(false);
+        setSleepTolerant(false);
         setError(null);
         onSaved?.();
       },
@@ -1230,6 +1237,31 @@ export function AddNodeModal({
               </div>
             </div>
           )}
+
+          <label
+            className="flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px]"
+            style={{
+              backgroundColor: 'var(--bg-inset)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={sleepTolerant}
+              onChange={(e) => setSleepTolerant(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span className="space-y-0.5 leading-snug">
+              <span className="block font-medium" style={{ color: 'var(--text-primary)' }}>
+                Sleep-tolerant (sometimes-on)
+              </span>
+              <span className="block text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                Suppresses critical &ldquo;Node unreachable&rdquo; alerts while offline. Status
+                stays honestly offline/stale.
+              </span>
+            </span>
+          </label>
 
           {needsAuth && !hasAdminSession && (
             <label className="block space-y-1">

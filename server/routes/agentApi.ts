@@ -713,6 +713,7 @@ function summarizeNode(
     chip: node.staticInfo.chipLabel,
     status: node.status,
     stale: isStale,
+    ...(node.sleepTolerant === true ? { sleepTolerant: true } : {}),
     observedAt,
     ageMs,
     sshHost: cfg?.host ?? node.host,
@@ -2424,6 +2425,11 @@ function buildOpenApiSpec(
               enum: ["online", "degraded", "offline", "sleeping"],
             },
             stale: { type: "boolean" },
+            sleepTolerant: {
+              type: "boolean",
+              description:
+                'Present and true only when the node is configured as sleep-tolerant (suppresses critical offline alerts while still honestly reporting status: "offline", stale: true, and availability: "offline").',
+            },
             observedAt: { type: ["integer", "null"] },
             ageMs: { type: ["integer", "null"] },
             sshHost: { type: "string" },

@@ -134,6 +134,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
 
   const isApple = node.platform === 'apple-silicon';
   const isLucebox = node.platform === 'lucebox';
+  const isSleepTolerant = node.sleepTolerant === true;
   const isHttpEndpoint = node.platform === 'http-endpoint';
   const isHttpAppliance = (isLucebox || isHttpEndpoint) && !isNum(node.gpu?.utilPct);
   const discreteVram = getDiscreteVramSummary(node);
@@ -259,7 +260,9 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
 
   const borderOverride =
     offline
-      ? 'rgba(239, 68, 68, 0.35)'
+      ? isSleepTolerant
+        ? 'rgba(56, 189, 248, 0.28)'
+        : 'rgba(239, 68, 68, 0.35)'
       : stale
         ? 'rgba(245, 158, 11, 0.38)'
         : !initializing && node.alerts.some((a) => a.severity === 'critical')
@@ -325,7 +328,15 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                   {telemetryStale && observedAt !== null ? (
                     <>
                       <span>·</span>
-                      <span style={{ color: offline ? 'var(--status-danger)' : 'var(--status-warning)' }}>
+                      <span
+                        style={{
+                          color: offline
+                            ? isSleepTolerant
+                              ? 'var(--status-info)'
+                              : 'var(--status-danger)'
+                            : 'var(--status-warning)',
+                        }}
+                      >
                         last seen {fmtRelativeTime(observedAt)}
                       </span>
                     </>
@@ -357,6 +368,9 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                 <div className="flex items-center gap-1">
                   {stale && <Pill tone="warning">STALE</Pill>}
                   {initializing && <Pill tone="info">INIT</Pill>}
+                  {isSleepTolerant && (
+                    <Pill tone={offline ? 'info' : 'neutral'}>SLEEP-OK</Pill>
+                  )}
                   <RoleBadge role={node.role} tpSize={node.tpSize} />
                 </div>
                 {node.battery?.present && (
@@ -412,6 +426,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                 <div className="flex shrink-0 items-center gap-1">
                   {stale && <Pill tone="warning">STALE</Pill>}
                   {initializing && <Pill tone="info">INIT</Pill>}
+                  {isSleepTolerant && offline && <Pill tone="info">SLEEP-OK</Pill>}
                   <RoleBadge role={node.role} tpSize={node.tpSize} compact />
                 </div>
               </div>
@@ -432,7 +447,13 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                       <span>·</span>
                       <span
                         className="shrink-0"
-                        style={{ color: offline ? 'var(--status-danger)' : 'var(--status-warning)' }}
+                        style={{
+                          color: offline
+                            ? isSleepTolerant
+                              ? 'var(--status-info)'
+                              : 'var(--status-danger)'
+                            : 'var(--status-warning)',
+                        }}
                       >
                         last seen {fmtRelativeTime(observedAt)}
                       </span>
@@ -505,6 +526,21 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
             observedAt !== null
               ? ` · Last seen ${fmtRelativeTime(observedAt)}`
               : '';
+          if (isSleepTolerant) {
+            return (
+              <div
+                className="truncate rounded-md px-2.5 py-1.5 text-[11px]"
+                style={{
+                  backgroundColor: 'var(--status-info-soft)',
+                  color: 'var(--status-info)',
+                }}
+                title={`Sleep-tolerant node offline — critical unreachable alerts suppressed${conciseErr ? ` (${conciseErr})` : ''}${seenSuffix}`}
+              >
+                Offline (sleep-tolerant){seenSuffix}
+                {conciseErr ? ` — ${conciseErr}` : ''}
+              </div>
+            );
+          }
           return (
             <div
               className="truncate rounded-md px-2.5 py-1.5 text-[11px]"

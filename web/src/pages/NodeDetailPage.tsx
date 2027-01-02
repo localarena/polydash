@@ -557,6 +557,7 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
   const editOpen = editModalState.open && editModalState.editNodeId === node.id;
   const initializing = isNodeInitializing(node);
   const offline = !initializing && node.status === 'offline';
+  const isSleepTolerant = node.sleepTolerant === true;
   const stale = !initializing && !offline && isNodeStale(node);
   const observedAt = getNodeObservedAt(node);
   const dotStatus = initializing ? 'initializing' : stale ? 'degraded' : node.status;
@@ -611,10 +612,12 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
               <RoleBadge role={node.role} tpSize={node.tpSize} />
               {initializing && <Pill tone="info">Initializing…</Pill>}
               {offline && (
-                <Pill tone="danger">
-                  Offline{observedAt !== null ? ` · Last seen ${fmtRelativeTime(observedAt)}` : ''}
+                <Pill tone={isSleepTolerant ? 'info' : 'danger'}>
+                  {isSleepTolerant ? 'Offline (sleep-tolerant)' : 'Offline'}
+                  {observedAt !== null ? ` · Last seen ${fmtRelativeTime(observedAt)}` : ''}
                 </Pill>
               )}
+              {!offline && isSleepTolerant && <Pill tone="neutral">Sleep-tolerant</Pill>}
               {stale && (
                 <Pill tone="warning">
                   Stale{observedAt !== null ? ` · Last seen ${fmtRelativeTime(observedAt)}` : ''}
@@ -756,6 +759,21 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
         )}
         {offline && (() => {
           const conciseErr = fmtConciseError(node.error, 140);
+          if (isSleepTolerant) {
+            return (
+              <div
+                className="mt-3 rounded-lg px-3 py-2 text-xs"
+                style={{
+                  backgroundColor: 'var(--status-info-soft)',
+                  color: 'var(--status-info)',
+                }}
+              >
+                Node is offline (sleep-tolerant)
+                {observedAt !== null ? ` — last seen ${fmtRelativeTime(observedAt)}` : ''}
+                {conciseErr ? ` (${conciseErr})` : ''}. Critical unreachable alerts are suppressed; displayed counters reflect the last cached sample.
+              </div>
+            );
+          }
           return (
             <div
               className="mt-3 rounded-lg px-3 py-2 text-xs"

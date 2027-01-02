@@ -334,7 +334,7 @@ export function getControlSocketPath(
 ): string {
   const { target, sshPort } = validateSshTarget(node);
   const dir = ensureControlSocketDir();
-  const key = `${target}:${sshPort ?? 22}:${channel}`;
+  const key = `${target}:${sshPort ?? "inherited"}:${channel}`;
   const hash = createHash("sha1").update(key).digest("hex").slice(0, 14);
   const prefix = channel === "optional" ? "o" : "s";
   const sockPath = path.join(dir, `${prefix}-${hash}`);
@@ -1595,6 +1595,10 @@ export function buildSshMactopStreamArgs(
     "ClearAllForwardings=yes",
     "-o",
     "RequestTTY=no",
+    "-o",
+    "StdinNull=no",
+    "-o",
+    "ForkAfterAuthentication=no",
     "-o",
     "LogLevel=ERROR",
   ];

@@ -1272,7 +1272,8 @@ export class MactopStreamParser {
   }
 
   private processLine(rawLine: string, out: MactopSample[]): void {
-    const line = rawLine.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").trim();
+    const noAnsi = rawLine.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").replace(/\r$/, "");
+    const line = noAnsi.trim();
     if (!line) return;
 
     // If inside an active multi-line JSON frame, feed into it first
@@ -1285,6 +1286,28 @@ export class MactopStreamParser {
       ) {
         if (this.tryParseFrame(line, out)) {
           this.resetFrame();
+          return;
+        }
+      }
+
+      // Pretty-printed multi-line recovery: if a truncated frame is open and a
+      // new `{` or `[` begins where JSON grammar forbids it (or at column 0 of
+      // an open object), resynchronize immediately on the new top-level frame.
+      if (
+        (line.startsWith("{") || line.startsWith("[")) &&
+        isLikelyJsonStart(line, 0)
+      ) {
+        const trimmedFrame = this.frameBuf.trimEnd();
+        const prevCh =
+          trimmedFrame.length > 0 ? trimmedFrame[trimmedFrame.length - 1] : "";
+        const invalidGrammarContinuation =
+          prevCh !== ":" && prevCh !== "[" && prevCh !== ",";
+        const col0NewTopLevel =
+          this.frameOpenCh === "{" &&
+          (noAnsi.startsWith("{") || noAnsi.startsWith("["));
+        if (invalidGrammarContinuation || col0NewTopLevel) {
+          this.resetFrame();
+          this.scanFreshLine(line, out);
           return;
         }
       }
@@ -1659,7 +1682,7 @@ function isTargetChanged(a: NodeConfig, b: NodeConfig): boolean {
     a.connection !== b.connection ||
     Boolean(a.isLocal) !== Boolean(b.isLocal) ||
     (a.sshUser ?? "") !== (b.sshUser ?? "") ||
-    (a.sshPort ?? 22) !== (b.sshPort ?? 22)
+    (a.sshPort ?? null) !== (b.sshPort ?? null)
   );
 }
 
@@ -1699,6 +1722,7 @@ export class MacCollector implements NodeCollector {
   private mactopStreamFailures = 0;
   private mactopNextStartTs = 0;
   private mactopMissingUntilTs = 0;
+  private lastStreamSpawnAt = 0;
 
   // Single-flight background refresh guards and cancellation controllers
   private slowInFlight = false;
@@ -1775,6 +1799,7 @@ export class MacCollector implements NodeCollector {
       this.mactopStreamFailures = 0;
       this.mactopNextStartTs = 0;
       this.mactopMissingUntilTs = 0;
+      this.lastStreamSpawnAt = 0;
       this.consecutivePollFailures = 0;
       this.hasEverSucceeded = false;
       this.lastSnapshot = this.makeInitialSnapshot(nextCfg);
@@ -1919,8 +1944,8 @@ export class MacCollector implements NodeCollector {
 
     if (
       !active.stabilized &&
-      (active.validSamples >= MACTOP_STREAM_STABLE_SAMPLES ||
-        now - active.startedAt >= MACTOP_STREAM_STABLE_MS)
+      active.validSamples >= MACTOP_STREAM_STABLE_SAMPLES &&
+      now - active.startedAt >= MACTOP_STREAM_STABLE_MS
     ) {
       active.stabilized = true;
       this.mactopStreamFailures = 0;
@@ -1973,10 +1998,16 @@ export class MacCollector implements NodeCollector {
       return;
     }
 
-    if (now < this.mactopMissingUntilTs || now < this.mactopNextStartTs) {
+    if (
+      now < this.mactopMissingUntilTs ||
+      now < this.mactopNextStartTs ||
+      (this.lastStreamSpawnAt > 0 &&
+        now - this.lastStreamSpawnAt < MACTOP_STREAM_MIN_RESPAWN_MS)
+    ) {
       return;
     }
 
+    this.lastStreamSpawnAt = now;
     const active: ActiveMactopStream = {
       handle: { stop: () => {} },
       parser: new MactopStreamParser(),
@@ -2019,7 +2050,16 @@ export class MacCollector implements NodeCollector {
       },
     };
 
-    const handle = this.createMactopStream(cfg, callbacks);
+    let handle: MactopStreamHandle | null = null;
+    try {
+      handle = this.createMactopStream(cfg, callbacks);
+    } catch {
+      if (this.mactopStream === active) {
+        this.mactopStream = null;
+      }
+      this.recordMactopStreamFailure(now, null);
+      return;
+    }
     if (!handle) {
       if (this.mactopStream === active) {
         this.mactopStream = null;
@@ -2144,26 +2184,99 @@ export class MacCollector implements NodeCollector {
         },
       ];
 
-      // Evaluate mactop cache age at publication time, NOT poll start (M1)
-      const evalNow = Date.now();
+      // Expire stale slow-discovery state (Docker readiness, containers, listening ports,
+      // slow-collected storage mounts, and auto-detected network IPs/subnets/peers)
+      // after 60s without a successful slow poll so stale slow data never drives placement (P1-11).
+      const preProbeNow = Date.now();
+      const slowExpired =
+        this.slowLastSuccessAt > 0 &&
+        preProbeNow - this.slowLastSuccessAt > SLOW_DISCOVERY_MAX_AGE_MS;
+      if (slowExpired) {
+        this.slowCache.dockerStatus = null;
+        this.slowCache.containers = [];
+        this.slowCache.rawContainers = [];
+        this.slowCache.lsofPorts = [];
+        this.slowCache.dfStorage = [];
+        this.slowCache.ipByIface = new Map();
+        this.slowCache.subnetByIface = new Map();
+        this.slowCache.peerIpsByIface = new Map();
+        this.slowCache.mtuByIface = new Map();
+      }
+
+      const lanIp = slowExpired
+        ? (cfg.lanIp ?? null)
+        : (cfg.lanIp ?? this.findLanIp() ?? this.lastSnapshot.staticInfo.lanIp);
+      const tailscaleIp = slowExpired
+        ? (cfg.tailscaleIp ?? null)
+        : (cfg.tailscaleIp ??
+          this.findTailscaleIp() ??
+          this.lastSnapshot.staticInfo.tailscaleIp);
+
+      const preProbeMactopSnap = this.lastGoodMactop;
+      const preProbeMactop =
+        preProbeMactopSnap !== null &&
+        this.consecutiveMactopFailures < MACTOP_PERSISTENT_FAIL_THRESHOLD &&
+        Math.max(0, preProbeNow - preProbeMactopSnap.ts) <= MACTOP_STALE_MAX_AGE_MS
+          ? preProbeMactopSnap.sample
+          : null;
+      const preProbeListeningPorts = this.safeOptional(
+        () =>
+          this.mergeListeningPorts(
+            preProbeMactop,
+            this.slowCache.lsofPorts,
+            preProbeNow,
+          ),
+        [],
+      );
+
+      // Probe inference engines using internal raw containers for port/cmd detection
+      const directHost = this.isLocalConfig(cfg)
+        ? "127.0.0.1"
+        : (lanIp ?? tailscaleIp ?? null);
+      const reachableHost = lanIp ?? tailscaleIp ?? cfg.host;
+      let engines: EngineSnapshot[] = [];
+      try {
+        engines = await this.engineProbe.probeNodeEngines(
+          cfg,
+          directHost,
+          preProbeListeningPorts,
+          this.slowCache.rawContainers,
+          reachableHost,
+        );
+      } catch {
+        // Optional engine discovery error must not fail core Mac telemetry
+        engines = [];
+      }
+
+      // Final generation/disposal check before committing (H11)
+      if (this.disposed || this.configGen !== gen) {
+        return this.lastSnapshot;
+      }
+
+      // Capture ONE immutable `{ sample, ts }` snapshot and publication timestamp
+      // AFTER awaiting engine discovery so hardware metrics, staleness cutoffs,
+      // and `metricsAgeMs` are guaranteed to belong to the exact same sample.
+      const publishedAt = Date.now();
+      const mactopSnap = this.lastGoodMactop;
       let effectiveMactop: MactopSample | null = null;
       let usingStaleMactop = false;
-      let mactopAgeMs: number | null = null;
+      let finalMactopAgeMs: number | null = null;
 
-      if (this.lastGoodMactop !== null) {
-        mactopAgeMs = Math.max(0, evalNow - this.lastGoodMactop.ts);
+      if (mactopSnap !== null) {
+        const mactopAgeMs = Math.max(0, publishedAt - mactopSnap.ts);
         const withinMaxAge = mactopAgeMs <= MACTOP_STALE_MAX_AGE_MS;
         const persistentlyFailed =
           this.consecutiveMactopFailures >= MACTOP_PERSISTENT_FAIL_THRESHOLD;
 
         if (!persistentlyFailed && withinMaxAge) {
-          effectiveMactop = this.lastGoodMactop.sample;
+          effectiveMactop = mactopSnap.sample;
+          finalMactopAgeMs = mactopAgeMs;
           usingStaleMactop =
             this.consecutiveMactopFailures > 0 ||
             mactopAgeMs > MACTOP_LIVE_PREFER_AGE_MS;
         } else {
           effectiveMactop = null;
-          mactopAgeMs = null;
+          finalMactopAgeMs = null;
           if (persistentlyFailed) {
             unavailable.push({
               metric: "mactop",
@@ -2212,33 +2325,6 @@ export class MacCollector implements NodeCollector {
           ? `${chipFullName} (${gpuCoreCount}-core GPU)`
           : chipFullName
         : this.lastSnapshot.staticInfo.gpuModel;
-
-      // Expire stale slow-discovery state (Docker readiness, containers, listening ports,
-      // slow-collected storage mounts, and auto-detected network IPs/subnets/peers)
-      // after 60s without a successful slow poll so stale slow data never drives placement (P1-11).
-      const slowExpired =
-        this.slowLastSuccessAt > 0 &&
-        evalNow - this.slowLastSuccessAt > SLOW_DISCOVERY_MAX_AGE_MS;
-      if (slowExpired) {
-        this.slowCache.dockerStatus = null;
-        this.slowCache.containers = [];
-        this.slowCache.rawContainers = [];
-        this.slowCache.lsofPorts = [];
-        this.slowCache.dfStorage = [];
-        this.slowCache.ipByIface = new Map();
-        this.slowCache.subnetByIface = new Map();
-        this.slowCache.peerIpsByIface = new Map();
-        this.slowCache.mtuByIface = new Map();
-      }
-
-      const lanIp = slowExpired
-        ? (cfg.lanIp ?? null)
-        : (cfg.lanIp ?? this.findLanIp() ?? this.lastSnapshot.staticInfo.lanIp);
-      const tailscaleIp = slowExpired
-        ? (cfg.tailscaleIp ?? null)
-        : (cfg.tailscaleIp ??
-          this.findTailscaleIp() ??
-          this.lastSnapshot.staticInfo.tailscaleIp);
 
       const staticInfo: NodeStaticInfo = {
         hostname: this.slowCache.staticInfo.hostname ?? cfg.name,
@@ -2339,7 +2425,7 @@ export class MacCollector implements NodeCollector {
           this.mergeListeningPorts(
             effectiveMactop,
             this.slowCache.lsofPorts,
-            evalNow,
+            publishedAt,
           ),
         [],
       );
@@ -2352,36 +2438,6 @@ export class MacCollector implements NodeCollector {
           ? effectiveMactop.thermal_state
           : null;
 
-      // Probe inference engines using internal raw containers for port/cmd detection
-      const directHost = this.isLocalConfig(cfg)
-        ? "127.0.0.1"
-        : (lanIp ?? tailscaleIp ?? null);
-      const reachableHost = lanIp ?? tailscaleIp ?? cfg.host;
-      let engines: EngineSnapshot[] = [];
-      try {
-        engines = await this.engineProbe.probeNodeEngines(
-          cfg,
-          directHost,
-          listeningPorts,
-          this.slowCache.rawContainers,
-          reachableHost,
-        );
-      } catch {
-        // Optional engine discovery error must not fail core Mac telemetry
-        engines = [];
-      }
-
-      // Final generation/disposal check before committing (H11)
-      if (this.disposed || this.configGen !== gen) {
-        return this.lastSnapshot;
-      }
-
-      // Re-verify mactop cache age at exact publication time (M1)
-      const publishedAt = Date.now();
-      const finalMactopAgeMs =
-        effectiveMactop && this.lastGoodMactop
-          ? Math.max(0, publishedAt - this.lastGoodMactop.ts)
-          : null;
       const pollLatencyMs = Math.max(1, publishedAt - pollStartMs);
       const nextSeq = this.sampleSeq + 1;
 

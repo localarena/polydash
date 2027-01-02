@@ -260,7 +260,7 @@ export function collectorIdentityChanged(
     prev.platform !== next.platform ||
     prev.host !== next.host ||
     (prev.sshUser ?? "") !== (next.sshUser ?? "") ||
-    (prev.sshPort ?? 22) !== (next.sshPort ?? 22) ||
+    (prev.sshPort ?? null) !== (next.sshPort ?? null) ||
     (prev.apiPort ?? defaultNodeApiPort(prev.platform)) !==
       (next.apiPort ?? defaultNodeApiPort(next.platform)) ||
     (prev.webUiPort ?? defaultNodeWebUiPort(prev.platform)) !==

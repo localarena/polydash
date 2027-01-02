@@ -10,6 +10,7 @@ import {
   MACTOP_STREAM_INTERVAL_MS,
   MACTOP_STREAM_MAX_BACKOFF_MS,
   MACTOP_STREAM_MIN_RESPAWN_MS,
+  MACTOP_STREAM_STABLE_MS,
   MACTOP_STREAM_STALL_MS,
   MACTOP_STALE_MAX_AGE_MS,
   MacCollector,
@@ -20,12 +21,14 @@ import {
   buildLocalMactopStreamScript,
   buildRemoteMactopStreamScript,
   buildSshMactopStreamArgs,
+  getControlSocketPath,
   spawnLocalMactopStream,
   spawnSshMactopStream,
   type MactopStreamCallbacks,
   type MactopStreamExitInfo,
   type MactopStreamFactory,
 } from "../server/collectors/ssh.ts";
+import { collectorIdentityChanged } from "../server/store/clusterManager.ts";
 import type { NodeConfig } from "../shared/types.ts";
 
 const CORE_STDOUT = [
@@ -464,11 +467,11 @@ test("MacCollector anti-tight-loop backs off exponentially on short-lived exit 0
       );
     }
 
-    // Now stabilize the latest stream with 2 valid samples -> resets failure backoff to 5s
+    // Now stabilize the latest stream with BOTH >= 2 samples AND >= 10s uptime -> resets failure backoff to 5s
     const stableStream = streams[streams.length - 1];
     now += 2_000;
     stableStream.emit(`${makeSampleJson(44.0, 20)}\n`);
-    now += 2_000;
+    now += MACTOP_STREAM_STABLE_MS;
     stableStream.emit(`${makeSampleJson(45.0, 21)}\n`);
     stableStream.exit({ code: 1 });
 
@@ -484,6 +487,256 @@ test("MacCollector anti-tight-loop backs off exponentially on short-lived exit 0
       expectedDelays.length + 2,
       "stabilized stream must reset exponential backoff back to 5s minimum cooldown",
     );
+  } finally {
+    collector.dispose();
+  }
+});
+
+test("MactopStreamParser recovers immediately when a truncated JSON object is followed by 5 pretty-printed multi-line samples", () => {
+  const parser = new MactopStreamParser();
+  const makePretty = (gpuPowerW: number) =>
+    JSON.stringify(JSON.parse(makeSampleJson(gpuPowerW, 25)), null, 2);
+
+  // Case A: truncated pretty-printed multi-line object followed by 5 valid pretty-printed objects
+  const truncatedPretty = '{\n  "soc_metrics": {\n    "gpu_power": 10\n';
+  const fivePretty = [51, 52, 53, 54, 55].map((p) => `${makePretty(p)}\n`).join("");
+  const outA = parser.push(truncatedPretty + fivePretty);
+  assert.deepEqual(
+    outA.map((s) => s.soc_metrics?.gpu_power),
+    [51, 52, 53, 54, 55],
+    "all 5 pretty-printed multi-line samples after a truncated pretty object must be emitted",
+  );
+
+  // Case B: truncated single-line object (including trailing colon/comma) followed by 5 valid pretty-printed objects
+  const truncatedSingle = '{"soc_metrics": {"gpu_power":\n';
+  const fivePretty2 = [61, 62, 63, 64, 65].map((p) => `${makePretty(p)}\n`).join("");
+  const outB = parser.push(truncatedSingle + fivePretty2);
+  assert.deepEqual(
+    outB.map((s) => s.soc_metrics?.gpu_power),
+    [61, 62, 63, 64, 65],
+    "all 5 pretty-printed multi-line samples after a truncated single-line object must be emitted",
+  );
+});
+
+test("MacCollector P1 #1: metricsAgeMs always matches the published sample timestamp across async engine probing and never publishes >30s stale samples", async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.method(Date, "now", () => now);
+
+  const probe = new EngineProbe();
+  let onProbeEnter: (() => void) | null = null;
+  t.mock.method(probe, "probeNodeEngines", async () => {
+    onProbeEnter?.();
+    return [];
+  });
+
+  const execFn: MacExecFn = async (_script, _timeoutMs, kind) => ({
+    stdout: kind === "slow" ? SLOW_STDOUT : CORE_STDOUT,
+    stderr: "",
+    durationMs: 4,
+  });
+
+  const { streams, factory } = createMockStreamHarness();
+  const collector = new MacCollector(makeBaseConfig(), probe, execFn, factory);
+
+  try {
+    // Poll 1: start stream and emit sample #1 (gpu_power = 40W) at t = 0
+    await collector.poll();
+    assert.equal(streams.length, 1);
+    streams[0].emit(`${makeSampleJson(40.0, 20)}\n`);
+
+    // Poll 2 at t = 5_000: while engineProbe awaits, clock advances +500ms and stream delivers sample #2 (gpu_power = 88W)
+    now += 5_000;
+    onProbeEnter = () => {
+      now += 400;
+      streams[0].emit(`${makeSampleJson(88.0, 44)}\n`);
+      now += 100;
+    };
+    const snap2 = await collector.poll();
+    onProbeEnter = null;
+    // Published metrics AND metricsAgeMs MUST both correspond to sample #2 (88W, age = 100ms), never 40W + 100ms!
+    assert.equal(snap2.metricsSource, "mactop");
+    assert.equal(snap2.gpu?.powerW, 88.0);
+    assert.equal(snap2.metricsAgeMs, 100);
+
+    // Poll 3: sample #2 is 29_500ms old when core completes, then engine probing takes 1_500ms -> 31_000ms (> 30s cutoff)
+    now += 29_400; // sample #2 age is now 29_500ms
+    onProbeEnter = () => {
+      now += 1_500; // sample #2 age crosses 31_000ms (> MACTOP_STALE_MAX_AGE_MS = 30_000ms)
+    };
+    const snap3 = await collector.poll();
+    onProbeEnter = null;
+    assert.equal(snap3.metricsSource, "fallback", "sample aging past 30s during engine probe must NOT be published");
+    assert.equal(snap3.collectorSource, "macos-fallback");
+    assert.equal(snap3.metricsAgeMs, null);
+  } finally {
+    collector.dispose();
+  }
+});
+
+test("MacCollector P1 #2: omitted sshPort (inherited) vs explicit sshPort: 22 is treated as a target change across collector, cluster identity, and mux path", async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.method(Date, "now", () => now);
+
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => []);
+  const execFn: MacExecFn = async (_script, _timeoutMs, kind) => ({
+    stdout: kind === "slow" ? SLOW_STDOUT : CORE_STDOUT,
+    stderr: "",
+    durationMs: 4,
+  });
+
+  const cfgInherited = makeBaseConfig(); // sshPort: undefined
+  const cfgExplicit22 = makeBaseConfig({ sshPort: 22 });
+
+  // Cluster identity and ControlMaster socket paths must distinguish undefined vs 22
+  assert.equal(collectorIdentityChanged(cfgInherited, cfgExplicit22), true);
+  assert.equal(collectorIdentityChanged(cfgExplicit22, cfgInherited), true);
+  assert.notEqual(
+    getControlSocketPath(cfgInherited),
+    getControlSocketPath(cfgExplicit22),
+    "inherited sshPort and explicit sshPort 22 must not collide on the same ControlMaster socket",
+  );
+
+  const { streams, factory } = createMockStreamHarness();
+  const collector = new MacCollector(cfgInherited, probe, execFn, factory);
+
+  try {
+    await collector.poll();
+    assert.equal(streams.length, 1);
+    assert.equal(streams[0].node.sshPort, undefined);
+
+    // Switch undefined -> 22: must stop old stream and spawn new stream with sshPort: 22
+    collector.updateConfig(cfgExplicit22);
+    assert.equal(streams[0].stopped, true);
+    now += 100;
+    await collector.poll();
+    assert.equal(streams.length, 2);
+    assert.equal(streams[1].node.sshPort, 22);
+
+    // Switch 22 -> undefined: must stop stream #2 and spawn new stream with sshPort: undefined
+    collector.updateConfig(cfgInherited);
+    assert.equal(streams[1].stopped, true);
+    now += 100;
+    await collector.poll();
+    assert.equal(streams.length, 3);
+    assert.equal(streams[2].node.sshPort, undefined);
+  } finally {
+    collector.dispose();
+  }
+});
+
+test("MacCollector P2 #3: short-lived 2-sample bursts still engage exponential backoff and rapid offline teardown still enforces 5s minimum spawn spacing", async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(Math, "random", () => 0);
+
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => []);
+
+  let failCore: string | null = null;
+  const execFn: MacExecFn = async (_script, _timeoutMs, kind) => {
+    if (failCore) throw new Error(failCore);
+    return {
+      stdout: kind === "slow" ? SLOW_STDOUT : CORE_STDOUT,
+      stderr: "",
+      durationMs: 4,
+    };
+  };
+
+  const { streams, factory } = createMockStreamHarness();
+  const collector = new MacCollector(makeBaseConfig(), probe, execFn, factory);
+
+  try {
+    // (a) Repeated streams emitting 2 samples in the same millisecond (< 10s uptime) and exiting 0 MUST still back off exponentially
+    await collector.poll();
+    assert.equal(streams.length, 1);
+
+    const delays = [MACTOP_STREAM_MIN_RESPAWN_MS, 10_000, 20_000];
+    for (let i = 0; i < delays.length; i++) {
+      const idx: number = streams.length - 1;
+      // 2 valid samples immediately at t + 0ms, then exit 0
+      streams[idx].emit(`${makeSampleJson(30 + i, 10)}\n${makeSampleJson(31 + i, 11)}\n`);
+      streams[idx].exit({ code: 0 });
+
+      now += delays[i] - 100;
+      await collector.poll();
+      assert.equal(streams.length, idx + 1, `2-sample burst must NOT reset backoff (step ${i + 1})`);
+
+      now += 100;
+      await collector.poll();
+      assert.equal(streams.length, idx + 2);
+    }
+
+    // (b) Rapid offline teardown before exit callback still enforces MACTOP_STREAM_MIN_RESPAWN_MS (5s) from lastStreamSpawnAt
+    const collector3 = new MacCollector(makeBaseConfig({ host: "192.0.2.41" }), probe, execFn, factory);
+    try {
+      failCore = "SSH poll (192.0.2.41) failed";
+      const countBefore = streams.length;
+      const off1 = await collector3.poll(); // spawns stream at T0, core fails -> immediate offline -> stops stream (no onExit)
+      assert.equal(off1.status, "offline");
+      assert.equal(streams.length, countBefore + 1);
+      assert.equal(streams[countBefore].stopped, true);
+
+      // Host comes back at T0 + 3_500ms (past 3.3s HostBackoff, still < 5_000ms MACTOP_STREAM_MIN_RESPAWN_MS)
+      failCore = null;
+      now += 3_500;
+      const recEarly = await collector3.poll();
+      assert.equal(recEarly.status, "online");
+      assert.equal(
+        streams.length,
+        countBefore + 1,
+        "offline teardown before onExit must still enforce 5s minimum spawn spacing",
+      );
+
+      // Once T0 + 5_000ms is reached -> replacement stream spawns cleanly
+      now += 1_500;
+      await collector3.poll();
+      assert.equal(streams.length, countBefore + 2);
+    } finally {
+      collector3.dispose();
+    }
+  } finally {
+    collector.dispose();
+  }
+});
+
+test("MacCollector P2 #4: synchronous exception from stream factory does not escape poll() and engages backoff", async (t) => {
+  let now = 1_750_000_000_000;
+  t.mock.method(Date, "now", () => now);
+
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => []);
+  const execFn: MacExecFn = async (_script, _timeoutMs, kind) => ({
+    stdout: kind === "slow" ? SLOW_STDOUT : CORE_STDOUT,
+    stderr: "",
+    durationMs: 4,
+  });
+
+  let factoryCalls = 0;
+  const throwingFactory: MactopStreamFactory = () => {
+    factoryCalls += 1;
+    throw new Error("synthetic spawn EAGAIN");
+  };
+
+  const collector = new MacCollector(makeBaseConfig(), probe, execFn, throwingFactory);
+  try {
+    // Poll 1: factory throws synchronously -> caught cleanly, core snapshot still online
+    const snap1 = await collector.poll();
+    assert.equal(snap1.status, "online");
+    assert.equal(snap1.collectorSource, "macos-fallback");
+    assert.equal(factoryCalls, 1);
+
+    // Within 5s backoff -> factory is NOT retried
+    now += MACTOP_STREAM_MIN_RESPAWN_MS - 100;
+    const snap2 = await collector.poll();
+    assert.equal(snap2.status, "online");
+    assert.equal(factoryCalls, 1);
+
+    // After 5s backoff -> retries once
+    now += 100;
+    const snap3 = await collector.poll();
+    assert.equal(snap3.status, "online");
+    assert.equal(factoryCalls, 2);
   } finally {
     collector.dispose();
   }
@@ -664,6 +917,8 @@ test("SSH and local mactop stream command builders enforce safe options, stdin-E
   assert.ok(flagArgs.includes("ControlPath=none"));
   assert.ok(flagArgs.includes("ClearAllForwardings=yes"));
   assert.ok(flagArgs.includes("RequestTTY=no"));
+  assert.ok(flagArgs.includes("StdinNull=no"));
+  assert.ok(flagArgs.includes("ForkAfterAuthentication=no"));
   assert.ok(flagArgs.includes("LogLevel=ERROR"));
   assert.equal(flagArgs[flagArgs.indexOf("-p") + 1], "2222");
   assert.equal(sshArgs[sepIdx + 1], "ops@192.0.2.31");
@@ -702,26 +957,33 @@ test("spawnSshMactopStream reports invalid target asynchronously via onExit with
   assert.match(exitInfo.errorMessage ?? "", /Invalid SSH host/);
 });
 
-test("remote watchdog script stays alive with open stdin, kills stub on stdin EOF without orphans, exits 127 when absent, and cleans up exit listeners", async () => {
+test("remote watchdog script and local process group escalate TERM->KILL on SIGTERM-ignoring long-lived stub, exit 127 when absent, and clean up exit listeners", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "polydash-mactop-stub-"));
   const pidFile = path.join(tmpDir, "stub.pid");
   const stubPath = path.join(tmpDir, "mactop");
 
-  // Tiny POSIX shell stub masquerading as `mactop` (zero real mactop/SSH)
+  // Long-lived (exec sleep 30) POSIX shell stub that traps/ignores SIGTERM (zero real mactop/SSH).
+  // Emits 3 samples quickly then enters `exec sleep 30` (preserving SIG_IGN for TERM and same PID)
+  // so neither natural exit nor stdout SIGPIPE can terminate it — only SIGKILL escalation can.
   const stubScript = [
     "#!/bin/sh",
+    "trap '' TERM",
     `printf '%s\\n' "$$" > "${pidFile}"`,
     "i=1",
-    'while [ "$i" -le 50 ]; do',
+    'while [ "$i" -le 3 ]; do',
     '  printf \'{"cpu_usage":%d,"soc_metrics":{"gpu_power":%d}}\\n\' "$i" "$i"',
     "  i=$((i + 1))",
-    "  sleep 0.05",
+    "  sleep 0.03",
     "done",
+    "exec sleep 30",
   ].join("\n");
   fs.writeFileSync(stubPath, stubScript, { mode: 0o755 });
 
+  let remoteStubPid: number | null = null;
+  let localStubPgid: number | null = null;
+
   try {
-    // (a) & (b): Remote watchdog script with open stdin emits multiple lines, then exits cleanly on stdin EOF with zero orphan
+    // (a) & (b): Remote watchdog script with open stdin emits multiple lines, then escalates TERM->KILL on stdin EOF (<4s) with zero orphan
     const remoteScript = buildRemoteMactopStreamScript(2_000);
     const child = spawn("/bin/sh", ["-c", remoteScript], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -756,14 +1018,15 @@ test("remote watchdog script stays alive with open stdin, kills stub on stdin EO
     });
 
     assert.ok(received.length >= 3, "remote watchdog must keep stub alive across multiple samples while stdin is open");
-    const stubPid = Number(fs.readFileSync(pidFile, "utf8").trim());
-    assert.ok(Number.isInteger(stubPid) && stubPid > 0);
+    remoteStubPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.ok(Number.isInteger(remoteStubPid) && remoteStubPid > 0);
 
-    // Close stdin (simulating SSH disconnect / local stop) -> watchdog must terminate stub & shell promptly
+    // Close stdin (simulating SSH disconnect / local stop) -> watchdog must escalate TERM->KILL well before sleep 30 (<4s)
+    const eofStart = Date.now();
     const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
       const timeout = setTimeout(() => {
         child.kill("SIGKILL");
-        reject(new Error("Remote script did not exit after stdin EOF"));
+        reject(new Error("Remote script did not kill SIGTERM-ignoring stub after stdin EOF"));
       }, 4_000);
       child.on("close", (code, signal) => {
         clearTimeout(timeout);
@@ -772,16 +1035,22 @@ test("remote watchdog script stays alive with open stdin, kills stub on stdin EO
     });
     child.stdin.end();
     await closed;
+    const eofElapsedMs = Date.now() - eofStart;
+    assert.ok(
+      eofElapsedMs < 4_000,
+      `watchdog must escalate TERM->KILL well before 30s natural exit (took ${eofElapsedMs}ms)`,
+    );
 
-    // Verify zero orphan stub process remains alive
+    // Verify zero orphan remote stub PID remains alive
     let stubAlive = false;
     try {
-      process.kill(stubPid, 0);
+      process.kill(remoteStubPid, 0);
       stubAlive = true;
     } catch (err) {
       assert.equal((err as NodeJS.ErrnoException).code, "ESRCH");
     }
-    assert.equal(stubAlive, false, "closing stdin must kill remote mactop stub with zero orphans");
+    assert.equal(stubAlive, false, "closing stdin must kill SIGTERM-ignoring remote stub with zero orphans");
+    remoteStubPid = null;
 
     // (c): Absent mactop exits 127 (strip Homebrew paths in test copy so host installs never run real mactop)
     const absentScript = remoteScript.replace(
@@ -804,7 +1073,8 @@ test("remote watchdog script stays alive with open stdin, kills stub on stdin EO
     });
     assert.equal(absentCode, 127, "absent mactop must exit 127");
 
-    // (d): spawnLocalMactopStream cleans up child process and process.listenerCount('exit') returns to baseline
+    // (d): spawnLocalMactopStream escalates TERM->KILL on detached process group (-pgid -> ESRCH) and restores exit listener baseline
+    fs.rmSync(pidFile, { force: true });
     const baselineExitListeners = process.listenerCount("exit");
     const prevPath = process.env.PATH;
     process.env.PATH = `${tmpDir}:/usr/bin:/bin`;
@@ -825,15 +1095,15 @@ test("remote watchdog script stays alive with open stdin, kills stub on stdin EO
         for (const s of localParser.push(chunk)) {
           if (typeof s.cpu_usage === "number") localSamples.push(s.cpu_usage);
         }
-        if (localSamples.length >= 2) {
+        if (localSamples.length >= 3) {
           clearTimeout(localTimeout);
           resolveReady();
         }
       },
       onExit: () => {
-        if (localSamples.length < 2) {
+        if (localSamples.length < 3) {
           clearTimeout(localTimeout);
-          rejectReady(new Error("Local stub stream exited before emitting 2 samples"));
+          rejectReady(new Error("Local stub stream exited before emitting 3 samples"));
         }
       },
     });
@@ -844,25 +1114,68 @@ test("remote watchdog script stays alive with open stdin, kills stub on stdin EO
         "active stream registers single shared exit hook",
       );
       await readyPromise;
-      assert.ok(localSamples.length >= 2);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(localSamples.length >= 3);
+      localStubPgid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      assert.ok(Number.isInteger(localStubPgid) && localStubPgid > 0);
+
+      const stopStart = Date.now();
       localHandle.stop();
 
-      // Wait briefly for child close to unregister the exit hook
-      const deadline = Date.now() + 2_000;
-      while (process.listenerCount("exit") > baselineExitListeners && Date.now() < deadline) {
+      // Wait for BOTH detached process group disappearance (-pgid -> ESRCH) AND exit listener unregistration (<4s)
+      const deadline = Date.now() + 4_000;
+      let pgidGone = false;
+      while (Date.now() < deadline) {
+        if (!pgidGone) {
+          try {
+            process.kill(-localStubPgid, 0);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+              pgidGone = true;
+            }
+          }
+        }
+        if (pgidGone && process.listenerCount("exit") === baselineExitListeners) {
+          break;
+        }
         await new Promise((r) => setTimeout(r, 25));
       }
+      const stopElapsedMs = Date.now() - stopStart;
+      assert.equal(
+        pgidGone,
+        true,
+        `stop() must escalate TERM->KILL and terminate detached process group (-${localStubPgid} -> ESRCH)`,
+      );
+      assert.ok(
+        stopElapsedMs < 4_000,
+        `local detached process group kill must complete well before 30s sleep (took ${stopElapsedMs}ms)`,
+      );
       assert.equal(
         process.listenerCount("exit"),
         baselineExitListeners,
         "process exit listener count must return to baseline after stream stop",
       );
+      localStubPgid = null;
     } finally {
       clearTimeout(localTimeout);
       localHandle.stop();
       process.env.PATH = prevPath;
     }
   } finally {
+    if (remoteStubPid !== null) {
+      try {
+        process.kill(remoteStubPid, "SIGKILL");
+      } catch {
+        // Already exited
+      }
+    }
+    if (localStubPgid !== null) {
+      try {
+        process.kill(-localStubPgid, "SIGKILL");
+      } catch {
+        // Already exited
+      }
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
